@@ -1,0 +1,15 @@
+*.dll
+*.exe
+*.dsv
+*.dspstate
+*.zip
+*.log
+bin/
+obj/
+Learning/
+Backups/
+rollback/
+AGENTS.md
+SAVED-*.md
+HANDOFF-*.md
+.env*
