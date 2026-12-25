@@ -1,0 +1,18 @@
+DSP Companion 설치
+
+1. 게임을 끄고 세이브를 백업합니다.
+   보통 문서\Dyson Sphere Program\Save 에 있습니다.
+
+2. BepInEx 5 (Windows x64)를 게임 폴더에 풀고 게임을 한 번 켰다가 끕니다.
+   https://github.com/BepInEx/BepInEx/releases
+
+3. 이 ZIP 안의 BepInEx 폴더를 게임 폴더에 합칩니다.
+   아래 파일이 있으면 됩니다.
+   게임 폴더\BepInEx\plugins\DspCompanion\DspCompanion.dll
+
+4. 게임에서 F7을 누르고 "동료 부르기"를 고릅니다.
+
+업데이트: 게임을 끄고 같은 위치에 덮어씁니다.
+제거: BepInEx\plugins\DspCompanion 폴더를 지웁니다. 지어 둔 건물은 남습니다.
+
+화면과 대사는 한국어만 지원합니다. The mod is Korean only.

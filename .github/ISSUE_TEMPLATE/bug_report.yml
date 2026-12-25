@@ -1,0 +1,42 @@
+name: 문제 알리기
+description: 동료가 멈추거나, 이상하게 행동하거나, 대사가 이해되지 않을 때
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: 무슨 일이 있었나요?
+      description: 무엇을 하던 중이었고, 어떻게 되기를 기대했는지도 적어 주세요. 대사가 문제라면 그대로 옮겨 적어 주세요.
+    validations:
+      required: true
+  - type: input
+    id: mod
+    attributes:
+      label: 모드 버전
+      placeholder: 1.2.9
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: 게임 버전
+      placeholder: 0.10.35.29659
+    validations:
+      required: true
+  - type: input
+    id: seed
+    attributes:
+      label: 시드와 진행한 시간
+      placeholder: 91877561, 12시간
+  - type: input
+    id: mods
+    attributes:
+      label: 함께 쓰는 다른 모드
+      placeholder: 없음
+  - type: textarea
+    id: log
+    attributes:
+      label: 로그
+      description: |
+        가장 도움이 되는 파일은 `Player.log`입니다. 탐색기 주소창에 `%USERPROFILE%\AppData\LocalLow\Youthcat Studio\Dyson Sphere Program`을 넣으면 나옵니다. 게임을 다시 켠 뒤라면 `Player-prev.log`를 보내 주세요.
+        모드가 아예 켜지지 않으면 게임 폴더의 `BepInEx\LogOutput.log`도 필요합니다.
+        로그에는 폴더 경로가 들어 있습니다. 공개하고 싶지 않은 이름이 보이면 지우고 올려 주세요.

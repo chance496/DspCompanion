@@ -1,15 +1,14 @@
-*.dll
-*.exe
-*.dsv
-*.dspstate
-*.zip
-*.log
+# Build output
 bin/
 obj/
-Learning/
-Backups/
-rollback/
-AGENTS.md
-SAVED-*.md
-HANDOFF-*.md
-.env*
+*.zip
+*.sha256
+
+# Editors
+.vs/
+.vscode/
+.idea/
+*.user
+
+# Logs
+*.log

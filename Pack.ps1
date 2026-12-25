@@ -1,29 +1,42 @@
+[CmdletBinding()]
 param(
-    [Parameter(Mandatory)][string]$Package,
-    [string]$PluginPath,
-    [int]$Seed = 20261212,
-    [string]$ResultsDirectory = (Join-Path $PSScriptRoot 'Learning')
+    [string]$Dll,
+    [string]$OutDir
 )
 
-# Use the exact binary from the offline tests. Compiling again changes its hash.
+# Packs the built mod as a ZIP that is merged into the game folder.
 $ErrorActionPreference = 'Stop'
-$destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Package)
-if ([IO.Path]::GetExtension($destination) -ne '.zip') { throw 'Expected a ZIP path' }
-if (Test-Path -LiteralPath $destination) { throw "Archive already exists at $destination" }
-. (Join-Path $PSScriptRoot 'Learning/ReleaseFiles.ps1')
-$parts = Get-CompanionReleaseFiles $PluginPath
-$draft = Join-Path (Split-Path -Parent $destination) ([guid]::NewGuid().ToString('N') + '.tmp')
-$archive = [IO.Compression.ZipFile]::Open($draft, [IO.Compression.ZipArchiveMode]::Create)
+Set-StrictMode -Version 2
+Add-Type -AssemblyName System.IO.Compression
+if (!$Dll) { $Dll = Join-Path $PSScriptRoot 'bin/DspCompanion.dll' }
+if (!$OutDir) { $OutDir = Join-Path $PSScriptRoot 'bin' }
+if (!(Test-Path -LiteralPath $Dll -PathType Leaf)) { throw 'Build the mod first with Build.ps1, or name a DLL with -Dll.' }
+$plugin = Join-Path $PSScriptRoot 'src/CompanionPlugin.cs'
+$found = [regex]::Match([IO.File]::ReadAllText($plugin), '\[BepInPlugin\([^,\r\n]+,\s*"[^"]+",\s*"([0-9.]+)"\)\]')
+if (!$found.Success) { throw 'No version in CompanionPlugin.cs.' }
+$version = $found.Groups[1].Value
+$folder = 'BepInEx/plugins/DspCompanion/'
+$files = @(
+    @(($folder + 'DspCompanion.dll'), (Resolve-Path -LiteralPath $Dll).Path),
+    @(($folder + 'THIRD-PARTY-NOTICE.txt'), (Join-Path $PSScriptRoot 'THIRD-PARTY-NOTICE.txt')),
+    @(($folder + 'LICENSE.txt'), (Join-Path $PSScriptRoot 'LICENSE')),
+    @('INSTALL.txt', (Join-Path $PSScriptRoot 'docs/INSTALL.txt'))
+)
+[void][IO.Directory]::CreateDirectory($OutDir)
+$zip = Join-Path (Resolve-Path -LiteralPath $OutDir).Path "DSPCompanion-$version.zip"
+$stream = [IO.File]::Create($zip)
 try {
+    $archive = New-Object IO.Compression.ZipArchive($stream, [IO.Compression.ZipArchiveMode]::Create)
     try {
-        foreach ($part in $parts.GetEnumerator()) {
-            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $part.Value, $part.Key)
+        foreach ($file in $files) {
+            $entry = $archive.CreateEntry($file[0], [IO.Compression.CompressionLevel]::Optimal)
+            $entry.LastWriteTime = [IO.File]::GetLastWriteTime($file[1])
+            $target = $entry.Open()
+            try { $bytes = [IO.File]::ReadAllBytes($file[1]); $target.Write($bytes, 0, $bytes.Length) } finally { $target.Dispose() }
         }
     } finally { $archive.Dispose() }
-    $proof = @(& (Join-Path $PSScriptRoot 'Learning/CheckRelease.ps1') -Package $draft -CandidatePath $PluginPath -Seed $Seed -ResultsDirectory $ResultsDirectory)
-    if ($proof.Count -ne 12) { throw 'Incomplete release verification' }
-    [IO.File]::Move($draft, $destination)
-} finally {
-    if ([IO.File]::Exists($draft)) { [IO.File]::Delete($draft) }
-}
-Get-FileHash -LiteralPath $destination
+} finally { $stream.Dispose() }
+$hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+[IO.File]::WriteAllText($zip + '.sha256', "$hash  DSPCompanion-$version.zip`n", (New-Object Text.ASCIIEncoding))
+Write-Output $zip
+Write-Output $hash
