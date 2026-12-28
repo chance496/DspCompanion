@@ -77,10 +77,11 @@ Dyson Sphere Program 싱글플레이에 **같이 공장을 짓는 동료 한 명
 | 상황 | 주의할 점 |
 |---|---|
 | 다크 포그 | 실제 공격 뒤 복구는 시험하지 않았습니다. 켜진 세이브는 권하지 않습니다 |
-| 플레이어가 시작 행성을 떠남 | 완공 시간이 1.2.9보다 짧아지지 않았습니다 |
+| 플레이어가 시작 행성을 떠남 | 완공 시간이 1.2.9보다 짧아지지 않았습니다. 초반에 떠나면 원유를 캘 자리를 찾지 못해 연구가 멈출 수 있습니다 |
 | 시작 항성계에 규소 광석이 아주 적음 | 시뮬레이터에서 50시간 안에 완공하지 못합니다 |
 | 플레이어가 지은 채굴기 | 첫 두 시간은 연결해도 거의 쓰지 않거나 연결하지 않을 수 있습니다 |
-| 다른 항성계의 채굴과 다른 행성의 생산 라인 건설 | 기능을 넣었지만 끝까지 되는 것은 아직 확인하지 못했습니다 |
+| 다른 항성계의 채굴 | 시뮬레이터에서는 자원이 시작 행성까지 도착했습니다. 실제 게임에서는 아직 확인하지 못했습니다 |
+| 다른 행성의 생산 라인 건설 | 기능을 넣었지만 끝까지 되는 것은 아직 확인하지 못했습니다 |
 | 시작 행성의 빈 땅 부족 | 일부 세계에서는 약 24시간부터 큰 생산 라인을 더 놓지 못합니다 |
 
 전체 목록은 [시험 결과](docs/test-results.ko.md#남아-있는-문제)에 있습니다.
@@ -148,5 +149,5 @@ DSP Companion adds one NPC teammate to single-player Dyson Sphere Program. It ha
 - **New in 1.3.0:** loading a save made while the companion was building the parts of its first cargo station no longer stops the factory for hours. If you use 1.2.9, please update.
 - **Tested with:** game 0.10.35.29659, BepInEx 5.4.23.6, Windows. Other mods and multiplayer are untested.
 - **Install:** back up your whole save folder (the companion's records are in its `DspCompanion` subfolder), install BepInEx 5 (x64), then merge the `BepInEx` folder of the release ZIP into the game folder. Press **F7** in the game.
-- **Known limits:** the time to finish a sphere was measured in a simulator that runs the game's factory code without graphics; nobody has played a whole game to the end with it yet. Home systems with very little silicon do not finish within 50 in-game hours. Saves with the Dark Fog are not recommended.
+- **Known limits:** the time to finish a sphere was measured in a simulator that runs the game's factory code without graphics; nobody has played a whole game to the end with it yet. Home systems with very little silicon do not finish within 50 in-game hours. If you leave the home planet before its first interstellar station stands, the companion may find no place for oil and research can stop. Mining in other star systems is proven in the simulator only. Saves with the Dark Fog are not recommended.
 - **Privacy:** no network access.
