@@ -44,7 +44,7 @@ namespace DspLayoutPlanner
                 !proposed.Any(p=>Vector3.Distance(p.lpos,b.lpos)<=Math.Max(p.desc.powerConnectDistance,node.Connect))) return false;
             if(!CanPlace(b.item,b.lpos,proposed.ToArray())) return false;
             proposed.Add(b);
-            if(ConstructionClearance.Fits(factory,proposed.ToArray())) return true;
+            if(LandingGround.Fits(factory,proposed.ToArray())) return true;
             proposed.RemoveAt(proposed.Count-1);
             return false;
         }
@@ -76,7 +76,9 @@ namespace DspLayoutPlanner
             if (furnace==null || furnace.prefabDesc==null) return null;
             long load=demand[grid]+Phase.ReservedDraw(grid);
             long allowance=4*(furnace.prefabDesc.workEnergyPerTick+2*ImportStationPower.FeedArmLoad());
-            return WindBank(worker,stock,grid,wind,load,allowance,factory.entityPool[dock.entityId].pos,dock.gid);
+            AutoBuilder order=null;
+            SurfaceSupply.TrySites(()=> (order=WindBank(worker,stock,grid,wind,load,allowance,factory.entityPool[dock.entityId].pos,dock.gid))!=null);
+            return order;
         }
 
         internal PowerOffer DebtBank(Player worker,SurfaceOutlet[] stock,int grid,long work)
@@ -86,7 +88,10 @@ namespace DspLayoutPlanner
                 !demand.ContainsKey(grid) || !firm.ContainsKey(grid)) return null;
             TargetGrid=grid;
             Offer=null;
-            WindBank(worker,stock,grid,wind,demand[grid]+Phase.ReservedDraw(grid),work,worker.position,0);
+            SurfaceSupply.TrySites(()=>{
+                WindBank(worker,stock,grid,wind,demand[grid]+Phase.ReservedDraw(grid),work,worker.position,0);
+                return Offer!=null;
+            });
             return Offer;
         }
 
@@ -166,7 +171,7 @@ namespace DspLayoutPlanner
 
         private AutoBuilder NaturalOrder(Player worker,SurfaceOutlet[] stock,int model,BuildPreview[] parts,string description)
         {
-            if(parts==null || parts.Length==0) return null;
+            if(parts==null || parts.Length==0 || !SurfaceSupply.KeepsMiners(factory,parts)) return null;
             var cost=parts.GroupBy(p=>p.item.ID).ToDictionary(g=>g.Key,g=>g.Count());
             if(!cost.All(p=>worker.package.GetItemCount(p.Key)>=p.Value))
             {

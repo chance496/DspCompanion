@@ -21,13 +21,14 @@ namespace DspLayoutPlanner
         internal Vector3 Position { get { return machine.lpos; } }
         internal int[] Veins { get { return (int[])machine.parameters.Clone(); } }
         internal int Entity { get; private set; }
+        internal bool Shared;
 
         internal Dictionary<int,int> Bill
         {
             get
             {
                 var bill = new Dictionary<int,int>();
-                if (Entity == 0) bill[Miner] = 1;
+                if (Entity == 0) bill[machine.item.ID] = 1;
                 foreach (var parts in powerParts.GroupBy(p=>p.item.ID)) bill[parts.Key] = parts.Count();
                 return bill;
             }
@@ -38,7 +39,8 @@ namespace DspLayoutPlanner
             factory = f;
             Item = item;
             Entity = entity;
-            machine = Part(Miner, position, rotation);
+            machine = Part(item==1116 ? 2306 : Miner, position, rotation);
+            if(item==1116) veins=new int[0];
             machine.parameters = veins;
             machine.paramCount = veins.Length;
         }
@@ -46,6 +48,7 @@ namespace DspLayoutPlanner
         internal void SaveMine(BlockRecord r)
         {
             r.I=new[]{Item,Entity};
+            if(Shared) r.Add("shared");
             var pieces=new[]{machine}.Concat(powerParts).ToArray();
             r.Bytes=ConstructionLedger.Write(new[]{AutoBuilder.BlockPlan(factory,pieces,Position,"mine")});
             if(Entity>0) r.Add("paid",Entity).Bytes=FactoryStock.Proof(factory,new[]{Entity});
@@ -60,6 +63,7 @@ namespace DspLayoutPlanner
                 r.Get("paid").I[0]!=r.I[1] || f.entityPool[r.I[1]].minerId<=0))
                 throw new System.IO.InvalidDataException("changed mine");
             var mine=new RemoteMineSite(f,r.I[0],r.I[1],p.lpos,p.lrot,p.parameters);
+            mine.Shared=r.Get("shared")!=null;
             mine.powerParts.AddRange(pieces.Skip(1));
             return mine;
         }
@@ -84,7 +88,7 @@ namespace DspLayoutPlanner
 
         private static bool Available(PlanetFactory f, int item)
         {
-            return RemoteSmelter.BasicOre(item) && Remote(f) && f.factorySystem != null && f.powerSystem != null &&
+            return (RemoteSmelter.BasicOre(item) || WarpPlan.Rare(item)) && Remote(f) && f.factorySystem != null && f.powerSystem != null &&
                 f.gameData.history.ItemUnlocked(Miner) && (f.planet.windStrength>0 ?
                     f.gameData.history.ItemUnlocked(Wind) : f.planet.luminosity>0 &&
                     f.gameData.history.ItemUnlocked(Solar) && f.gameData.history.ItemUnlocked(Pole));
@@ -104,6 +108,7 @@ namespace DspLayoutPlanner
 
         internal static bool Reserved(PlanetFactory f,Vector3 at)
         {
+            if(EnemyGround.Active && (EnemyGround.Near(f,at,0) || CompanionConstruction.Unsafe(f,at))) return true;
             List<Tuple<int,Vector3,long>> list;
             return cleared.TryGetValue(f.gameData,out list) && list.Any(x=>x.Item1==f.planet.id &&
                 x.Item3>GameMain.gameTick && (x.Item2-at).sqrMagnitude<144f);
@@ -144,7 +149,12 @@ namespace DspLayoutPlanner
                 unclaimed=unclaimed.GroupBy(v=>v.groupIndex).OrderByDescending(g=>g.Count())
                     .ThenByDescending(g=>g.Sum(v=>(long)v.amount)).Take(1).SelectMany(g=>g);
             var first = unclaimed.OrderByDescending(v=>v.amount).FirstOrDefault();
-            if (first.id<=0) return null;
+            if (first.id<=0)
+            {
+                if(EnemyGround.Active && ore.Any(v=>v.productId==item && v.minerCount==0 && EnemyGround.SurveyEnemy(remote,v.pos)))
+                    EnemyGround.NoSite(remote);
+                return null;
+            }
             var miner = LDB.items.Select(Miner).prefabDesc;
             var choices = MiningPlacement.BootstrapSites(planet,miner,ore,item,1,history.miningSpeedScale,
                 history.miningCostRate,first.pos,36f,0f,1f).Select(c=>c.Site);
@@ -161,13 +171,15 @@ namespace DspLayoutPlanner
             {
                 if (Reserved(remote,s.Position) || s.Veins.Any(id=>remote.veinPool[id].minerCount>0)) continue;
                 var site = new RemoteMineSite(remote,item,0,s.Position,s.Rotation,s.Veins);
-                if (!Dry(remote,site.machine) || !ConstructionClearance.Fits(remote,new[]{site.machine}) || !site.PlanPower())
+                if (!Dry(remote,site.machine) || !LandingGround.Fits(remote,new[]{site.machine}) || !site.PlanPower())
                     continue;
                 // Leave the best accessible output for a later export belt.
                 // A hand-carried trip still works on a landlocked deposit.
                 if (RemoteOreStation.HasExit(remote,site.machine,site.powerParts)) return site;
                 if (courier==null) courier=site;
             }
+            if(EnemyGround.Active && courier==null && ore.Any(v=>v.productId==item && v.minerCount==0 && EnemyGround.SurveyEnemy(remote,v.pos)))
+                EnemyGround.NoSite(remote);
             return courier;
         }
 
@@ -180,6 +192,7 @@ namespace DspLayoutPlanner
             var feet=new GroundFootprint(desc);
             foreach(var vein in ore.Where(v=>v.productId==item && v.minerCount==0))
             {
+                if(EnemyGround.Active && EnemyGround.Near(planet.factory,vein.pos,0)) continue;
                 var nearby=ore.Where(v=>(v.pos-vein.pos).sqrMagnitude<24*24).ToArray();
                 for(int yaw=0;yaw<360;yaw+=15)
                 {
@@ -203,11 +216,59 @@ namespace DspLayoutPlanner
 
         // The caller persists the companion's miner id. Never infer ownership
         // from the presence of a matching product on a player's planet.
+        // Match the same land pads and intake depth as SurfaceSupply. A pump
+        // extracts the planet's fluid, never a manufactured acid product.
+        private static bool AcidShore(PlanetData p,PrefabDesc d,Vector3 point,Quaternion rot)
+        {
+            if(p.waterItemId!=1116 || d.waterTypes==null || !d.waterTypes.Contains(1116) ||
+                d.landPoints==null || d.waterPoints==null || d.waterPoints.Length==0) return false;
+            float surface=p.radius+p.waterHeight;
+            foreach(var foot in d.landPoints)
+            {
+                var up=(point+rot*new Vector3(foot.x,0,foot.z)).normalized;
+                if(p.data.QueryHeight(up)<=surface || p.data.QueryModifiedHeight(up)<=surface) return false;
+            }
+            foreach(var foot in d.waterPoints)
+            {
+                var up=(point+rot*new Vector3(foot.x,p.waterHeight,foot.z)).normalized;
+                if(p.data.QueryHeight(up)>=surface-.27f || p.data.QueryModifiedHeight(up)>=surface-.27f) return false;
+            }
+            return true;
+        }
+        internal static IEnumerable<RemoteMineSite> AcidSites(PlanetFactory f)
+        {
+            if(!Available(f,1116) || !Terrain(f) || !GameMain.history.ItemUnlocked(2306)) yield break;
+            var p=f.planet;
+            var d=LDB.items.Select(2306).prefabDesc;
+            for(int i=0;i<12000;i++)
+            {
+                if(i%8==0) yield return null;
+                float y=1-(i+.5f)/6000, r=Mathf.Sqrt(1-y*y), a=i*2.399963f;
+                var pos=p.aux.Snap(new Vector3(r*Mathf.Cos(a),y,r*Mathf.Sin(a))*p.realRadius,true);
+                if(NaturalPower.Water(p,pos) || Reserved(f,pos)) continue;
+                for(int j=0;j<360;j+=90)
+                {
+                    var rot=Maths.SphericalRotation(pos,j);
+                    if(!AcidShore(p,d,pos,rot)) continue;
+                    yield return null;
+                    var site=new RemoteMineSite(f,1116,0,pos,rot,new int[0]);
+                    if(!Dry(f,site.machine) || !ConstructionClearance.Fits(f,new[]{site.machine}) ||
+                        !site.PlanPower() || !RemoteOreStation.HasExit(f,site.machine,site.powerParts)) continue;
+                    yield return site;
+                    yield break;
+                }
+            }
+        }
         internal static RemoteMineSite Existing(PlanetFactory remote, int item, int entity)
         {
             if (!Available(remote,item) || entity<=0 || entity>=remote.entityCursor) return null;
             var e=remote.entityPool[entity];
             var sys=remote.factorySystem;
+            if(item==1116)
+            {
+                var pump=new RemoteMineSite(remote,item,entity,e.pos,e.rot,new int[0]);
+                return pump.Matches() && pump.PlanPower() ? pump : null;
+            }
             if (e.id!=entity || e.protoId!=Miner || e.minerId<=0 || e.minerId>=sys.minerCursor) return null;
             var m=sys.minerPool[e.minerId];
             if (m.id!=e.minerId || m.entityId!=entity || m.type!=EMinerType.Vein ||
@@ -227,10 +288,15 @@ namespace DspLayoutPlanner
             if (factory==null || part==null || part.desc==null || part.lpos.sqrMagnitude<1) return false;
             var planet=factory.planet;
             if (planet==null || !Terrain(factory)) return false;
+            if(EnemyGround.Active && (planet!=AutomationActor.Planet && EnemyGround.Blocked(factory,part) || CompanionConstruction.Unsafe(factory,part)))
+            {
+                EnemyGround.Note(factory,"site","refused candidate");
+                return false;
+            }
             var position=part.lpos;
             if(!part.desc.isBelt && !part.desc.isInserter && !MuzzleClearance.Fits(factory,part.desc,position,part.lrot)) return false;
             if(!Supports(planet,part.desc,position,part.lrot)) return false;
-            if(!SurfaceGround.Level) return true;
+            if(!PrefersLevel(planet)) return true;
             var footprint=new GroundFootprint(part.desc);
             float radius=footprint.Range;
             float limit=radius*radius;
@@ -307,6 +373,15 @@ namespace DspLayoutPlanner
             return greenery.GetValue(f,key=>new Plants()).Power;
         }
 
+        // Level ground without plants is a taste of the opening at home, where the companion walks and
+        // hands parts over. The game levels any footprint, and a mine elsewhere is reached from the air.
+        private static bool PrefersLevel(PlanetData planet)
+        {
+            var industry=RemoteIndustry.Current;
+            return SurfaceGround.Level && planet==AutomationActor.Planet && (industry==null || industry.Campaign==null ||
+                planet==null || planet.factory==null || industry.Campaign.Local(planet.factory));
+        }
+
         internal static bool Supports(PlanetData planet,PrefabDesc desc,Vector3 position,Quaternion rotation)
         {
             return SupportsGround(planet,planet==null?null:planet.data,desc,position,rotation);
@@ -321,7 +396,7 @@ namespace DspLayoutPlanner
             // BuildTool_Click casts a ray from 3 m above every land point. The
             // ground must start below it and reach at least 0.3 m under the base
             // level. Slopes are fine because the game levels the footprint.
-            bool level=SurfaceGround.Level;
+            bool level=PrefersLevel(planet);
             float low=planet.realRadius-(level ? 1.5f : 0.3f), high=planet.realRadius+(level ? 1.5f : 3f);
             if(NaturalPower.MayFloat(planet,desc))
                 return height>0 && height<=high;
@@ -382,7 +457,7 @@ namespace DspLayoutPlanner
             var layout=new List<BuildPreview>();
             if(Entity==0) layout.Add(machine);
             if(!ExtendGrid(factory,Position,layout,required,nodes,null)) return false;
-            powerParts.AddRange(layout.Where(p=>p.item.ID!=Miner));
+            powerParts.AddRange(layout.Where(p=>p.item.ID!=machine.item.ID));
             return true;
         }
 
@@ -396,6 +471,7 @@ namespace DspLayoutPlanner
         // validates its own belts, buildings, power-node spacing and live obstacles.
         internal sealed class PowerSites
         {
+            internal bool PackedGeneration;
             private readonly Dictionary<Vector3,bool> poles=new Dictionary<Vector3,bool>();
             private readonly Dictionary<Vector3,bool> generation=new Dictionary<Vector3,bool>();
             private SurfaceGround.SiteState state;
@@ -410,6 +486,8 @@ namespace DspLayoutPlanner
             }
             internal bool Allows(PlanetFactory f,int id,BuildPreview part)
             {
+                // Only terrain can be reused across ticks. An enemy refusal expires.
+                if(EnemyGround.Active && (f.planet!=AutomationActor.Planet && EnemyGround.Blocked(f,part) || CompanionConstruction.Unsafe(f,part))) return false;
                 var index=id==Pole ? poles : generation;
                 bool result;
                 if(!index.TryGetValue(part.lpos,out result)) index.Add(part.lpos,result=Dry(f,part));
@@ -430,7 +508,7 @@ namespace DspLayoutPlanner
             if(output<=0) yield break;
             // A turbine powers the miner directly. Panels have zero coverage
             // and need a Tesla tower within reach of the consumer.
-            bool lava=NaturalPower.Lava(planet) && factory.gameData.history.ItemUnlocked(NaturalPower.GeothermalPlant)
+            bool lava=(sites==null || !sites.PackedGeneration) && NaturalPower.Lava(planet) && factory.gameData.history.ItemUnlocked(NaturalPower.GeothermalPlant)
                 && factory.gameData.history.ItemUnlocked(Pole);
             // Prefer packed generation over dismantling a colony kit to make a vent.
             if (lava && AutomationActor.IsCompanion && AutomationActor.Current.factory!=null &&
@@ -509,6 +587,79 @@ namespace DspLayoutPlanner
             return powerParts.Count==0;
         }
 
+        internal void CheckGround()
+        {
+            if(Entity>0) EnemyGround.Note(factory,"skip","paid miner="+Entity+" unpaid power="+powerParts.Count);
+            EnemyGround.Require(factory,Entity==0 ? new[]{machine}.Concat(powerParts).ToArray() : powerParts.ToArray());
+        }
+
+        // The four native sockets hold entity ids, not miner component ids.
+        // Each contact consumes a full share even on a different export belt.
+        internal static bool Scarce(PlanetData home,int ore,double target)
+        {
+            if(home==null || home.star==null || ore<1001 || ore>1004 || target<=0) return false;
+            var types=OreExpedition.TypesFor(ore);
+            var banks=new List<int>();
+            foreach(var p in home.star.planets)
+            {
+                if(p==null || p==home || p.type==EPlanetType.Gas || !ImportOrder.PoweredWorld(p)) continue;
+                var f=p.factory;
+                if(f==null || f.veinPool==null)
+                {
+                    lock(p.veinGroupsLock)
+                        if(p.runtimeVeinGroups!=null)
+                            banks.AddRange(p.runtimeVeinGroups.Where(g=>g.amount>0 && types.Contains(g.type)).Select(g=>(int)g.count));
+                    continue;
+                }
+                var ghosts=RemoteProject.PlannedVeins(f);
+                banks.AddRange(f.veinPool.Take(f.veinCursor).Where(v=>v.id>0 && v.amount>0 && v.productId==ore &&
+                    !ghosts.Contains(v.id) && !Reserved(f,v.pos) && (v.minerCount==0 ||
+                    new[]{v.minerId0,v.minerId1,v.minerId2,v.minerId3}.All(i=>i==0 || !FactoryStock.Foreign(f,i))))
+                    .GroupBy(v=>v.groupIndex).Select(g=>g.Count()));
+            }
+            int count=banks.OrderByDescending(n=>n).Take(3).Sum();
+            return count>0 && count<60 && count*30d*GameMain.history.miningSpeedScale<target;
+        }
+
+        internal static bool Lasts(PlanetFactory f,VeinData v,int count)
+        {
+            var history=f.gameData.history;
+            return count<=3 && (history.miningCostRate<=0 || f.gameData.gameDesc.isInfiniteResource ||
+                v.amount>=240d*30*history.miningSpeedScale*history.miningCostRate*count);
+        }
+
+        internal static bool Shareable(PlanetFactory f,VeinData v,int ore)
+        {
+            return ShareAfter(f,v,ore,null);
+        }
+
+        internal static bool ShareAfter(PlanetFactory f,VeinData v,int ore,HashSet<int> removed)
+        {
+            if(v.id<=0 || v.amount<=0 || v.productId!=ore || v.minerCount<0 ||
+                Reserved(f,v.pos)) return false;
+            int moved=0;
+            int count=0;
+            foreach(int id in new[]{v.minerId0,v.minerId1,v.minerId2,v.minerId3})
+            {
+                if(id==0) continue;
+                if(id<0 || id>=f.entityCursor || f.entityPool[id].id!=id || FactoryStock.Foreign(f,id)) return false;
+                int i=f.entityPool[id].minerId;
+                if(i<=0 || i>=f.factorySystem.minerCursor) return false;
+                var m=f.factorySystem.minerPool[i];
+                if(m.id!=i || m.entityId!=id || m.type!=EMinerType.Vein || m.veins==null ||
+                    !m.veins.Take(m.veinCount).Contains(v.id)) return false;
+                if(removed!=null && removed.Contains(id)) moved++;
+                count++;
+            }
+            return count==v.minerCount && Lasts(f,v,count-moved+1);
+        }
+
+        internal static bool SharedTargets(PlanetFactory f,int[] ids,int ore)
+        {
+            return !RemoteProject.PlannedVeins(f).Overlaps(ids) && ids.All(id=>id>0 && id<f.veinCursor &&
+                f.veinPool[id].id==id && Shareable(f,f.veinPool[id],ore));
+        }
+
         internal bool Build(Player worker)
         {
             if(!Remote(factory) || worker!=AutomationActor.Current) return false;
@@ -517,9 +668,13 @@ namespace DspLayoutPlanner
             if(!Terrain(factory) || !MuzzleClearance.Ready(factory)) return false;
             if(Bill.Any(p=>worker.package.GetItemCount(p.Key)<p.Value)) return false;
             var remaining=Entity==0 ? new[]{machine}.Concat(powerParts).ToArray() : powerParts.ToArray();
-            if(remaining.Any(p=>!Dry(factory,p)) || Entity==0 && machine.parameters.Any(v=>v<=0 || v>=factory.veinCursor ||
+            if(EnemyGround.Active) CheckGround();
+            if(Entity==0 && Item==1116 && !AcidShore(factory.planet,machine.desc,Position,machine.lrot))
+                throw new ProductionSiteUnavailable("acid shore changed");
+            if(remaining.Any(p=>!Dry(factory,p)) || Entity==0 && (Shared ?
+                !SharedTargets(factory,machine.parameters,Item) : machine.parameters.Any(v=>v<=0 || v>=factory.veinCursor ||
                 factory.veinPool[v].id!=v || factory.veinPool[v].amount<=0 || factory.veinPool[v].productId!=Item ||
-                factory.veinPool[v].minerCount!=0))
+                factory.veinPool[v].minerCount!=0)))
                 throw new ProductionSiteUnavailable("원격 채굴 부지의 지형이나 광맥이 변경됐습니다.");
             ConstructionClearance.Require(factory,remaining);
             var part=remaining[0];
@@ -624,7 +779,7 @@ namespace DspLayoutPlanner
                 {
                     if(Reserved(f,choice.Position)) continue;
                     var miner=new RemoteMineSite(f,ore,0,choice.Position,choice.Rotation,choice.Veins);
-                    if (!Dry(f,miner.machine) || !ConstructionClearance.Fits(f,new[]{miner.machine}) ||
+                    if (!Dry(f,miner.machine) || !LandingGround.Fits(f,new[]{miner.machine}) ||
                         !miner.PlanPower() || miner.powerParts.Any(part=>(part.lpos-dock.pos).magnitude<
                             part.desc.powerCoverRadius+.2f)) continue;
                     if (++examined>40) break;
@@ -640,7 +795,7 @@ namespace DspLayoutPlanner
                         if (!grid.Contains(c)) return false;
                         if (free.TryGetValue(c,out ok)) return ok;
                         var p=grid.World(c);
-                        return free[c]=ConstructionClearance.BeltFits(f,p+p.normalized*.4f,dock.id) &&
+                        return free[c]=LandingGround.BeltFits(f,p+p.normalized*.4f,dock.id) &&
                             bodies.All(b=>c.Equals(start) && b==miner.machine || SurfaceSupply.OutsideFacility(p,b)) &&
                             Dry(f,new BuildPreview{lpos=p,desc=belt.prefabDesc});
                     };
@@ -661,11 +816,14 @@ namespace DspLayoutPlanner
                         tail.outputObjId=dock.id; tail.outputToSlot=i;
                         tail.lrot=tail.lrot2=Quaternion.LookRotation(Vector3.ProjectOnPlane(end-tail.lpos,
                             tail.lpos.normalized),tail.lpos.normalized);
-                        if (!ConstructionClearance.Fits(f,bodies.Concat(lane).ToArray())) continue;
+                        if (!LandingGround.Fits(f,bodies.Concat(lane).ToArray())) continue;
                         return new Shaft { mine=miner, hub=station, stores=station.storage, sockets=station.slots,
                             run=lane, built=new int[lane.Length], port=i };
                     }
                 }
+                if(EnemyGround.Active && veins.Any(v=>v.productId==ore && v.minerCount==0 &&
+                    (v.pos-dock.pos).sqrMagnitude<86*86 && EnemyGround.SurveyEnemy(f,v.pos)))
+                    EnemyGround.NoSite(f);
                 return null;
             }
 
@@ -715,12 +873,13 @@ namespace DspLayoutPlanner
                 if(mine.Entity==id) Vacated(f,id,mine.Position);
                 return mine.Entity==id || Array.IndexOf(built,id)>=0;
             }
+            internal int[] PaidTiles { get { return (int[])built.Clone(); } }
             internal void SaveShaft(BlockRecord r)
             {
                 r.I=new[]{mine.Item,port,mine.Entity};
                 r.Point("miner",mine.Position);
                 var signed=r.Add("signed",new[]{mine.Entity}.Concat(built).ToArray());
-                signed.Bytes=FactoryStock.Proof(mine.factory,signed.I);
+                if(signed.I.All(i=>!FactoryStock.Foreign(mine.factory,i))) signed.Bytes=FactoryStock.Proof(mine.factory,signed.I);
             }
             internal static Shaft LoadShaft(PlanetFactory f,StationComponent h,BlockRecord r)
             {
@@ -730,7 +889,8 @@ namespace DspLayoutPlanner
                 if(signed==null || signed.I.Length<2 || signed.I[0]!=r.I[2] ||
                     signed.I.Any(k=>k<=0 || k>=f.entityCursor || f.entityPool[k].id!=k) ||
                     f.entityPool[r.I[2]].minerId<=0) return null;
-                if(!FactoryStock.ValidProof(f,signed))
+                bool verified=FactoryStock.ValidProof(f,signed);
+                if(!verified)
                 {
                     var pos=r.Get("miner");
                     if(pos==null || !((f.entityPool[r.I[2]].pos-pos.Point()).sqrMagnitude<.01f)) return null;
@@ -742,7 +902,9 @@ namespace DspLayoutPlanner
                 var s=new Shaft { mine=new RemoteMineSite(f,r.I[0],id,e.pos,e.rot,m.veins.Take(m.veinCount).ToArray()),
                     hub=h,stores=h.storage,sockets=h.slots,targets=m.veins,port=r.I[1],built=tiles,count=tiles.Length,
                     run=tiles.Select(k=>Part(2001,f.entityPool[k].pos,f.entityPool[k].rot)).ToArray() };
-                return s.PaidMiner(h,r.I[0])>0 ? s : null;
+                if(s.PaidMiner(h,r.I[0])<=0) return null;
+                if(verified) foreach(int paid in signed.I) FactoryStock.NoteBuilt(f,paid);
+                return s;
             }
             private bool Same(StationComponent s,int item)
             {
@@ -803,8 +965,18 @@ namespace DspLayoutPlanner
             }
             internal int Mask(StationComponent station,int item)
             {
-                return count==run.Length && Same(station,item) && Prefix() ? 1<<port : 0;
+                // Completed shafts remain inputs when the mine adds a furnace.
+                // Dedicated validates all storage modes and mill receipts separately.
+                return station!=null && stores!=null && stores.Length>0 && stores==station.storage &&
+                    stores[0].itemId==item && stores[0].remoteLogic==ELogisticStorage.Supply &&
+                    stores[0].localLogic==ELogisticStorage.None && PaidMiner(station,item)>0 ? 1<<port : 0;
             }
+            internal void CheckGround()
+            {
+                mine.CheckGround();
+                EnemyGround.Require(mine.factory,run.Skip(count).ToArray());
+            }
+
             internal bool Build(Player actor)
             {
                 var f=mine.factory;
@@ -832,6 +1004,7 @@ namespace DspLayoutPlanner
                     if (count+1==run.Length) f.WriteObjectConn(id,0,true,hub.entityId,port);
                 });
                 if (tile<=0) return false;
+                FactoryStock.NoteBuilt(f,tile);
                 built[count++]=tile;
                 if (!Prefix()) throw new ProductionSiteUnavailable("Remote ore link missing");
                 if (count!=run.Length) return false;
@@ -846,9 +1019,11 @@ namespace DspLayoutPlanner
         {
             if(Entity<=0 || Entity>=factory.entityCursor) return false;
             var e=factory.entityPool[Entity];
-            if(e.id!=Entity || e.protoId!=Miner || (e.pos-Position).sqrMagnitude>0.01f ||
+            if(e.id!=Entity || e.protoId!=machine.item.ID || (e.pos-Position).sqrMagnitude>0.01f ||
                 e.minerId<=0 || e.minerId>=factory.factorySystem.minerCursor) return false;
             var m=factory.factorySystem.minerPool[e.minerId];
+            if(Item==1116) return factory.planet.waterItemId==1116 && m.id==e.minerId && m.entityId==Entity &&
+                m.type==EMinerType.Water;
             if(m.id!=e.minerId || m.entityId!=Entity || m.type!=EMinerType.Vein) return false;
             var live=MiningPlacement.LiveTargets(factory,machine.parameters,machine.paramCount,m.veins,m.veinCount);
             return live!=null && live.Length>0 && live.All(v=>factory.veinPool[v].productId==Item);
@@ -874,6 +1049,16 @@ namespace DspLayoutPlanner
         // payment must never search the planet for a similar looking building.
         [ThreadStatic] private static PlanetFactory completing;
         [ThreadStatic] private static int allocated;
+        private static readonly System.Reflection.FieldInfo freeIds=typeof(PlanetFactory).GetField("entityRecycle",
+            System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic);
+        // Without the allocation hook only the free list tells which number the next building gets.
+        private static int NextId(PlanetFactory f)
+        {
+            int free=f.entityCursor-f.entityCount-1;
+            if(free<=0) return f.entityCursor;
+            var ids=freeIds==null ? null : freeIds.GetValue(f) as int[];
+            return ids!=null && free<=ids.Length ? ids[free-1] : 0;
+        }
         internal static void Allocated(PlanetFactory f,int id)
         {
             if(completing==f && allocated==0) allocated=id;
@@ -959,9 +1144,9 @@ namespace DspLayoutPlanner
                 allocated=0;
                 try
                 {
-                    int next=factory.entityCursor;
+                    int next=NextId(factory), count=factory.entityCount;
                     factory.BuildFinally(worker,pending,loaded,loaded);
-                    entity=allocated==0 && factory.entityCursor==next+1 ? next : allocated;
+                    entity=allocated==0 && factory.entityCount==count+1 ? next : allocated;
                 }
                 finally { completing=previous; allocated=prior; }
             }
@@ -977,6 +1162,9 @@ namespace DspLayoutPlanner
                 {
                     ConstructionClearance.Changed(factory,entity);
                     sites.Remove(key);
+                    // Direct off-world builds have no ChangedOwner job. Keep
+                    // their paid ids in the same removal-aware ownership set.
+                    if(AutomationActor.IsCompanion) FactoryStock.RemoteReceipt(factory,entity);
                     return entity;
                 }
             }

@@ -38,7 +38,7 @@ namespace DspLayoutPlanner
 
         private bool RoomForCharge(IEnumerable<BuildPreview> parts)
         {
-            return ConstructionClearance.Fits(f,parts.Concat(new[]{chargePole}).ToArray());
+            return LandingGround.Fits(f,parts.Concat(new[]{chargePole}).ToArray());
         }
 
         private bool CanAssemble()
@@ -95,7 +95,7 @@ namespace DspLayoutPlanner
                         parts.InsertRange(1+spur.Length,run);
                         parts.Add(arm2);
                         parts.Add(chargePole);
-                        if(!ConstructionClearance.Fits(f,parts.ToArray())) continue;
+                        if(!LandingGround.Fits(f,parts.ToArray())) continue;
                         paired++;
                         long work=machine.desc.workEnergyPerTick+3*arm.prefabDesc.workEnergyPerTick;
                         bool machineReady=false;
@@ -134,12 +134,12 @@ namespace DspLayoutPlanner
             StationSupply.RegisterCompanionShip(worker,hub);
             if(hub.idleShipCount+hub.workShipCount<1) throw new ProductionSiteUnavailable("구리괴 수송선이 필요합니다.");
             hub.warperNecessary=false;
-            hub.tripRangeShips=Math.Max(hub.tripRangeShips,90000*f.planet.star.planets.Max(p=>
-                p.orbitRadius+(p.orbitAroundPlanet==null ? 0 : p.orbitAroundPlanet.orbitRadius)));
-            hub.warpEnableDist=Math.Max(hub.warpEnableDist,hub.tripRangeShips);
+            hub.tripRangeShips=ImportStationPower.ShipRange(Math.Max(hub.tripRangeShips,90000*f.planet.star.planets.Max(p=>
+                p.orbitRadius+(p.orbitAroundPlanet==null ? 0 : p.orbitAroundPlanet.orbitRadius))));
+            hub.warpEnableDist=ImportStationPower.WarpDistance(Math.Max(hub.warpEnableDist,hub.tripRangeShips));
             hub.deliveryShips=100;
             f.transport.SetStationStorage(hub.id,RemoteAssembly.Import,RemoteAssembly.Copper,
-                Math.Min(terminal.desc.stationMaxItemCount,2*GameMain.history.logisticShipCarries),
+                ImportStationPower.SlotLimit(Math.Min(terminal.desc.stationMaxItemCount,2*GameMain.history.logisticShipCarries)),
                 ELogisticStorage.None,ELogisticStorage.Demand,worker);
             f.transport.SetStationStorage(hub.id,RemoteAssembly.Output,product,terminal.desc.stationMaxItemCount,
                 ELogisticStorage.None,ELogisticStorage.Supply,worker);

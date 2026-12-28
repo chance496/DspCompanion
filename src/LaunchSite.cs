@@ -113,7 +113,7 @@ namespace DspLayoutPlanner
                 throw new InvalidOperationException("태양 돛 발사가 가능한 활성 궤도가 없습니다.");
             var existing = new List<Plan>();
 
-            for (int id = 1; id < factory.entityCursor; id++)
+            foreach (int id in DysonForecast.LaunchEntities(factory,equipment.ID))
             {
                 EntityData entity = factory.entityPool[id];
                 if (Owned!=null && !Owned(id) || entity.id != id || entity.protoId != equipment.ID || stalled != null && stalled.Contains(id) ||
@@ -253,7 +253,7 @@ namespace DspLayoutPlanner
                 if (infrastructure == null)
                     continue;
                 rated.Layout = infrastructure.Concat(uses).ToArray();
-                if (!ConstructionClearance.Fits(planet.factory,rated.Layout)) continue;
+                if (!LandingGround.Fits(planet.factory,rated.Layout)) continue;
                 rated.Approach = site.Item2;
                 rated.Walking = site.Item3.Walking;
                 rated.AccessPath=site.Item3.AccessPath;

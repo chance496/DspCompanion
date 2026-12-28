@@ -110,7 +110,7 @@ namespace DspLayoutPlanner
                     if(!RemoteMineSite.Dry(factory,chest) || !RemoteMineSite.Dry(factory,sorter)) continue;
                     parts.Add(chest);
                     parts.Add(sorter);
-                    if(ConstructionClearance.FitsAfterRecovery(factory,parts.ToArray(),ignored,false))
+                    if(LandingGround.FitsAfterRecovery(factory,parts.ToArray(),ignored,false))
                     {
                         if(!inbound) { Output=chest;return true; }
                         sockets.Add(i);

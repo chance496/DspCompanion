@@ -7,6 +7,190 @@ using UnityEngine;
 
 namespace DspLayoutPlanner
 {
+    // The game keeps the ground around the landing capsule free until somebody
+    // has mined it. Its tools measure the distance to the landing point, not a
+    // collider, so the obstacle index cannot know it. Every search asks here.
+    internal static class LandingGround
+    {
+        private sealed class Refusal
+        {
+            internal Vector3 At;
+            internal bool Belt;
+            internal bool ReportCleared;
+            internal long Until;
+            internal int Times;
+        }
+        private static readonly ConditionalWeakTable<PlanetFactory,List<Refusal>> refusals=
+            new ConditionalWeakTable<PlanetFactory,List<Refusal>>();
+        private static float beltSpan=-1;
+        private static long refusedUntil;
+
+        internal static bool Capsule(PlanetFactory f,out Vector3 point)
+        {
+            point=Vector3.zero;
+            var planet=f==null ? null : f.planet;
+            if(!AutomationActor.IsCompanion || planet==null || planet.galaxy==null ||
+                planet.id!=planet.galaxy.birthPlanetId || GameMain.data==null) return false;
+            var history=GameMain.data.history;
+            if(history==null || history.featureKeys==null || !history.SpaceCapsuleExist()) return false;
+            point=planet.birthPoint;
+            return true;
+        }
+
+        private static float Span(PrefabDesc d)
+        {
+            var ext=d.buildCollider.ext;
+            return Mathf.Sqrt(ext.x*ext.x+ext.z*ext.z);
+        }
+
+        private static bool Near(PlanetFactory f,Vector3 capsule,Vector3 p,float span)
+        {
+            return p.magnitude<f.planet.realRadius+3f && (p-capsule).magnitude-span<3.7f;
+        }
+
+        internal static bool Blocks(PlanetFactory f,BuildPreview[] layout)
+        {
+            Vector3 capsule;
+            if(layout==null || !Capsule(f,out capsule)) return false;
+            foreach(var p in layout)
+                if(!p.desc.isInserter && Near(f,capsule,p.lpos,Span(p.desc))) return true;
+            return false;
+        }
+
+        internal static bool Fits(PlanetFactory f,BuildPreview[] layout)
+        {
+            return !Blocks(f,layout) && !Refused(f,layout) && ConstructionClearance.Fits(f,layout);
+        }
+
+        internal static bool FitsAfterRecovery(PlanetFactory f,BuildPreview[] layout,HashSet<int> removing,bool verify)
+        {
+            return !Blocks(f,layout) && ConstructionClearance.FitsAfterRecovery(f,layout,removing,verify);
+        }
+
+        internal static Func<BuildPreview,bool> PowerExtension(PlanetFactory f,BuildPreview[] layout)
+        {
+            var accept=ConstructionClearance.PowerExtension(f,layout);
+            Vector3 capsule;
+            if(!Capsule(f,out capsule)) return accept;
+            if(Blocks(f,layout)) return part=>false;
+            return part=>part!=null && part.desc!=null &&
+                (part.desc.isInserter || !Near(f,capsule,part.lpos,Span(part.desc))) && accept(part);
+        }
+
+        internal static bool FacilityFits(PlanetFactory f,PrefabDesc desc,Vector3 pos,Quaternion rot)
+        {
+            Vector3 capsule;
+            return (!Capsule(f,out capsule) || desc.isInserter || !Near(f,capsule,pos,Span(desc))) &&
+                (desc.isInserter || !RefusedAt(f,pos,desc.isBelt)) &&
+                ConstructionClearance.FacilityFits(f,desc,pos,rot);
+        }
+
+        // The router asks with the middle of the belt, 0.4 above its tile.
+        internal static bool BeltFits(PlanetFactory f,Vector3 center,int attached)
+        {
+            return ClearCapsuleTile(f,center) && ConstructionClearance.BeltFits(f,center,attached);
+        }
+
+        internal static bool ClearCapsuleTile(PlanetFactory f,Vector3 center)
+        {
+            Vector3 capsule;
+            if(Capsule(f,out capsule))
+            {
+                if(beltSpan<0)
+                {
+                    var belt=LDB.items.Select(2001);
+                    if(belt!=null && belt.prefabDesc!=null) beltSpan=Span(belt.prefabDesc);
+                }
+                if(Near(f,capsule,center-center.normalized*.4f,beltSpan<0 ? .5f : beltSpan)) return false;
+            }
+            return !RefusedAt(f,center-center.normalized*.4f,true);
+        }
+
+        internal static void RequireUnpaid(PlanetFactory f,BuildPreview[] layout,Dictionary<BuildPreview,int> built=null)
+        {
+            if(Blocks(f,built==null || layout==null ? layout : layout.Where(p=>!built.ContainsKey(p)).ToArray()))
+                throw new ProductionSiteUnavailable("착륙 캡슐 주변이라 새 위치를 찾습니다.");
+            ConstructionClearance.RequireUnpaid(f,layout,built);
+        }
+
+        // A refusal by the game itself that no search foresaw. The place is left
+        // out for five minutes instead of being chosen again at once. Missing
+        // ground does not come back by waiting, so that place rests for an hour.
+        // Refused again it rests twice as long as before, three hours at most.
+        internal static void Refuse(PlanetFactory f,BuildPreview[] parts)
+        {
+            if(f==null || parts==null || !AutomationActor.IsCompanion) return;
+            foreach(var p in parts)
+            {
+                if(p==null || p.desc.isInserter || p.condition!=EBuildCondition.Collide && p.condition!=EBuildCondition.NeedGround) continue;
+                long now=GameMain.gameTick;
+                var known=refusals.GetOrCreateValue(f);
+                var before=known.FirstOrDefault(r=>!r.ReportCleared && r.Belt==p.desc.isBelt && (r.At-p.lpos).sqrMagnitude<.01f);
+                int times=before==null ? 1 : Math.Min(before.Times+1,7);
+                long until=now+Math.Min(648000L,(p.condition==EBuildCondition.NeedGround ? 216000L : 18000L)<<(times-1));
+                known.RemoveAll(r=>now>=r.Until+648000 || (r.At-p.lpos).sqrMagnitude<.01f);
+                if(known.Count>=32) known.RemoveAt(Math.Max(0,known.FindIndex(r=>now>=r.Until)));
+                known.Add(new Refusal {At=p.lpos,Belt=p.desc.isBelt,Until=until,Times=times});
+                refusedUntil=Math.Max(refusedUntil,until);
+                Debug.Log("DSP Layout Planner site search: place refused item="+p.item.ID+" why="+p.condition+" at="+p.lpos.ToString("F2")+
+                    " capsule="+Blocks(f,new[]{p})+" tick="+GameMain.gameTick+" times="+times);
+                return;
+            }
+        }
+
+        // A new line can pick the very gap the person just made in a paid belt.
+        // Use the existing bounded site exclusions, before committing any parts.
+        internal static void ClearedBelt(PlanetFactory f,Vector3 at)
+        {
+            var known=refusals.GetOrCreateValue(f);
+            known.RemoveAll(r=>GameMain.gameTick>=r.Until+648000 || r.Belt && (r.At-at).sqrMagnitude<.01f);
+            if(known.Count>=32) known.RemoveAt(Math.Max(0,known.FindIndex(r=>GameMain.gameTick>=r.Until)));
+            known.Add(new Refusal {At=at,Belt=true,ReportCleared=true,Until=GameMain.gameTick+36000});
+            refusedUntil=Math.Max(refusedUntil,GameMain.gameTick+36000);
+        }
+
+        private static bool RefusedAt(PlanetFactory f,Vector3 at,bool belt)
+        {
+            List<Refusal> known;
+            if(GameMain.gameTick>=refusedUntil || f==null || !refusals.TryGetValue(f,out known)) return false;
+            foreach(var r in known)
+                if(r.Belt==belt && GameMain.gameTick<r.Until && (at-r.At).sqrMagnitude<(belt ? .36f : 2.25f))
+                {
+                    if(r.ReportCleared)
+                    {
+                        r.ReportCleared=false;
+                        Debug.Log("DSP Layout Planner site search: player cleared belt at="+r.At.ToString("F2")+
+                            " tick="+GameMain.gameTick+" until="+r.Until);
+                    }
+                    return true;
+                }
+            return false;
+        }
+
+        internal static bool Refused(PlanetFactory f,BuildPreview[] layout)
+        {
+            List<Refusal> known;
+            if(GameMain.gameTick>=refusedUntil || f==null || layout==null || !refusals.TryGetValue(f,out known) || known.Count==0) return false;
+            foreach(var r in known)
+            {
+                if(GameMain.gameTick>=r.Until) continue;
+                float range=r.Belt ? .36f : 2.25f;
+                foreach(var p in layout)
+                    if(p.desc.isBelt==r.Belt && !p.desc.isInserter && (p.lpos-r.At).sqrMagnitude<range)
+                    {
+                        if(r.ReportCleared)
+                        {
+                            r.ReportCleared=false;
+                            Debug.Log("DSP Layout Planner site search: player cleared belt at="+r.At.ToString("F2")+
+                                " tick="+GameMain.gameTick+" until="+r.Until);
+                        }
+                        return true;
+                    }
+            }
+            return false;
+        }
+    }
+
     // Keep a failed subproblem with the factory, across goals and planners.
     // Inspired by Graphplan's memoized failures and Kubernetes QueueingHint.
     // Recheck a repeated refusal progressively less often on unchanged ground.

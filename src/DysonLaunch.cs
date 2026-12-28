@@ -218,10 +218,20 @@ namespace DspLayoutPlanner
                 // Verify the old digest before migrating an unbuilt, unclaimed pin.
                 bool migrate=legacyReceipts && LayerId==1 && id==2 && layer==null &&
                     Receipts.Count==0 && Game.dysonSpheres[Star.index]==null;
-                if (Radius!=radius || LayerId!=id && !migrate || structure!=plan.Structure || cells!=plan.Cells ||
-                    panels!=plan.Faces.Length || !digest.SequenceEqual(Hash(plan)))
+                if (Radius!=radius || LayerId!=id && !migrate)
                     throw new InvalidDataException("Sphere order no longer matches the original geometry");
-                if (migrate) { LayerId=id; digest=Hash(plan); }
+                if (migrate) LayerId=id;
+                // Another processor or runtime rounds the same coordinates
+                // differently. The layer in the sky has already been compared
+                // with this plan above, so the saved figures follow it.
+                var current=Hash(plan);
+                if (structure!=plan.Structure || cells!=plan.Cells || panels!=plan.Faces.Length || !digest.SequenceEqual(current))
+                {
+                    UnityEngine.Debug.Log("DSP Layout Planner site search: sphere pin renewed layer="+id+" placed="+(layer!=null)+
+                        " structure="+structure+">"+plan.Structure+" cells="+cells+">"+plan.Cells);
+                    structure=plan.Structure; cells=plan.Cells; panels=plan.Faces.Length;
+                    digest=current;
+                }
             }
             Plan=plan; Layer=layer;
             if (layer!=null && nodes==null && MembersIntact(layer)) RememberBand();
@@ -586,6 +596,7 @@ namespace DspLayoutPlanner
             if(swarm==null || swarm.orbits==null || swarm.orbitCursor<2 || swarm.orbitCursor>21 ||
                 swarm.orbits.Length<swarm.orbitCursor) return false;
             int size=4*(swarm.orbitCursor-1),mask=0;
+            bool hadSky=sky!=null;
             bool changed=sky==null || sky.Length<size, usable=false;
             if(changed) Array.Resize(ref sky,size);
             for(int k=0;k<sky.Length;k+=4)
@@ -601,7 +612,11 @@ namespace DspLayoutPlanner
             }
             changed|=enabledMask>=0 && mask!=enabledMask;
             enabledMask=mask;
-            if(changed) { ++Revision; CompanionNews.Tell("launch.layer",0,LayerId); }
+            if(changed)
+            {
+                ++Revision;
+                if(hadSky && usable) CompanionNews.Tell("launch.layer",0,LayerId);
+            }
             return usable;
         }
         private void BindSky(DysonSphere sphere)
@@ -830,7 +845,35 @@ namespace DspLayoutPlanner
         private Vector3? failedApproachSite;
         private long retryApproachAt;
         private long nextTick;
-        private readonly LaunchSimulation.Progress rocketProgress = new LaunchSimulation.Progress(), sailProgress = new LaunchSimulation.Progress();
+        private readonly LaunchWait rocketProgress = new LaunchWait(), sailProgress = new LaunchWait();
+        private sealed class LaunchWait
+        {
+            private readonly LaunchSimulation.Progress clock=new LaunchSimulation.Progress();
+            internal long Since=-1, Peak;
+            private long received, moves, seen=-1;
+            internal void Reset() { Since=-1; Peak=0; clock.Reset(); }
+            internal long Observe(long tick,long delivered,long flight)
+            {
+                // A supply order or a flight keeps the launcher code away for a long time.
+                if(Since>=0 && seen>=0 && tick-seen>600) { Since+=tick-seen; clock.Extend(tick-seen); }
+                seen=tick;
+                // Expiring sails and cancelled orders can oscillate without a new delivery.
+                if(Since<0 || tick<Since || delivered!=received || delivered+flight>Peak)
+                {
+                    if(tick<Since) Reset();
+                    if(delivered!=received || delivered+flight>Peak) moves++;
+                    Since=tick;
+                    received=delivered;
+                    Peak=Math.Max(Peak,delivered+flight);
+                }
+                return moves;
+            }
+            internal bool Stalled(long tick,long demand,long grace)
+            {
+                if(demand<=0) Since=-1;
+                return clock.Stalled(tick,demand,received,Peak-received,grace);
+            }
+        }
         private int launcherEntity, launcherItem, ammunition, selectedOrbit;
         private double supplyRate;
         private long supplyQuantity;
@@ -1070,8 +1113,9 @@ namespace DspLayoutPlanner
                 var system=factory.factorySystem;
                 if (system==null || system.inserterPool==null || factory.entityPool==null) return false;
                 var live=system.inserterPool.Take(system.inserterCursor).Where(a=>a.id>0).ToArray();
-                var physical=factory.entityPool.Take(factory.entityCursor).Where(e=>e.id>0 && e.protoId==equipment &&
-                    (pin==null ? FactoryStock.Generation(factory,e.id)>0 : pin.Valid(e.id,equipment))).ToDictionary(e=>e.id,e=>0.0);
+                var physical=new Dictionary<int,double>();
+                foreach(int id in DysonForecast.LaunchEntities(factory,equipment))
+                    if(pin==null ? FactoryStock.Generation(factory,id)>0 : pin.Valid(id,equipment)) physical.Add(id,0);
                 double shared;
                 if (!LaunchFeed.DedicatedExports(factory,box,ammo,equipment,physical,live.ToLookup(a=>a.pickTarget),live.ToLookup(a=>a.insertTarget),out shared)) return false;
                 var sphere=GameMain.data.dysonSpheres[factory.planet.star.index];
@@ -1578,11 +1622,11 @@ namespace DspLayoutPlanner
             if (context!=null)
             {
                 if (!context.AtHome(player) || OpenDemand(type)<=0 || !AutoBuilder.CanStartSurfaceOrder(player) ||
-                    candidate.Source!=null && !IsOpen(candidate.Source) || !ConstructionClearance.Fits(factory,candidate.Layout))
+                    candidate.Source!=null && !IsOpen(candidate.Source) || !LandingGround.Fits(factory,candidate.Layout))
                     return false;
                 if (candidate.CheckAmmunition!=null && !MallStock.In(factory).Any(box=>
                     box.Entity==candidate.SourceBox && candidate.CheckAmmunition(box))) return false;
-                ConstructionClearance.RequireUnpaid(factory,candidate.Layout);
+                LandingGround.RequireUnpaid(factory,candidate.Layout);
             }
             if (!double.IsInfinity(window) && candidate.Layout.GroupBy(p => p.item.ID).Any(group =>
                 group.Count() > player.package.GetItemCount(group.Key) + MallStock.CollectableCount(factory, group.Key))) return false;
@@ -1672,12 +1716,10 @@ namespace DspLayoutPlanner
                     if (chain != null)
                         chain.ResumeAfterExpedition(outlet);
                     if (mall != null) mall.Resume(outlet);
-                    rocketProgress.Reset();
-                    sailProgress.Reset();
                 }
                 return;
             }
-            try { TickLaunch(); }
+            try { long costAt=PlanCost.Start(); TickLaunch(); PlanCost.End("launch",costAt); }
             catch (SupplyShortage shortage)
             {
                 var order=task as ProductionChain;
@@ -1706,7 +1748,7 @@ namespace DspLayoutPlanner
             {
                 try
                 {
-                    mall.Freight.Tick();
+                    { long costAt=PlanCost.Start(); mall.Freight.Tick(); PlanCost.End("launchFreight",costAt); }
                     Status = mall.Status;
                     if (mall.Freight.Complete) mall.Finish(supplies);
                 }
@@ -1720,7 +1762,7 @@ namespace DspLayoutPlanner
                 player.controller.actionBuild.active || player.inhandItemId != 0 || game.dysonSpheres[planet.star.index] != sphere)
                 throw new InvalidOperationException("플레이어 또는 항성의 상태가 바뀌어 스피어 발사를 정지했습니다.");
             long tick = GameMain.gameTick;
-            if (tick < nextTick) return;
+            if (tick < nextTick || MuzzleClearance.WaitForGround(factory)) return;
             nextTick = tick + 6;
             if (targetLayer != null && sphere.GetLayer(targetLayer.id) != targetLayer)
             {
@@ -1783,7 +1825,7 @@ namespace DspLayoutPlanner
             {
                 try
                 {
-                    mall.Job.Tick();
+                    { long costAt=PlanCost.Start(); mall.Job.Tick(); PlanCost.End("launchJob",costAt); }
                     Status = status + "\n" + mall.Status;
                     if (mall.Job.Complete) mall.Finish(supplies);
                 }
@@ -1863,16 +1905,16 @@ namespace DspLayoutPlanner
             long rocketNeed = LaunchSimulation.Uncommitted(StructureTarget - built, rocketFlight, 0);
             long sailNeed = LaunchSimulation.Uncommitted(Math.Min(open, plannedCells - cells), sailFlight, 0);
             long siloService, sailService;
-            Bank siloBank = ServiceRow(Silo, built + rocketFlight, tick, out siloService);
-            Bank sailBank = ServiceRow(Ejector, cells + sailFlight, tick, out sailService);
+            Bank siloBank = ServiceRow(Silo, rocketProgress.Observe(tick,built,rocketFlight), tick, out siloService);
+            Bank sailBank = ServiceRow(Ejector, sailProgress.Observe(tick,cells,sailFlight), tick, out sailService);
             bool hasSilo = siloBank != null, hasEjector = sailBank != null;
             int loadedSilo = -1, loadedEjector = -1;
             var singleSilo = hasSilo ? null : GetStandalone(Silo, out loadedSilo);
             var singleEjector = hasEjector ? null : GetStandalone(Ejector, out loadedEjector);
             bool bothNeeded = rocketNeed > 0 && sailNeed > 0;
             long grace = Math.Max(90000L, (long)(Math.Abs(planet.rotationPeriod) * 180));
-            bool siloStalled = rocketProgress.Stalled(tick, hasSilo || singleSilo != null ? rocketNeed : 0, built, rocketFlight, grace);
-            bool sailStalled = sailProgress.Stalled(tick, hasEjector || singleEjector != null ? sailNeed : 0, cells, sailFlight, grace);
+            bool siloStalled = rocketProgress.Stalled(tick, hasSilo || singleSilo != null ? rocketNeed : 0, grace);
+            bool sailStalled = sailProgress.Stalled(tick, hasEjector || singleEjector != null ? sailNeed : 0, grace);
             bool rockets = LaunchSimulation.ServiceRockets(rocketNeed, sailNeed, hasSilo || singleSilo != null,
                 hasEjector || singleEjector != null,
                 Math.Max(siloService, StandaloneUrgency(Silo, loadedSilo)), Math.Max(sailService, StandaloneUrgency(Ejector, loadedEjector)));
@@ -1923,6 +1965,8 @@ namespace DspLayoutPlanner
             }
             if (rockets ? siloStalled : sailStalled)
             {
+                UnityEngine.Debug.Log("DSP Layout Planner site search: wait ended item="+(rockets ? 1503 : 1501)+
+                    " for=launch ticks="+(tick-(rockets ? rocketProgress : sailProgress).Since)+" cause=no-launch-progress");
                 Bank idle = rockets ? siloBank : sailBank;
                 if (idle != null)
                 {
@@ -2124,7 +2168,7 @@ namespace DspLayoutPlanner
                 tail=Math.Max(tail,d.PlanCP*d.Interval/(3600d*d.Nodes));
             var pair=offers.Where(q=>q.Pad!=null).Select(q=>q.Pad).ToArray();
             bool compatible=pair.Length<2 || pair[0].SourceId!=pair[1].SourceId &&
-                ConstructionClearance.Fits(factory,pair[0].Layout.Concat(pair[1].Layout).ToArray());
+                LandingGround.Fits(factory,pair[0].Layout.Concat(pair[1].Layout).ToArray());
             // One quote per purpose and stream. A producer is a separate action.
             // It cannot lift the throughput of an unrelated dedicated inlet.
             Func<int[],double> score=order=>{
@@ -2808,7 +2852,7 @@ namespace DspLayoutPlanner
                     return;
                 }
                 if (placingLauncher && site.Launchers == null && task is AutoBuilder &&
-                    !((AutoBuilder)task).HasCommittedConstruction && !ConstructionClearance.Fits(factory,site.Layout))
+                    !((AutoBuilder)task).HasCommittedConstruction && !LandingGround.Fits(factory,site.Layout))
                 {
                     failedApproachSite=site.Layout[site.Layout.Length-1].lpos;
                     retryApproachAt=GameMain.gameTick+3600;
@@ -2915,10 +2959,12 @@ namespace DspLayoutPlanner
                     CheckBanks();
                 }
                 placingLauncher = false;
+                (launcherItem == Silo ? rocketProgress : sailProgress).Reset();
             }
+            // A new ammunition line needs time for its first delivery.
+            else if (chain != null) (launcherItem == Silo ? rocketProgress : sailProgress).Reset();
             task.Dispose();
             task = null;
-            (launcherItem == Silo ? rocketProgress : sailProgress).Reset();
         }
 
         private long[] SupplyCapacity()
@@ -3169,11 +3215,14 @@ namespace DspLayoutPlanner
                 if (type == Silo && target.siloId <= 0 || type == Ejector && target.ejectorId <= 0) continue;
                 int loaded = type == Silo ? system.siloPool[target.siloId].bulletCount : system.ejectorPool[target.ejectorId].bulletCount;
                 var path = factory.cargoTraffic.GetCargoPath(factory.cargoTraffic.beltPool[source.beltId].segPathId);
-                if (loaded == 0 && !(arm.itemId == ammunition && arm.itemCount > 0) &&
-                    (path == null || path.GetItemIdAtRear() != ammunition) && FactoryStock.LauncherRate(factory, target.id) <= 0) continue;
+                // A verified receipt identifies the exact paid arm and belt even when dry.
+                bool dry = loaded == 0 && !(arm.itemId == ammunition && arm.itemCount > 0) &&
+                    (path == null || path.GetItemIdAtRear() != ammunition) && FactoryStock.LauncherRate(factory, target.id) <= 0;
+                if (dry && context==null) continue;
                 double power = Math.Min(grid.AvailableFraction(target.id, false), grid.AvailableFraction(arm.entityId, false));
                 var window = survey.Evaluate(target.pos, proto.prefabDesc, power);
                 if (window.Shots <= 0) continue;
+                if(dry) UnityEngine.Debug.Log("DSP Layout Planner site search: dry paid launcher item="+ammunition+" entity="+target.id);
                 RegisterRow(type, new[] { target.id }, new[] { window.Orbit },
                     new LaunchSite.Plan { Power = power, Rate = window.Shots * 3600.0 / survey.WindowTicks });
                 owned.Add(target.id);
@@ -3200,7 +3249,9 @@ namespace DspLayoutPlanner
         private long EmptySince(Bank bank, long committed, long tick)
         {
             long loaded=Loaded(bank);
-            long overdue=bank.Feed.Observe(tick,committed,loaded,bank.Design.Rate);
+            // Repricing a dry ejector can give zero rate. Bound the service
+            // inspection to ten minutes without changing production credit.
+            long overdue=bank.Feed.Observe(tick,committed,loaded,context==null ? bank.Design.Rate : Math.Max(.3,bank.Design.Rate));
             // On an independent belt bank, an empty magazine can simply
             // mean the last round just launched. A second, bounded delivery
             // window is cheaper than ordering a new raw-to-rocket factory.

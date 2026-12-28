@@ -7,6 +7,35 @@ namespace DspLayoutPlanner
     {
         // UIStationWindow uses 3 MW slider steps and the range prefab work/2 through work*5.
         private const long Step=50000;
+
+        // Keep zero for a closed slot. Round positive quotas up to a slider step.
+        internal static int SlotLimit(int units)
+        {
+            return units<=0 ? 0 : (units+99)/100*100;
+        }
+
+        // Round up to the next setting in UIStationWindow's vessel and warper controls.
+        internal static double ShipRange(double metres)
+        {
+            double ly=Math.Max(1,Math.Ceiling(metres/2400000));
+            return 2400000*(ly<=20 ? ly : ly<=60 ? 2*Math.Ceiling(ly/2) : 10000);
+        }
+
+        // A warp bid needs a threshold the quoted lane will actually cross.
+        internal static double WarpThreshold(double metres)
+        {
+            double au=Math.Max(.5,metres/40000);
+            return 40000*(au<=3 ? Math.Floor(2*au)/2 : au<=12 ? Math.Floor(au) :
+                au<60 ? Math.Min(20,2*Math.Floor(au/2)) : 60);
+        }
+
+        internal static double WarpDistance(double metres)
+        {
+            double au=Math.Max(.5,metres/40000);
+            return 40000*(au<=3 ? Math.Ceiling(2*au)/2 : au<=12 ? Math.Ceiling(au) :
+                au<=20 ? 2*Math.Ceiling(au/2) : 60);
+        }
+
         internal static long MinimumCharge(PrefabDesc desc) { return Math.Max(Step,desc.workEnergyPerTick/2/Step*Step); }
         internal static long FeedArmLoad()
         {

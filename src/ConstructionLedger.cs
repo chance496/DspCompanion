@@ -18,6 +18,8 @@ namespace DspLayoutPlanner
         // duplicate, which must never be completed automatically.
         internal int BlockedPartNumber;
         internal long NextClearanceCheck;
+        internal long FogUntil;
+        internal Dictionary<int,long> FogChecks;
         internal int StockItem, StockIndex = -1;
         internal double StockRate, MinimumPower = 1;
         // A positive pair identifies paid accumulator construction awaiting collection.

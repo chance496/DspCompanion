@@ -19,16 +19,22 @@ namespace DspLayoutPlanner
             var sound=AccessTools.Method(typeof(VFAudio),"Create",new[]{typeof(int),typeof(Transform),
                 typeof(Vector3),typeof(bool),typeof(int),typeof(int),typeof(long)});
             var effect=AccessTools.Method(typeof(VFEffectEmitter),"Emit",new[]{typeof(int),typeof(Vector3),typeof(Quaternion)});
+            // Without the planet substitution a distant worker uses the human's gas world.
+            bool localized=false;
+            int sounds=0,effects=0;
             foreach (var op in instructions)
             {
                 if (op.opcode==OpCodes.Call)
                 {
-                    if (Equals(op.operand,local)) op.operand=planet;
-                    else if (Equals(op.operand,sound)) op.operand=AccessTools.Method(typeof(WorkerMining),"Sound");
-                    else if (Equals(op.operand,effect)) op.operand=AccessTools.Method(typeof(WorkerMining),"Effect");
+                    if (local!=null && planet!=null && Equals(op.operand,local)) { op.operand=planet; localized=true; }
+                    else if (Equals(op.operand,sound)) { op.operand=AccessTools.Method(typeof(WorkerMining),"Sound"); sounds++; }
+                    else if (Equals(op.operand,effect)) { op.operand=AccessTools.Method(typeof(WorkerMining),"Effect"); effects++; }
                 }
                 yield return op;
             }
+            if(!localized) throw new MissingMethodException("DSP Companion cannot localize PlayerAction_Mine.GameTick");
+            if(sounds!=3 || effects!=3)
+                Companion.HookFailure("mining effects",new MissingMethodException("Replaced audio="+sounds+" effects="+effects));
         }
 
         private static void Effect(int id,Vector3 position,Quaternion rotation)

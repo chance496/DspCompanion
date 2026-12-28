@@ -162,6 +162,33 @@ namespace DspLayoutPlanner
             return ConstructionClearance.Warm(f) && ready;
         }
 
+        // Check at the cursor owner, before spending a candidate or a retry.
+        // Several owners can run in one tick. Bound the shared cold interval
+        // in game ticks, even if a search is polled repeatedly in one frame.
+        private long coldStart=-1,coldAsked;
+        internal static bool WaitForGround(PlanetFactory f)
+        {
+            if(f==null || f.planet==null) return false;
+            var map=For(f);
+            long now=GameMain.gameTick;
+            if(ConstructionClearance.PoolsValid(f) && Ready(f))
+            {
+                if(map.coldStart>=0)
+                    Debug.Log("DSP Layout Planner site search: ground ready planet="+f.planet.id+
+                        " tick="+now+" after="+(now-map.coldStart));
+                map.coldStart=-1;
+                return false;
+            }
+            if(now<map.coldAsked || now-map.coldAsked>60) map.coldStart=-1;
+            map.coldAsked=now;
+            if(map.coldStart==-2) return false;
+            if(map.coldStart<0 || now<map.coldStart) map.coldStart=now;
+            if(now-map.coldStart<1800) return true;
+            map.coldStart=-2;
+            Debug.Log("DSP Layout Planner site search: ground timeout planet="+f.planet.id+" tick="+now);
+            return false;
+        }
+
         private bool World(PlanetFactory f,PrefabDesc d,Vector3 p,Quaternion q,HashSet<int> removing)
         {
             if(!d.isEjector && (guns.Count==0 && Reserved.Length==0 || d.isInserter ||
@@ -239,7 +266,7 @@ namespace DspLayoutPlanner
 
         internal static Func<BuildPreview,bool> PowerExtension(PlanetFactory f,BuildPreview[] layout)
         {
-            var accept=ConstructionClearance.PowerExtension(f,layout);
+            var accept=LandingGround.PowerExtension(f,layout);
             var planned=layout.Where(p=>p.desc.isEjector).ToArray();
             return part=>{
                 foreach(var gun in planned)
@@ -254,6 +281,35 @@ namespace DspLayoutPlanner
     // every other belt, sorter, building, vein and pending ghost in view.
     internal static partial class ConstructionClearance
     {
+        // Only for a new row with no live sorter sockets. Keep one reservation
+        // set across slices. Verify all cross-part collisions together, against
+        // the live world, and report the original arm to the repair handler.
+        internal static IEnumerable<int> RowReservations(PlanetFactory f,BuildPreview[] layout,Dictionary<BuildPreview,int> built)
+        {
+            RequirePools(f);
+            var quote=new SorterPlacement.Quote(f,layout,built);
+            var checkedLayout=(BuildPreview[])layout.Clone();
+            int arms=0;
+            for(int i=0;i<layout.Length;i++)
+            {
+                var part=layout[i];
+                SorterPlacement.RequireItem(f,part);
+                if(!part.desc.isInserter) continue;
+                try { checkedLayout[i]=quote.Reserve(part); }
+                catch(RejectedSorterSite error) { throw new RejectedSorterSite(part,error.Message); }
+                if(++arms%8==0) yield return 1;
+            }
+            if(arms%8!=0) yield return 1;
+            RequirePools(f);
+            try { RequireNoConflict(f,checkedLayout); }
+            catch(RejectedSorterSite error)
+            {
+                int i=Array.IndexOf(checkedLayout,error.Arm);
+                if(i<0 || layout[i]==error.Arm) throw;
+                throw new RejectedSorterSite(layout[i],error.Message);
+            }
+        }
+
         internal static bool SprayFits(PlanetFactory f,BuildPreview p,bool quoting,int ghost=0)
         {
             if(!PoolsValid(f) || !AutomationActor.IsCompanion || !SorterPlacement.ValidItem(f,p) ||
@@ -567,6 +623,7 @@ namespace DspLayoutPlanner
             private readonly int existing;
             private readonly Dictionary<BeltRouting.Cell,BuildPreview> tiles=new Dictionary<BeltRouting.Cell,BuildPreview>();
             private bool invalid,single;
+            internal bool OneFace { get { return single; } }
             private readonly bool preview;
             internal string Diagnostic { get { return "invalid="+invalid+" collider="+string.Join(",",new[]{0,90}.Select(yaw=>{
                 var s=new Shape(LDB.items.Select(2310).prefabDesc,yaw);
@@ -718,6 +775,12 @@ namespace DspLayoutPlanner
                 if(a==null) return false;
                 var b=west==0 ? null : Spec(west,westCount,cascade ? a.Result : 0);
                 if(west!=0 && b==null || cascade && (b==null || !b.R.Items.Contains(a.Result) || b.In.Length>2)) return false;
+                if(cascade && !single && b!=null && b.Stacks<2 && a.Stacks>1)
+                {
+                    single=true;
+                    a=Spec(east,eastCount,0);
+                    b=Spec(west,westCount,a.Result);
+                }
                 if(east==104) return Collider(a);
                 Rows(a,1,null,cascade ? b : null);
                 if(b!=null) Rows(b,-1,cascade ? a : null,null);
@@ -900,7 +963,7 @@ namespace DspLayoutPlanner
                     var p=grid.World(at);
                     float rise=Math.Max(0,i-1)*4f/(3*LearnedPatterns.RampSteps);
                     if(!clear(p+p.normalized*(.4f+rise)) ||
-                        !ConstructionClearance.BeltFits(f,p+p.normalized*(.4f+rise),0)) return false;
+                        !LandingGround.BeltFits(f,p+p.normalized*(.4f+rise),0)) return false;
                     line.Add(at);
                     at=BeltSurfaceGrid.Step(at,heading);
                 }
@@ -908,7 +971,7 @@ namespace DspLayoutPlanner
                     if(line.Contains(c) || tail.Contains(c) || !grid.Contains(c)) return false;
                     var p=grid.World(c);
                     var center=p+p.normalized*(.4f+4f/3);
-                    return (c.Equals(goal) || clear(center)) && ConstructionClearance.BeltFits(f,center,0);
+                    return (c.Equals(goal) || clear(center)) && LandingGround.BeltFits(f,center,0);
                 };
                 if(!open(at) || !open(goal)) return false;
                 var route=BeltRouting.Find(at,heading,goal,arrival,open,480,grid.Neighbors);
@@ -978,7 +1041,8 @@ namespace DspLayoutPlanner
                     if(i<3)
                     {
                         if(stack==0) Lane(id,90,true,false,3,1-i,x+s.Pitch+4,1-i);
-                        Arm(unit,s.Negative[i],x,1-i,i+1,id,45,true);
+                        // Two span-two Mk.I arms cap red at 90/min even with a full tower.
+                        Arm(unit,s.Negative[i],x,1-i,i+1,id,i==1 && h.ItemUnlocked(2012) ? 90 : 45,true);
                     }
                     else
                     {

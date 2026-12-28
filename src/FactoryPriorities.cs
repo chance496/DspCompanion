@@ -418,6 +418,21 @@ namespace DspLayoutPlanner
             return kit.AfterBelts().Concat(BootstrapPolicy.WorkshopForPhaseA()).Any(id=>kit.Due(id)>0);
         }
 
+        // Stock for later buildings can wait until the first station stands. Its parts need the same hands.
+        private long nextStationNote;
+        private bool StationFirst(long tick)
+        {
+            var industry=RemoteIndustry.Current;
+            if(industry==null || !industry.Scaling || industry.Campaign.Controller==null ||
+                !industry.Campaign.Controller.StationFirst()) return false;
+            if(tick>=nextStationNote)
+            {
+                nextStationNote=tick+36000;
+                UnityEngine.Debug.Log("DSP Layout Planner site search: supplier waits for station tick="+tick);
+            }
+            return true;
+        }
+
         internal bool NextSupplier(SurfaceOutlet[] known)
         {
             if(!SupplierDue()) return false;
@@ -434,6 +449,7 @@ namespace DspLayoutPlanner
             // machines before their material path is usable can consume that kit.
             if(load.Production(2001)<=0) return false;
             if(TryDistrict(player,known)) return true;
+            if(StationFirst(tick)) return false;
             if(!history.ItemUnlocked(ThermalFuelBudget.Plant) && history.TechUnlocked(BootstrapPolicy.BasicAssembling) &&
                unlockOrder!=null && unlockOrder.Any(t=>t.ID==1412) && (history.currentTech==0 || history.currentTech==1412))
             {

@@ -82,7 +82,7 @@ namespace DspLayoutPlanner
                 traffic==null || traffic.beltPool==null || belt<=0 || belt>=traffic.beltCursor ||
                 belt>=traffic.beltPool.Length || traffic.beltPool[belt].id!=belt) return false;
             int target=traffic.beltPool[belt].entityId;
-            if (target<=0 || target>=f.entityCursor || f.entityPool[target].id!=target ||
+            if (target<=0 || target>=f.entityCursor || target>=f.entityPool.Length || f.entityPool[target].id!=target ||
                 f.entityPool[target].beltId!=belt || f.entityConnPool==null ||
                 Math.Max(target,hub.entityId)>=f.entityConnPool.Length/16) return false;
             bool sends,reverse; int peer,slotAtBelt,back,original;
@@ -166,6 +166,7 @@ namespace DspLayoutPlanner
             int limit = LogisticsSimulation.BeltFeedLimit(requested, Interlocked.Read(ref exported), stock.count, stock.remoteOrder, maximum, minimum);
             if (limit == 0 && stock.remoteOrder > 0 && lastDemand == ELogisticStorage.Demand)
                 limit = (int)Math.Min(maximum, Math.Max(minimum, Remaining()));
+            limit = ImportStationPower.SlotLimit(limit);
             ELogisticStorage demand = limit > 0 ? ELogisticStorage.Demand : ELogisticStorage.None;
             if (limit == 0)
                 limit = lastLimit;
@@ -212,9 +213,18 @@ namespace DspLayoutPlanner
                 // The native output method uses the same reentrant monitor. Holding it across
                 // the observation keeps concurrent ship arrivals out of the belt-withdrawal delta.
                 Monitor.Enter(stock);
-                __state = observation;
-                for (int i = 0; i < feeds.Length; i++)
-                    counts[i] = feeds[i].slot < stock.Length && feeds[i].Valid() ? stock[feeds[i].slot].count : -1;
+                try
+                {
+                    for (int i = 0; i < feeds.Length; i++)
+                        counts[i] = feeds[i].slot < stock.Length && feeds[i].Valid() ? stock[feeds[i].slot].count : -1;
+                    __state = observation;
+                }
+                catch(Exception ex)
+                {
+                    // Never pass an incomplete sample to the finalizer or block native output.
+                    Monitor.Exit(stock);
+                    Companion.HookFailure("station observation",ex);
+                }
             }
 
             [HarmonyFinalizer]

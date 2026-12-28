@@ -2,19 +2,72 @@ using UnityEngine;
 
 namespace DspLayoutPlanner
 {
+    // Inclusive wall times on the campaign thread. Enable only in a profiling build.
+    internal static class PlanCost
+    {
+        internal static readonly bool Enabled=false;
+        private sealed class Sample
+        {
+            internal long Count,Max,Sum,PeakTick,Over;
+        }
+        private static readonly System.Collections.Generic.Dictionary<string,Sample> samples=
+            new System.Collections.Generic.Dictionary<string,Sample>();
+        private static long hour=-1;
+        internal static long TileChecks,TileHits;
+        internal static long Start()
+        {
+            return Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        }
+        internal static void End(string step,long start)
+        {
+            if(!Enabled || step==null) return;
+            long elapsed=System.Diagnostics.Stopwatch.GetTimestamp()-start;
+            Sample s;
+            if(!samples.TryGetValue(step,out s)) samples.Add(step,s=new Sample());
+            s.Count++;
+            s.Sum+=elapsed;
+            if(elapsed>System.Diagnostics.Stopwatch.Frequency/250) s.Over++;
+            if(elapsed>s.Max) { s.Max=elapsed; s.PeakTick=GameMain.gameTick; }
+        }
+        internal static void Report()
+        {
+            long now=GameMain.gameTick/216000;
+            if(hour==now) return;
+            double ms=1000d/System.Diagnostics.Stopwatch.Frequency;
+            if(hour>=0 && hour<now)
+                foreach(var pair in samples)
+                {
+                    var s=pair.Value;
+                    Debug.Log("DSP Layout Planner site search: cost step="+pair.Key+" n="+s.Count+
+                        " max="+(s.Max*ms).ToString("F3",System.Globalization.CultureInfo.InvariantCulture)+
+                        " sum="+(s.Sum*ms).ToString("F3",System.Globalization.CultureInfo.InvariantCulture)+
+                        " hour="+hour+" peak="+s.PeakTick+" over4="+s.Over);
+                }
+            if(TileChecks>0) Debug.Log("DSP Layout Planner site search: cost tiles hour="+hour+" reused="+TileHits+" checks="+TileChecks);
+            TileChecks=TileHits=0;
+            samples.Clear();
+            hour=now;
+        }
+    }
+
     internal static class SearchBudget
     {
         private static readonly System.Collections.Generic.Queue<float> frames=new System.Collections.Generic.Queue<float>();
         private static double seconds, remaining;
         private static long tick=-1;
         private static GameData game;
+        internal static void ForgetGame()
+        {
+            game=null;
+            frames.Clear();
+            seconds=remaining=0;
+            tick=-1;
+        }
 
         internal static bool HasFrames { get { return game==GameMain.data && frames.Count!=0; } }
         internal static void Reset()
         {
-            frames.Clear();
-            seconds=remaining=0;
-            tick=-1;
+            ForgetGame();
             game=GameMain.data;
         }
 
@@ -53,7 +106,7 @@ namespace DspLayoutPlanner
 
     internal static class GroundNews
     {
-        private sealed class Log
+        internal sealed class Log
         {
             internal readonly Vector3[] Points=new Vector3[512];
             internal readonly int[] Ids=new int[512];
@@ -61,6 +114,10 @@ namespace DspLayoutPlanner
         }
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<PlanetFactory,Log> changes=
             new System.Runtime.CompilerServices.ConditionalWeakTable<PlanetFactory,Log>();
+
+        // The weak table keeps one log for the lifetime of a factory. A site
+        // already holds that factory, so read revisions without two table locks.
+        internal static Log WatchGround(PlanetFactory f) { return changes.GetOrCreateValue(f); }
 
         internal static bool Live(PlanetFactory f,int id)
         {
@@ -267,6 +324,7 @@ namespace DspLayoutPlanner
             private readonly ConstructionClearance.MapVersion map;
             private readonly int entities, built, ghosts, pending, plants, vegetation, veins, deposits, revision;
             private readonly int news,terrain;
+            private readonly GroundNews.Log changes;
 
             internal SiteState(PlanetFactory f)
             {
@@ -277,7 +335,8 @@ namespace DspLayoutPlanner
                 veins = f.veinCursor; deposits = f.veinCount;
                 map = ConstructionClearance.Observe(f);
                 revision = map.Revision;
-                news=GroundNews.Revision(f); terrain=GroundNews.Terrain(f);
+                changes=GroundNews.WatchGround(f);
+                news=changes.Revision; terrain=changes.Terrain;
             }
 
             internal bool Clear(PlanetFactory f,GroundNews.Bounds area)
@@ -294,7 +353,7 @@ namespace DspLayoutPlanner
                     ghosts == f.prebuildCursor && pending == f.prebuildCount &&
                     plants == f.vegeCursor && vegetation == f.vegeCount &&
                     veins == f.veinCursor && deposits == f.veinCount && !map.Retired && revision == map.Revision &&
-                    news==GroundNews.Revision(f) && terrain==GroundNews.Terrain(f);
+                    news==changes.Revision && terrain==changes.Terrain;
             }
         }
 
@@ -330,6 +389,14 @@ namespace DspLayoutPlanner
             return (Vector3 position, out Vector3 ground) => TryStand(planet, position, out ground);
         }
 
+        // The game's belt tool takes water for ground: BuildTool_Path has no condition about it and sets a belt on
+        // the sea at the same height as on land. Only machines, poles and chests need something under their feet.
+        internal static bool CarriesBelt(PlanetData planet, Vector3 position)
+        {
+            Vector3 ground;
+            return AutomationActor.IsCompanion || TryDry(planet, position, out ground);
+        }
+
         internal static bool TryDry(PlanetData planet, Vector3 position, out Vector3 ground)
         {
             Vector3 up = position.normalized;
@@ -353,6 +420,13 @@ namespace DspLayoutPlanner
             return false;
         }
 
+        // BuildTool_Click wants ground at every foot, at most 0.3 under the base
+        // level. A dry hollow at the shore passes the test above and is refused.
+        internal static bool Sunk(PlanetData planet, PrefabDesc desc, Vector3 ground)
+        {
+            return !AutomationActor.Away && ground.magnitude - planet.realRadius < -0.29f - desc.landOffset;
+        }
+
         internal static bool SegmentOpen(PlanetData planet, Vector3 from, Vector3 to)
         {
             if(CompanionTransit.On(planet)) return from.sqrMagnitude>1 && to.sqrMagnitude>1;
@@ -362,7 +436,7 @@ namespace DspLayoutPlanner
         internal static bool FacilityFits(PlanetData planet, PrefabDesc desc, Vector3 position, Quaternion rotation)
         {
             if (planet==null || !MuzzleClearance.Fits(planet.factory,desc,position,rotation)) return false;
-            if (!ConstructionClearance.FacilityFits(planet.factory, desc, position, rotation)) return false;
+            if (!LandingGround.FacilityFits(planet.factory, desc, position, rotation)) return false;
             if (desc.isLab && LabAt(planet.factory, position, false)) return false;
             int obstacles = ObstacleMask | (1 << (int)Layer.BuildPreview) | Plants;
             ColliderData collider = desc.buildCollider;
@@ -400,7 +474,8 @@ namespace DspLayoutPlanner
             Vector3 ground;
             if (desc.landPoints != null)
                 foreach (var point in desc.landPoints)
-                    if (!TryDry(planet, position + rotation * new Vector3(point.x, 0, point.z), out ground))
+                    if (!TryDry(planet, position + rotation * new Vector3(point.x, 0, point.z), out ground) ||
+                        Sunk(planet, desc, ground))
                         return false;
             return true;
         }

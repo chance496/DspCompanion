@@ -29,7 +29,19 @@ namespace DspLayoutPlanner
             stockRate=1;
             summary="철 주괴 생산지로 구리 잉곳 공급";
             Status=summary+" · 벨트 경로 조사 중";
-            siteSearch=FindPlateLink(iron,copper).GetEnumerator();
+            siteSearch=SurfaceSupply.SurveySites(FindPlateLink(iron,copper),RetryWorkshop).GetEnumerator();
+        }
+
+        private IEnumerable<int> SurveyProduction(LayoutPlanner planner)
+        {
+            return SurfaceSupply.SurveySites(SelectSite(planner));
+        }
+
+        private bool RetryWorkshop()
+        {
+            if(!WorkshopUnavailable) return false;
+            Complete=WorkshopUnavailable=false;
+            return true;
         }
 
         private IEnumerable<int> FindPlateLink(Vector3 iron,Vector3 copper)
@@ -64,12 +76,12 @@ namespace DspLayoutPlanner
                 feed.Head=lane[0];
                 feed.Parts=parts;
                 feed.Cells=parts.Count(p=>p.desc.isBelt);
-                if (feed.Cells>400) { result="limit"; continue; }
+                if (feed.Cells>SurfaceSupply.LongestFeed) { result="limit"; continue; }
                 var box=parts.Single(p=>p.desc.isStorage);
                 Vector3 stand; float walk;
                 result="clearance";
                 if (!paths.TryApproach(box.lpos,6,out stand,out walk,p=>SurfaceSupply.OutsideFacility(p,box,.8f)) ||
-                    !SurfaceSupply.PreservesExits(factory,parts) || !ConstructionClearance.Fits(factory,parts) ||
+                    !SurfaceSupply.PreservesExits(factory,parts) || !LandingGround.Fits(factory,parts) ||
                     parts[0].desc.isInserter && !BoxLinkAvailable(parts[0])) continue;
                 yield return 0;
                 long watts; int cost; double extra,drones;
@@ -80,11 +92,11 @@ namespace DspLayoutPlanner
                 var all=gridParts.Concat(parts).ToArray();
                 yield return 0;
                 result="unreachable";
-                if (!ConstructionClearance.Fits(factory,all) || !WorksitesReachable(paths,all,stand,reach)) continue;
+                if (!SurfaceSupply.KeepsMiners(factory,all) || !LandingGround.Fits(factory,all) || !WorksitesReachable(paths,all,stand,reach)) continue;
                 yield return 0;
                 feed.Parts=parts.Concat(gridParts).ToArray();
                 feed.Cells=feed.Parts.Count(p=>p.desc.isBelt);
-                result=feed.Cells>400 ? "limit" : PriceInlet(feed,budget,new Dictionary<int,int>());
+                result=feed.Cells>SurfaceSupply.LongestFeed ? "limit" : PriceInlet(feed,budget,new Dictionary<int,int>());
                 if (result=="too-costly" || result==null)
                 {
                     feed.Cost+=extra+drones+walk/(60*Math.Max(.1,player.mecha.walkSpeed));
@@ -99,7 +111,7 @@ namespace DspLayoutPlanner
                 longInletStart=GameMain.gameTick;
                 PrepareConstruction(all);
                 CompanionNews.Tell("belt.long.start",productId,longInletCells);
-                LogInlet(feed,"bridge-selected");
+                LogInlet(feed,feed.Cells>400 ? "bridge-selected-long" : "bridge-selected");
                 yield break;
             }
             LogInlet(feed,"bridge-"+result);
@@ -116,7 +128,7 @@ namespace DspLayoutPlanner
             fabricationPath = new HashSet<int> { Conveyor, Gear };
             summary = "기어·벨트 첫 생산 라인";
             Status = summary + " · 철 주괴 보관함 옆 부지 확인 중";
-            siteSearch = FindStarterWorkshop(depots).GetEnumerator();
+            siteSearch = SurfaceSupply.SurveySites(FindStarterWorkshop(depots),RetryWorkshop).GetEnumerator();
         }
 
         // Parallel 08611 recipe rails are only a search hint. Every row gets a fresh, independent bill.
@@ -203,7 +215,7 @@ namespace DspLayoutPlanner
                         rate=Math.Min(Math.Min(rate,capacity(5)),capacity(6));
                         if (rate+0.0001<stockRate) continue;
                         var parts=facilities.Concat(lanes).Concat(arms).ToArray();
-                        if (!ConstructionClearance.Fits(factory,parts)) continue;
+                        if (!LandingGround.Fits(factory,parts)) continue;
                         Vector3 center=grid.World(new Cell(offset+2,row));
                         Vector3 stand; float distance;
                         if (!paths.TryApproach(center,7,out stand,out distance,point=>
@@ -214,7 +226,7 @@ namespace DspLayoutPlanner
                         var gridParts=power.Plan(parts,center,stand,reach,out watts,out cost);
                         if (gridParts==null || !power.MeetsMargin(new FactoryPowerSite{Production=parts},gridParts)) continue;
                         var all=gridParts.Concat(parts).ToArray();
-                        if (!ConstructionClearance.Fits(factory,all) || !BoxLinkAvailable(arms[0])) continue;
+                        if (!SurfaceSupply.KeepsMiners(factory,all) || !LandingGround.Fits(factory,all) || !BoxLinkAvailable(arms[0])) continue;
                         stockBox=box;
                         if (ReserveWorkshopPlates) workshopPlates=source;
                         standingPoint=stand;
@@ -288,7 +300,7 @@ namespace DspLayoutPlanner
             Vector3 dry;
             Vector3 center=position+position.normalized*0.4f;
             const int mask=(1 << (int)Layer.BuildingCollider) | (1 << (int)Layer.Vein) | (1 << (int)Layer.Prebuild);
-            return ConstructionClearance.BeltFits(factory,center,0) && SurfaceGround.TryDry(planet,position,out dry) &&
+            return LandingGround.BeltFits(factory,center,0) && SurfaceGround.TryDry(planet,position,out dry) &&
                 !ConstructionClearance.CheckSphere(center,0.48f,mask,QueryTriggerInteraction.Collide);
         }
 

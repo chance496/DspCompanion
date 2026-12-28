@@ -71,7 +71,7 @@ namespace DspLayoutPlanner
         internal bool Ready()
         {
             return Parts!=null && SameHub() && Vacant(SendSlot) && (!pair || Vacant(TakeSlot)) &&
-                OnGrid(Machine) && ConstructionClearance.Fits(Factory,Parts);
+                OnGrid(Machine) && LandingGround.Fits(Factory,Parts);
         }
 
         private bool OnGrid(BuildPreview machine)
@@ -111,7 +111,7 @@ namespace DspLayoutPlanner
             if(!clear.TryGetValue(position,out result))
             {
                 var point=position+position.normalized*.4f;
-                clear[position]=result=ConstructionClearance.BeltFits(Factory,point,Hub.entityId) &&
+                clear[position]=result=LandingGround.BeltFits(Factory,point,Hub.entityId) &&
                     Supported(new BuildPreview{lpos=position,desc=belt.prefabDesc,lrot=Quaternion.identity});
             }
             return result;
@@ -179,7 +179,7 @@ namespace DspLayoutPlanner
                 tail.lrot=tail.lrot2=Quaternion.LookRotation(delta,tail.lpos.normalized);
                 var parts=new[]{Machine}.Concat(tiles);
                 if(prior!=null) parts=parts.Concat(prior.Parts);
-                if(!ConstructionClearance.Fits(Factory,parts.ToArray())) continue;
+                if(!LandingGround.Fits(Factory,parts.ToArray())) continue;
                 unblocked++;
                 yield return new Line{Port=port,Socket=slot,Parts=tiles,Tiles=new HashSet<Cell>(path)};
             }
@@ -228,7 +228,7 @@ namespace DspLayoutPlanner
                 if(!Supported(Machine)) continue;
                 level++;
                 if(!MuzzleClearance.Fits(Factory,Machine.desc,next,Machine.lrot) ||
-                    !ConstructionClearance.FacilityFits(Factory,Machine.desc,next,Machine.lrot)) continue;
+                    !LandingGround.FacilityFits(Factory,Machine.desc,next,Machine.lrot)) continue;
                 var ports=Ports(grid,terminal,next).ToArray();
                 var slots=Ports(grid,Machine,middle).ToArray();
                 if(ports.Length<(pair?2:1) || slots.Length<(pair?2:1)) continue;

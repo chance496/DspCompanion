@@ -32,6 +32,7 @@ namespace DspLayoutPlanner
         {
             internal Player Worker;
             internal int Color,Item,Recipe,Target;
+            internal int RecoveredArm;
             internal EntityData Box,Machine,Arm;
             internal StorageComponent Store;
             internal SurfaceOutlet Upstream;
@@ -60,6 +61,10 @@ namespace DspLayoutPlanner
             internal bool Intact()
             {
                 var f=Worker.factory;
+                if(RecoveredArm>0 && (f==null || f.factoryStorage==null || f.factoryStorage.storagePool==null ||
+                    f.factorySystem==null || f.factorySystem.inserterPool==null || f.entityPool==null ||
+                    f.entityConnPool==null || f.cargoTraffic==null || f.cargoTraffic.beltPool==null ||
+                    Store==null || Store.grids==null)) return false;
                 if(f==null || !Same(f,Box) || !Same(f,Machine) || !Same(f,Arm) ||
                     Box.storageId<=0 || Box.storageId>=f.factoryStorage.storageCursor ||
                     f.factoryStorage.storagePool[Box.storageId]!=Store || Store.entityId!=Box.id ||
@@ -69,6 +74,19 @@ namespace DspLayoutPlanner
                 var feed=sys.inserterPool[Arm.inserterId];
                 if(feed.id!=Arm.inserterId || feed.entityId!=Arm.id || feed.pickTarget!=Box.id ||
                     feed.insertTarget!=Target || feed.filter!=0 && feed.filter!=Item) return false;
+                // Recovery inferred the destination from a common cargo path. Both ends
+                // must still share it when the search resumes or the builder arrives.
+                if(RecoveredArm>0)
+                {
+                    if(!FactoryStock.MatrixPart(f,RecoveredArm)) return false;
+                    int k=f.entityPool[RecoveredArm].inserterId;
+                    if(k<=0 || k>=sys.inserterCursor) return false;
+                    var receiver=sys.inserterPool[k];
+                    int path=StudySurplus.PathId(f,Target);
+                    if(receiver.entityId!=RecoveredArm || receiver.insertTarget!=Machine.id ||
+                        receiver.bidirectional || receiver.filter!=Item || path<=0 ||
+                        StudySurplus.PathId(f,receiver.pickTarget)!=path) return false;
+                }
                 if(Machine.labId>0 && Machine.labId<sys.labCursor)
                 {
                     var lab=sys.labPool[Machine.labId];
@@ -172,6 +190,21 @@ namespace DspLayoutPlanner
                 return held;
             }
 
+            internal const double FullDraw=90;
+            internal bool FromFull(PlanetFactory f,MallStock.Box source,int percent)
+            {
+                return AutomationActor.IsCompanion && Item==1109 && source.Item==Item && source.Entity!=Box.id && source.Brimful(f,percent) &&
+                    (!InputBox(f,source.Entity) || FedBox(f,source.Entity,Item));
+            }
+
+            internal bool CanDraw(PlanetFactory f,MallStock.Box source)
+            {
+                return source.Item==Item && source.Entity!=Box.id && FactoryStock.Generation(f,source.Entity)>0 &&
+                    (FromFull(f,source,60) || !Reserved(f,source.Entity) && (source.Exports==0 ? FactoryStock.BoxRate(f,source.Entity)>0 ||
+                        source.PickupCount(f)>=LDB.items.Select(Item).StackSize :
+                        source.SpareExport(FactoryStock.RefillRate(f,source.Entity))>0));
+            }
+
             internal bool StillDry() { return DryStock()>=0; }
 
             private static bool Same(PlanetFactory f,EntityData paid)
@@ -188,6 +221,13 @@ namespace DspLayoutPlanner
 
         private static readonly ConditionalWeakTable<PlanetFactory,List<Input>> inputs=
             new ConditionalWeakTable<PlanetFactory,List<Input>>();
+
+        // The buffer of another line. Without a belt of its own somebody has to fill it again.
+        private static bool InputBox(PlanetFactory factory,int entity)
+        {
+            List<Input> lines;
+            return inputs.TryGetValue(factory,out lines) && lines.Any(i=>i.Box.id==entity && i.Worker.factory==factory && i.Intact());
+        }
 
         // Dedicated supplies can be waiting for their downstream arm even
         // when the machine has no output connection yet. Use the paid build
@@ -309,6 +349,15 @@ namespace DspLayoutPlanner
             return dry;
         }
 
+        // Titanium ore in the input boxes of the home's yellow lines.
+        internal static long LineOre(Player worker)
+        {
+            List<Input> lines;
+            if(worker==null || worker.factory==null || !inputs.TryGetValue(worker.factory,out lines)) return 0;
+            return lines.Where(l=>l.Worker==worker && l.Color==6003 && l.Item==1004 && l.Recipe==65 && l.Upstream==null &&
+                l.Intact()).Select(l=>l.Store).Distinct().Sum(s=>(long)s.GetItemCount(1004));
+        }
+
         internal static int TitaniumShortfall(Player worker,long cubes)
         {
             List<Input> lines;
@@ -342,6 +391,248 @@ namespace DspLayoutPlanner
             return found;
         }
 
+        // A paid finite line can retain an input chest after its first
+        // delivery. Use that same socket for a permanent domestic feed.
+        internal static IEnumerable<Input> DomesticInputs(Player worker)
+        {
+            return PaidInputs(worker,false).Where(line=>!FedBox(worker.factory,line.Box.id,line.Item));
+        }
+
+        internal static IEnumerable<Input> PaidInputs(Player worker,bool yellow)
+        {
+            List<Input> lines;
+            var f=worker.factory;
+            if (f==null || !inputs.TryGetValue(f,out lines)) yield break;
+            foreach (var line in lines.ToArray())
+                if (line.Worker==worker && line.Color>=6001 && line.Color<=6003 &&
+                    line.Item!=1003 && (yellow ? line.Color==6003 : line.Item!=1004) && line.Intact() &&
+                    FactoryStock.Generation(f,line.Machine.id)>0 && FactoryStock.Generation(f,line.Box.id)>0 &&
+                    FactoryStock.Generation(f,line.Arm.id)>0) yield return line;
+        }
+
+        // The opening's bills are transient. Recover only filtered paid
+        // box -> belt -> machine connections, without creating new bills.
+        internal static IEnumerable<int> RecoverYellow(Player worker,List<Input> result)
+        {
+            var f=worker.factory;
+            var sys=f.factorySystem;
+            var paths=new Dictionary<int,InserterComponent>();
+            for(int pass=0;pass<2;pass++)
+            for(int i=1;i<sys.inserterCursor;i++)
+            {
+                if(i%64==0) yield return 1;
+                if(worker.factory!=f) yield break;
+                var a=sys.inserterPool[i];
+                if(a.id!=i || a.filter<=0 || a.bidirectional || a.pickTarget<=0 || a.pickTarget>=f.entityCursor ||
+                    a.insertTarget<=0 || a.insertTarget>=f.entityCursor || !FactoryStock.MatrixPart(f,a.entityId)) continue;
+                if(pass==0)
+                {
+                    int path=StudySurplus.PathId(f,a.insertTarget);
+                    if(path>0 && f.entityPool[a.pickTarget].storageId>0) paths[path]=a;
+                    continue;
+                }
+                InserterComponent feed;
+                if(!paths.TryGetValue(StudySurplus.PathId(f,a.pickTarget),out feed) || feed.filter!=a.filter) continue;
+                var machine=f.entityPool[a.insertTarget];
+                int recipe=machine.labId>0 ? sys.labPool[machine.labId].recipeId :
+                    machine.assemblerId>0 ? sys.assemblerPool[machine.assemblerId].recipeId : 0;
+                if(recipe!=65 && recipe!=26 && recipe!=27 && recipe!=60 && recipe!=23 && recipe!=25) continue;
+                var box=f.entityPool[feed.pickTarget];
+                if(box.storageId<=0 || box.storageId>=f.factoryStorage.storageCursor || result.Any(x=>x.Box.id==box.id)) continue;
+                var line=new Input { Worker=worker,Color=6003,Item=a.filter,Machine=machine,Recipe=recipe,Box=box,
+                    Arm=f.entityPool[feed.entityId],Target=feed.insertTarget,RecoveredArm=a.entityId,Store=f.factoryStorage.storagePool[box.storageId] };
+                // This scan runs once. YellowInputs checks Intact on each use, so a stray stack
+                // can block the chest now without hiding it forever after the player empties it.
+                if(line.Store!=null) result.Add(line);
+            }
+        }
+
+        // A full or temporarily starved lane is not a reason to buy another.
+        internal static bool YellowLane(PlanetFactory f,int box,int item,StationComponent hub)
+        {
+            var sockets=LDB.items.Select(f.entityPool[box].protoId).prefabDesc.slotPoses;
+            for(int i=0;sockets!=null && i<sockets.Length;i++)
+            {
+                bool sends; int peer,slot;
+                f.ReadObjectConn(box,i,out sends,out peer,out slot);
+                if(peer<=0 || peer>=f.entityCursor || f.entityPool[peer].inserterId<=0) continue;
+                var a=f.factorySystem.inserterPool[f.entityPool[peer].inserterId];
+                if(a.insertTarget!=box || a.filter!=item || a.bidirectional) continue;
+                int path=StudySurplus.PathId(f,a.pickTarget);
+                if(path<=0) continue;
+                if(item!=1004) return true;
+                for(int k=0;k<hub.slots.Length;k++)
+                {
+                    int b=hub.slots[k].beltId,index=hub.slots[k].storageIdx;
+                    if(index>0 && index<=hub.storage.Length && hub.storage[index-1].itemId==item &&
+                        StationFeed.OutputPort(f,hub,k,b,index) && f.cargoTraffic.beltPool[b].segPathId==path) return true;
+                }
+            }
+            return false;
+        }
+
+        internal static bool FedLab(PlanetFactory f,int entity,int item)
+        {
+            if(f==null || f.entityConnPool==null || entity<=0 || entity>=f.entityCursor) return false;
+            int bottom=LabStack.BaseEntity(f,entity);
+            return FedBox(f,bottom>0 ? bottom : entity,item,1,true);
+        }
+
+        private static readonly ConditionalWeakTable<PlanetFactory,Dictionary<long,long>> thirst=
+            new ConditionalWeakTable<PlanetFactory,Dictionary<long,long>>();
+
+        // Floors of an own red tower that have one ingredient and stand still
+        // for the other. Only looks that agree for two minutes count. The key
+        // is the bottom lab, the value the missing item, the driest one first.
+        internal static List<KeyValuePair<int,int>> StarvedLabs(Player worker)
+        {
+            var result=new List<KeyValuePair<int,int>>();
+            var f=worker==null ? null : worker.factory;
+            if (f==null || f.factorySystem==null || f.factorySystem.labPool==null) return result;
+            var sys=f.factorySystem;
+            long tick=GameMain.gameTick,since;
+            var dry=new Dictionary<long,int>();
+            for (int i=1;i<sys.labCursor;i++)
+            {
+                var floor=sys.labPool[i];
+                var data=floor.recipeExecuteData;
+                if (floor.id!=i || floor.researchMode || floor.recipeId!=18 || floor.replicating || data==null || data.requires==null ||
+                    floor.served==null || floor.produced==null || floor.produced.Length==0 || floor.produced[0]>0 ||
+                    FactoryStock.Generation(f,floor.entityId)<=0) continue;
+                int missing=0,lacking=0;
+                for (int k=0;k<data.requires.Length && k<floor.served.Length;k++)
+                    if (floor.served[k]<data.requireCounts[k]) { missing=data.requires[k]; lacking++; }
+                if (lacking!=1) continue;
+                int root=LabStack.BaseEntity(f,floor.entityId);
+                if (root<=0 || FactoryStock.Generation(f,root)<=0) continue;
+                long key=((long)root<<32)|(uint)missing;
+                int count;
+                dry.TryGetValue(key,out count);
+                dry[key]=count+1;
+            }
+            var seen=thirst.GetOrCreateValue(f);
+            foreach (long old in seen.Keys.Where(k=>!dry.ContainsKey(k)).ToArray()) seen.Remove(old);
+            foreach (var row in dry.OrderByDescending(p=>p.Value).ThenBy(p=>p.Key))
+            {
+                if (!seen.TryGetValue(row.Key,out since) || since>tick) seen[row.Key]=since=tick;
+                if (tick-since>=7200) result.Add(new KeyValuePair<int,int>((int)(row.Key>>32),(int)(row.Key&0xffffffffL)));
+            }
+            return result;
+        }
+
+        // A bottom lab takes up to three live arms for one ingredient.
+        internal static bool OpenInlet(PlanetFactory f,int machine,int item,int slot)
+        {
+            if (f==null || f.factorySystem==null || machine<=0 || machine>=f.entityCursor || f.entityPool[machine].id!=machine) return false;
+            int id=f.entityPool[machine].labId;
+            if (id<=0 || id>=f.factorySystem.labCursor) return false;
+            var lab=f.factorySystem.labPool[id];
+            if (lab.id!=id || lab.entityId!=machine || lab.researchMode || lab.recipeExecuteData==null ||
+                Array.IndexOf(lab.recipeExecuteData.requires,item)<0 || LabStack.BaseEntity(f,machine)!=machine) return false;
+            bool output; int other,otherSlot;
+            f.ReadObjectConn(machine,slot,out output,out other,out otherSlot);
+            return other==0 && !FedBox(f,machine,item,3);
+        }
+
+        private sealed class InletWatch
+        {
+            internal readonly Dictionary<long,long> Until=new Dictionary<long,long>();
+            internal readonly Dictionary<long,int> Position=new Dictionary<long,int>();
+            internal int Count;
+        }
+
+        private static readonly ConditionalWeakTable<PlanetFactory,Dictionary<long,InletWatch>> inletWatches=
+            new ConditionalWeakTable<PlanetFactory,Dictionary<long,InletWatch>>();
+
+        internal static bool InletLive(bool source,bool power,int filter,int item,bool evidence,long tick,long until)
+        {
+            return source && power && (filter==item || filter==0) && (evidence || tick<until);
+        }
+
+        // Observe the actual pickup, not the presence of an arm. Allow a
+        // first transit at the belt's speed and 30 seconds between batches.
+        internal static bool FedBox(PlanetFactory f,int entity,int item,int required=1,bool filtered=false)
+        {
+            if (f==null || f.factorySystem==null || entity<=0 || entity>=f.entityCursor ||
+                f.entityPool[entity].id!=entity || f.entityConnPool==null) return false;
+            var proto=LDB.items.Select(f.entityPool[entity].protoId);
+            if (proto==null || proto.prefabDesc==null) return false;
+            var slots=proto.prefabDesc.slotPoses;
+            var watches=inletWatches.GetOrCreateValue(f);
+            long key=((long)entity<<32)|(uint)item, tick=GameMain.gameTick;
+            InletWatch watch;
+            watches.TryGetValue(key,out watch);
+            int count=0;
+            for (int i=0;slots!=null && i<slots.Length;i++)
+            {
+                bool output; int other,slot;
+                f.ReadObjectConn(entity,i,out output,out other,out slot);
+                if (other<=0 || other>=f.entityCursor) continue;
+                int arm=f.entityPool[other].inserterId;
+                if (arm<=0 || arm>=f.factorySystem.inserterCursor) continue;
+                var link=f.factorySystem.inserterPool[arm];
+                if (link.id!=arm || link.entityId!=other || link.insertTarget!=entity || link.bidirectional ||
+                    link.filter!=item && link.filter!=0) continue;
+                int from=link.pickTarget;
+                if (from<=0 || from>=f.entityCursor || f.entityPool[from].id!=from) continue;
+                var source=f.entityPool[from];
+                // The shared research chest is the destination, not another
+                // upstream line for every color carried through its arms.
+                if (filtered && link.filter==0 && source.storageId>0 && f.entityPool[entity].labId>0 &&
+                    f.factorySystem.labPool[f.entityPool[entity].labId].researchMode) continue;
+                bool powered=FactorySurvey.NetworkFraction(f.powerSystem,link.pcId,other)>0;
+                bool evidence=link.itemCount>0 && link.itemId==item;
+                if (watch==null) watches[key]=watch=new InletWatch();
+                long armKey=((long)other<<32)|(uint)from,until;
+                long window=1800;
+                if (source.beltId>0 && f.cargoTraffic!=null && f.cargoTraffic.beltPool!=null)
+                {
+                    int pathId=StudySurplus.PathId(f,from);
+                    if (pathId<=0 || pathId>=f.cargoTraffic.pathCursor || f.cargoTraffic.pathPool==null) continue;
+                    var path=f.cargoTraffic.GetCargoPath(pathId);
+                    if (path==null || path.buffer==null || path.pathLength>path.buffer.Length) continue;
+                    var belt=f.cargoTraffic.beltPool[source.beltId];
+                    window+=path.pathLength/Math.Max(1,(int)belt.speed);
+                    int at=belt.segIndex+belt.segPivotOffset+link.pickOffset;
+                    // A slow line can have only one cube far upstream.
+                    // Probe one cell per cargo span, never past the pickup.
+                    int nearest=-1,previous;
+                    for (int p=Math.Min(at,path.pathLength-1);!evidence && p>=0;p-=CargoPath.kCargoLength)
+                    {
+                        Cargo cargo; int id,offset;
+                        if (path.GetCargoAtIndex(p,out cargo,out id,out offset) && cargo.item==item)
+                        {
+                            nearest=p-offset+4;
+                            evidence=at-nearest<=CargoPath.kCargoLength ||
+                                watch.Position.TryGetValue(armKey,out previous) && previous!=nearest;
+                            break;
+                        }
+                    }
+                    watch.Position[armKey]=nearest;
+                }
+                else if(source.storageId>0)
+                {
+                    if (f.factoryStorage==null || source.storageId>=f.factoryStorage.storageCursor) continue;
+                    var store=f.factoryStorage.storagePool[source.storageId];
+                    if (store==null || store.entityId!=from) continue;
+                    if (store.GetItemCount(item)>0) evidence=true;
+                }
+                if (!watch.Until.TryGetValue(armKey,out until)) until=link.filter==item ? tick+window : 0;
+                if (!powered) { until=0; evidence=false; }
+                else if (link.itemCount>0 && link.itemId!=item) evidence=false;
+                else if (evidence) until=tick+window;
+                watch.Until[armKey]=until;
+                if (InletLive(source.id==from,powered,link.filter,item,evidence,tick,until)) count++;
+            }
+            if (watch!=null)
+            {
+                if (watch.Count!=count)
+                    Debug.Log("DSP Layout Planner site search: study inlet tick="+tick+" to="+entity+" item="+item+" live="+count);
+                watch.Count=count;
+            }
+            return count>=required;
+        }
+
         internal static void Remember(Input input)
         {
             if(input.PerCube<=0 || !input.Intact()) return;
@@ -355,12 +646,15 @@ namespace DspLayoutPlanner
         internal static int FuelReserve(Player worker,int item)
         {
             List<Input> lines;
-            if(item==ThermalFuelBudget.Coal || !AutomationActor.IsCompanion || worker!=AutomationActor.Current ||
-                worker.factory==null || !inputs.TryGetValue(worker.factory,out lines)) return 0;
+            if(worker==null || !AutomationActor.IsCompanion || worker!=AutomationActor.Current || worker.factory==null) return 0;
+            var owner=RemoteIndustry.Current;
+            var controller=owner==null || owner.Campaign==null ? null : owner.Campaign.Controller;
+            int parcel=controller==null ? 0 : controller.MatrixParcelReserve(worker,item);
+            if(item==ThermalFuelBudget.Coal || !inputs.TryGetValue(worker.factory,out lines)) return parcel;
             var history=GameMain.history;
-            if(history==null || history.currentTech<=0) return 0;
+            if(history==null || history.currentTech<=0) return parcel;
             var tech=LDB.techs.Select(history.currentTech);
-            if(tech==null || !tech.IsLabTech || tech.Items==null) return 0;
+            if(tech==null || !tech.IsLabTech || tech.Items==null) return parcel;
             long keep=0;
             foreach(var line in lines)
             {
@@ -371,7 +665,7 @@ namespace DspLayoutPlanner
                 long due=ResearchSupply.ItemsNeeded(hashes,tech.ItemPoints[slot],StudyCargo.HeldPoints(worker,line.Color));
                 keep+=line.Bill.Reserved(tech.ID,due,line.PerCube,line.Store.GetItemCount(item));
             }
-            return (int)Math.Min(int.MaxValue,keep);
+            return (int)Math.Min(int.MaxValue,Math.Max(keep,parcel));
         }
 
         internal static bool HasMatrixLab(Player worker,int color)
@@ -618,8 +912,8 @@ namespace DspLayoutPlanner
         internal static int MatrixLoad(int color,int item,long cubes,double perCube,int stock,int cargo,int space,int ordinary)
         {
             if (color<6002 || color>6005 || cubes<=ResearchSupply.DeliveryBatch || !(perCube>0)) return ordinary;
-            int lots=item==1003 || item==1004 ? 2 : 4;
-            double target=Math.Ceiling(perCube*Math.Min(cubes,lots*ResearchSupply.DeliveryBatch));
+            double target=Math.Ceiling(perCube*(item==1003 || item==1004 || color==6003 ?
+                cubes : Math.Min(cubes,4*ResearchSupply.DeliveryBatch)));
             return Math.Max(ordinary,(int)Math.Min(target,(long)stock+Math.Max(0,Math.Min(cargo,space))));
         }
 
@@ -824,7 +1118,9 @@ namespace DspLayoutPlanner
                 var feeder=SharedPlastic(worker,lines,topic,needed,tick);
                 if (feeder!=null) return feeder;
             }
-            var due=lines.Where(s=>s.Color==color && s.Next<=tick).ToArray();
+            var due=lines.Where(s=>s.Color==color && s.Next<=tick &&
+                !(color==6003 && s.Item==1004 && f.planet!=null && GameMain.history.TechUnlocked(1605) &&
+                    StationSupply.HasOwnedHub(f.planet))).ToArray();
             bool yellow=color==6003 && (
                 topic==1125 || topic==1126 || topic==1141 || topic==1303) && RemoteIndustry.Current!=null &&
                 RemoteIndustry.Current.Scaling && RemoteIndustry.Current.Campaign.Controller!=null &&
@@ -859,6 +1155,13 @@ namespace DspLayoutPlanner
                 if(open<=0) continue;
                 var proto=LDB.items.Select(line.Item);
                 int held=Math.Max(0,worker.package.GetItemCount(line.Item)-RemoteProject.KitReserve(worker,line.Item));
+                int kept=0;
+                if(held>0 && color==6003 && line.Item==1004 && RemoteIndustry.Current!=null && RemoteIndustry.Current.Scaling &&
+                    RemoteIndustry.Current.Campaign.Controller!=null)
+                {
+                    kept=Math.Min(held,RemoteIndustry.Current.Campaign.Controller.BenchOreShare());
+                    held-=kept;
+                }
                 int high=ResearchSupply.ReplenishTo(needed,line.PerCube,stock,
                     held+ReactorFuel.Room(worker.package,proto),ReactorFuel.Room(line.Store,proto),
                     line.Bill.HasReceipt && line.Upstream==null ? proto.StackSize : 0);
@@ -867,6 +1170,8 @@ namespace DspLayoutPlanner
                     high=MatrixLoad(color,line.Item,needed,line.PerCube,stock,
                         held+ReactorFuel.Room(worker.package,proto),ReactorFuel.Room(line.Store,proto),high);
                 if(stock>high/4 || stock>=high) continue;
+                if (color<=6003 && FedBox(f,line.Box.id,line.Item) &&
+                    (stock>0 || !stalled || !line.StillDry())) continue;
                 long units=held+MallStock.Reserves(f).Where(b=>b.Item==line.Item && b.Entity!=line.Box.id &&
                     !SurfaceWalk.UnreachableDepot(f,b.Entity) && !b.FeedsAnotherLine(f)).Sum(b=>(long)b.PickupCount(f));
                 StationComponent source=null;
@@ -930,6 +1235,8 @@ namespace DspLayoutPlanner
                 }
                 int amount=(int)Math.Min(Math.Min(units,open),high-stock);
                 if(amount<1) continue;
+                if (color<=6003 && line.Item!=1003 && line.Item!=1004 && held==0 && belt==null &&
+                    amount<Math.Min(open,high-stock) && (stock>0 || !stalled || !line.StillDry())) continue;
                 if(!line.WorthTrip(belt,held>0 ? int.MaxValue : belt==null ? amount : belt.VisitCargo(f),
                     (int)Math.Min(open,high-stock),proto.StackSize,tick))
                 {
@@ -952,6 +1259,9 @@ namespace DspLayoutPlanner
                 }
                 var job=AutoBuilder.PendingStockRelay(worker,f.planet,new[]{relay},tick);
                 if(job==null) continue;
+                Debug.Log("DSP Layout Planner site search: matrix refill tick="+tick+" color="+color+" item="+line.Item+
+                    " box="+line.Box.id+" amount="+amount+" held="+held+" tail="+(line.Upstream==null ? 0 : line.Upstream.EntityId)+
+                    (kept>0 ? " kept="+kept : ""));
                 line.Next=tick+(belt==null ? 1800 : 300);
                 return job;
             }
@@ -1234,6 +1544,194 @@ namespace DspLayoutPlanner
 
     internal sealed partial class DysonResearch
     {
+        private StationComponent yellowHub;
+        private long yellowHalf,nextYellowSample,nextYellowLog,nextYellowPlan,yellowStart,yellowPause;
+        private int yellowSlices;
+        private readonly Dictionary<Tuple<int,int>,int> yellowMisses=new Dictionary<Tuple<int,int>,int>();
+        private Tuple<int,int> yellowKey;
+        private IEnumerator<AutoBuilder> yellowSearch;
+        private List<MatrixBuffers.Input> yellowRestored;
+
+        private IEnumerable<MatrixBuffers.Input> YellowInputs()
+        {
+            var f=player.factory;
+            var lines=MatrixBuffers.PaidInputs(player,true);
+            if(yellowRestored!=null) lines=lines.Concat(yellowRestored.Where(i=>i.Intact() &&
+                FactoryStock.MatrixPart(f,i.Box.id) && FactoryStock.MatrixPart(f,i.Arm.id) && FactoryStock.MatrixPart(f,i.Machine.id)));
+            return lines;
+        }
+
+        private void SampleYellow(PlanetaryFreight.BlockWorks blocks,long tick)
+        {
+            if(tick<nextYellowSample || !Scaling || !physicalLayerOnly || !AutomationActor.IsCompanion) return;
+            nextYellowSample=tick+60;
+            var h=blocks.YellowHub();
+            if(h!=yellowHub)
+            {
+                if(yellowSearch!=null) yellowSearch.Dispose();
+                yellowSearch=null; yellowHub=h; yellowHalf=0;
+            }
+            if(h==null) return;
+            var slot=h.storage.First(s=>s.itemId==1004);
+            if(slot.count*2<slot.max) yellowHalf=0;
+            else if(yellowHalf==0) yellowHalf=tick;
+            var f=player.factory;
+            if(tick<nextYellowLog || f==null || f!=home.factory || f.factoryStorage==null || f.factorySystem==null) return;
+            nextYellowLog=tick+36000;
+            var lines=YellowInputs().ToArray();
+            var reader=ResearchLab.Find(player);
+            var cubes=MallStock.In(f).Where(b=>b.Item==6003 && FactoryStock.MatrixPart(f,b.Entity) && b.Find(f)!=null)
+                .Sum(b=>b.Find(f).GetItemCount(6003));
+            Debug.Log("DSP Layout Planner site search: home yellow live tick="+tick+
+                " ore="+lines.Where(x=>x.Item==1004).Sum(x=>x.Store.GetItemCount(1004))+
+                " crystals="+lines.Where(x=>x.Item==1118).Sum(x=>x.Store.GetItemCount(1118))+" cubes="+cubes+
+                " hub="+slot.count+"/"+slot.max+" ships="+(h.idleShipCount+h.workShipCount)+
+                " reader="+(reader==null ? 0 : reader.Entity)+" live="+(reader!=null && reader.LiveStudyInlet(6003))+
+                " points="+(reader==null ? 0 : reader.Points(6003)));
+        }
+
+        // BlockTurn supersedes StudyRow. Run one of its paid searches in a
+        // gap, including when the current study has no yellow requirement.
+        private bool HomeYellow(PlanetaryFreight.BlockWorks blocks,long tick)
+        {
+            if(yellowHub==null || tick<(yellowSearch==null ? nextYellowPlan : yellowPause) ||
+                blocks.YellowHub()!=yellowHub || !blocks.YellowGap(yellowHalf>0 && tick-yellowHalf>=18000) ||
+                studyRoutes!=null || fetchingResearchStock || currentBatch!=null || matrixRun!=null || bufferTrip!=null ||
+                research!=null && (!research.CanPauseForDelivery || research.CarryingLabCargo) ||
+                !AutoBuilder.CanStartSurfaceOrder(player) || FuelBudget.Critical(ReactorFuel.StoredEnergy(player.mecha),
+                    ReactorFuel.WorkTarget(player.mecha))) return false;
+            if(yellowSearch==null)
+            {
+                yellowStart=tick;
+                yellowPause=0;
+                yellowSlices=0;
+                yellowKey=null;
+                nextYellowPlan=tick+3600;
+                yellowSearch=YellowRoutes(yellowHub).GetEnumerator();
+            }
+            // Only steps really made count. Every half minute the others get a turn, and after
+            // twenty minutes the ground has changed too much to go on.
+            bool spent=yellowSlices>=14400 || tick-yellowStart>=72000,more=false;
+            long began=System.Diagnostics.Stopwatch.GetTimestamp();
+            if(!spent)
+                do more=yellowSearch.MoveNext();
+                while(more && yellowSearch.Current==null && ++yellowSlices%1800!=0 &&
+                    System.Diagnostics.Stopwatch.GetTimestamp()-began<System.Diagnostics.Stopwatch.Frequency/2000);
+            if(more)
+            {
+                if(yellowSearch.Current==null)
+                {
+                    if(yellowSlices%1800!=0) return true;
+                    yellowPause=tick+300;
+                    // No other order may look for the same link while this search rests.
+                    if(yellowKey!=null) nextLabInletSurvey[yellowKey]=tick+72000;
+                    Debug.Log("DSP Layout Planner site search: home yellow tick="+tick+" port=-1 box="+(yellowKey==null ? 0 : yellowKey.Item1)+
+                        " distance=0 metres=0 result=search goes on steps="+yellowSlices);
+                    return false;
+                }
+                plannedLab=null;
+                labBuilder=yellowSearch.Current;
+                if(yellowKey!=null) yellowMisses.Remove(yellowKey);
+                YellowResult("start");
+            }
+            else
+            {
+                if(yellowSlices>=1800)
+                    Debug.Log("DSP Layout Planner site search: home yellow tick="+tick+" port=-1 box="+(yellowKey==null ? 0 : yellowKey.Item1)+
+                        " distance=0 metres=0 result="+(spent ? "search timeout" : "long search without a way")+" steps="+yellowSlices);
+                // A long search that found nothing is not repeated every ten minutes.
+                if(yellowSlices>=1800 && yellowKey!=null)
+                {
+                    int misses;
+                    yellowMisses.TryGetValue(yellowKey,out misses);
+                    bool whole=!spent || yellowSlices>=14400;
+                    if(whole) yellowMisses[yellowKey]=misses+1;
+                    nextLabInletSurvey[yellowKey]=tick+(whole ? 108000L<<Math.Min(3,misses) : 36000L);
+                }
+            }
+            yellowSearch.Dispose();
+            yellowSearch=null;
+            return labBuilder!=null;
+        }
+
+        private void YellowResult(string result)
+        {
+            if(labBuilder.YellowDetails!=null)
+                Debug.Log("DSP Layout Planner site search: home yellow tick="+GameMain.gameTick+labBuilder.YellowDetails+
+                    " result="+result+" minutes="+((GameMain.gameTick-yellowStart)/3600d).ToString("F2"));
+        }
+
+        private IEnumerable<AutoBuilder> YellowRoutes(StationComponent hub)
+        {
+            var f=player.factory;
+            if(yellowRestored==null)
+            {
+                var recovered=new List<MatrixBuffers.Input>();
+                if(!MatrixBuffers.PaidInputs(player,true).Any(x=>x.Item==1004))
+                    foreach(int step in MatrixBuffers.RecoverYellow(player,recovered)) yield return null;
+                yellowRestored=recovered;
+            }
+            // One dry box holds up the whole chain. Serve it before those
+            // which only wait for the others.
+            var lines=YellowInputs().OrderByDescending(x=>x.Item==1004).ThenByDescending(x=>x.Item==1118)
+                .ThenBy(x=>x.Store.GetItemCount(x.Item)).ToArray();
+            if(!lines.Any(x=>x.Item==1004 || x.Recipe==27)) yield break;
+            SurfaceOutlet[] known=null;
+            foreach(var input in lines)
+            {
+                int item=input.Item,box=input.Box.id;
+                var key=Tuple.Create(box,item);
+                long next;
+                if(nextLabInletSurvey.TryGetValue(key,out next) && GameMain.gameTick<next ||
+                    MatrixBuffers.FedBox(f,box,item) || item==1004 && MatrixBuffers.YellowLane(f,box,item,hub)) continue;
+                bool ore=item==1004;
+                if(ore && StationFeed.HasActive(hub,item)) continue;
+                // Its machine waits for something else.
+                if(!ore && input.Store.GetItemCount(item)>=20) continue;
+                if(known==null) known=KnownSources();
+                var tails=ore ? new SurfaceOutlet[0] : known.Concat(input.Upstream==null ? new SurfaceOutlet[0] : new[]{input.Upstream})
+                    .Where(o=>o.ItemId==item && !o.Finite && (o.SelfFed || o==input.Upstream || FactoryStock.MatrixPart(f,o.EntityId)) &&
+                        FactoryStock.Generation(f,o.EntityId)>0 && FactoryStock.LoadBeside(f,o.EntityId,box)==0 &&
+                        FactoryStock.Available(f,o) && o.HasCargo(f)).GroupBy(o=>o.EntityId).Select(g=>g.First()).ToArray();
+                // Six full boxes of graphite stood beside a dry chain because
+                // only open belt ends were asked.
+                bool boxes=!ore && MallStock.In(f).Any(b=>b.Item==item && b.Find(f)!=null && input.CanDraw(f,b));
+                if(!ore && !boxes && tails.Length==0)
+                {
+                    nextLabInletSurvey[key]=GameMain.gameTick+3600;
+                    if(GameMain.gameTick-nextYellowLog+36000<3600)
+                        Debug.Log("DSP Layout Planner site search: home yellow tick="+GameMain.gameTick+
+                            " port=-1 box="+box+" distance=0 metres=0 item="+item+" result=no spare tail");
+                    continue;
+                }
+                var map=new SurfaceSupply(home,history,tails) { YellowHub=ore ? hub : null,
+                    YellowSources=tails.ToDictionary(o=>o.EntityId,o=>FactoryStock.Generation(f,o.EntityId)),YellowBoxes=boxes };
+                nextLabInletSurvey[key]=GameMain.gameTick+36000;
+                yellowKey=key;
+                foreach(var job in map.StudyRoutes(null,item,known.Concat(tails).Distinct().ToArray(),0,input)) yield return job;
+                yield break;
+            }
+            var thirsty=ThirstyTower(GameMain.gameTick);
+            if(thirsty!=null)
+            {
+                yellowKey=thirsty;
+                foreach(var job in ThirstyRoutes(thirsty,known??KnownSources())) yield return job;
+                yield break;
+            }
+            if(!MallStock.In(f).Any(b=>b.Item==6003 && b.Exports==0 && FactoryStock.MatrixPart(f,b.Entity))) yield break;
+            var reader=ResearchLab.Find(player);
+            if(reader==null || !reader.Working() || FactoryStock.Generation(f,reader.Entity)<=0 || reader.LiveStudyInlet(6003)) yield break;
+            int target=reader.SharedDepot() ? reader.StorageEntity : reader.Entity;
+            if(MatrixBuffers.YellowLane(f,target,6003,hub)) yield break;
+            var cube=Tuple.Create(target,6003);
+            long until;
+            if(nextLabInletSurvey.TryGetValue(cube,out until) && GameMain.gameTick<until) yield break;
+            nextLabInletSurvey[cube]=GameMain.gameTick+36000;
+            yellowKey=cube;
+            var delivery=new SurfaceSupply(home,history) { YellowDelivery=true };
+            foreach(var job in delivery.StudyRoutes(reader,6003,known??KnownSources(),0)) yield return job;
+        }
+
         private long nextBufferCheck;
         private int bufferProduct;
         private AutoBuilder bufferTrip;
@@ -1311,6 +1809,7 @@ namespace DspLayoutPlanner
                 research!=null && (!research.CanPauseForDelivery || research.CarryingLabCargo) ||
                 !AutoBuilder.CanStartSurfaceOrder(player)) return false;
             nextBufferCheck=tick+300;
+            if (BuilderFirst(tick)) return false;
             var colors=ResearchSupply.DeliveryOrder(active.Items,active.ItemPoints,StoredMatrixPoints);
             if (Scaling && studyStalled && active.ID==DysonForecast.StressTech &&
                 WorkingStudy(active.ID) &&
@@ -1321,6 +1820,10 @@ namespace DspLayoutPlanner
                 // A batch confirms output, not that each intermediate belt
                 // has enough feed to finish it. Its own ledger prevents reorders.
                 if(color<6001 || color>6006 || currentBatch!=null && color!=currentBatch.Item) continue;
+                // A colour that comes by belt needs no courier while there is
+                // something to build: forty cubes a walk, against a whole line.
+                if(color<=6002 && currentBatch==null && Scaling && !history.TechUnlocked(1605) && HasSiteWork &&
+                    MatrixSupply(color,KnownSources())>=5) continue;
                 // An expansion can own the worker throughout the last yellow
                 // batch. At a normal refill boundary we can make the paid trip
                 // even when there is no independent lab runway left.

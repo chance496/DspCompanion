@@ -110,7 +110,7 @@ namespace DspLayoutPlanner
             if (path == null && parts.Length > 1)
                 path = map.FindWorkArea(parts[parts.Length / 2].lpos, range, fits);
             if (path == null) return null;
-            return new Choice { Position = path.Points.Last(), Path = path, WalkSeconds = path.Length / player.mecha.walkSpeed,
+            return new Choice { Position = path.Points.Last(), Path = path, WalkSeconds = path.Length / CompanionTransit.WalkSpeed(player),
                 WorthDetour = route => !fits(player.position) };
         }
 
@@ -270,7 +270,7 @@ namespace DspLayoutPlanner
                     var from = player.position;
                     if (batches.Any(batch => !CanBuild(from, batch, reach))) return true;
                     var end = route.Points[route.Points.Length - 1];
-                    return route.Length / player.mecha.walkSpeed + FlightSeconds(end, stops, drones, movement, speed)
+                    return route.Length / CompanionTransit.WalkSpeed(player) + FlightSeconds(end, stops, drones, movement, speed)
                         < FlightSeconds(from, stops, drones, movement, speed);
                 };
             if (best==null && batches.Count>1) return Select(player,steps,index,plannedStand,false,here,out count);

@@ -15,9 +15,195 @@ namespace DspLayoutPlanner
             internal int Mine, Entity, OpeningRoom;
             internal bool Shared, Exchange, SaveCoal;
             internal int Buffered,Extra;
-            internal long Started, LastReceipt, NextCheck, IdleLimit;
+            internal long Started, LastReceipt, NextCheck, IdleLimit, LeaveBy;
         }
 
+        // Passing a surveyed depot is a pickup, not a production wait.
+        // Requote at the door, including the active kit and line reserves.
+        internal struct RoadFuel
+        {
+            private long check, retry, dockCheck, dockRetry;
+            internal int Destination;
+            internal void EndFuelLeg(long tick)
+            {
+                Destination=0;
+                check=dockCheck=tick;
+                retry=tick+3600;
+            }
+
+            // The old coal boxes are not the only stores. Take rods, or graphite
+            // on the way, from the own stations. A trip is made for rods alone:
+            // one load lasts for hours.
+            private bool FromStation(Player worker,long tick,ref SurfaceWalk leg,bool depart)
+            {
+                if(tick<dockCheck) return false;
+                dockCheck=tick+30;
+                var f=worker.factory;
+                var m=worker.mecha;
+                var net=f.transport;
+                if(net==null || net.stationPool==null || net.stationCursor<=1 || m.reactorPowerGen<=0) return false;
+                int rods=ReactorFuel.Held(m,1802);
+                if(rods*2>=ReactorFuel.RodRation) { dockCheck=tick+600; return false; }
+                bool go=depart && leg==null && rods<3 && tick>=dockRetry && m.coreEnergy<m.coreEnergyCap*.5 &&
+                    CanStartSurfaceOrder(worker);
+                int best=0,bestSlot=0;
+                double least=double.MaxValue;
+                long stock=ReactorFuel.DockRods(f);
+                for(int i=1;i<net.stationCursor;i++)
+                {
+                    var s=net.stationPool[i];
+                    if(s==null || s.id!=i || s.storage==null || s.isCollector || s.isVeinCollector || s.entityId<=0 ||
+                        s.entityId>=f.entityCursor || f.entityPool[s.entityId].stationId!=i ||
+                        FactoryStock.Generation(f,s.entityId)<=0) continue;
+                    var pos=f.entityPool[s.entityId].pos;
+                    bool here=(pos-worker.position).sqrMagnitude<=64f;
+                    for(int k=0;k<s.storage.Length;k++)
+                    {
+                        int item=s.storage[k].itemId;
+                        if(item==1802 && stock<120) continue;
+                        if(item!=1802 && (item!=1109 || !here || rods>0) || !here && !go) continue;
+                        int units=Math.Min(ReactorFuel.DockShare(s.storage[k],rods),
+                            ReactorFuel.Room(m.reactorStorage,LDB.items.Select(item)));
+                        if(units<(item==1802 ? 8 : 30)) continue;
+                        double way=here ? item==1802 ? -1 : 0 : SurfaceGround.ArcLength(f.planet,worker.position,pos);
+                        if(way>=least || !here && (PickupParked(f,worker,s.entityId,tick) ||
+                            SurfaceWalk.UnreachableDepot(f,s.entityId))) continue;
+                        least=way; best=i; bestSlot=k;
+                    }
+                }
+                if(best==0) return false;
+                var hub=net.stationPool[best];
+                int fuel=hub.storage[bestSlot].itemId;
+                if(least<=0)
+                {
+                    int moved=ReactorFuel.LoadDock(f,hub,bestSlot,worker,ReactorFuel.DockShare(hub.storage[bestSlot],rods));
+                    dockCheck=tick+600;
+                    if(moved>0)
+                    {
+                        ReactorFuel.BurnFirst(m.reactorStorage);
+                        UnityEngine.Debug.Log("DSP Layout Planner site search: energy fuel tick="+tick+" station="+hub.entityId+
+                            " fuel="+fuel+" units="+moved+" stock="+stock+" core="+(int)(m.coreEnergy/1e6));
+                    }
+                    return false;
+                }
+                dockRetry=tick+18000;
+                leg=SurfaceWalk.BeginApproach(worker,f.entityPool[hub.entityId].pos,6,8);
+                Destination=hub.entityId;
+                UnityEngine.Debug.Log("DSP Layout Planner site search: energy trip tick="+tick+" station="+hub.entityId+
+                    " fuel="+fuel+" metres="+(int)least+" stock="+stock+" core="+(int)(m.coreEnergy/1e6));
+                return true;
+            }
+
+            internal bool Visit(Player worker,AutoBuilder owner,LogisticsBench bench,long tick,ref SurfaceWalk leg,bool depart)
+            {
+                return SelectFuel(worker,owner,bench,tick,ref leg,depart,null,false);
+            }
+
+            internal bool SelectFuel(Player worker,AutoBuilder owner,LogisticsBench bench,long tick,ref SurfaceWalk leg,
+                bool depart,UnityEngine.Vector3? goal,bool forging)
+            {
+                if(worker==null || !AutomationActor.IsCompanion || worker!=AutomationActor.Current || worker.sailing || FlightReturn.Owed(worker) ||
+                    worker.movementState!=EMovementState.Walk || worker.factory==null || worker.factory.factoryStorage==null ||
+                    worker.factory.entityPool==null || worker.factory.planet==null ||
+                    tick<check && (forging || !depart || tick<retry)) return false;
+                var m=worker.mecha;
+                if(m==null || m.reactorStorage==null || m.reactorStorage.grids==null || worker.package==null) return false;
+                if(FromStation(worker,tick,ref leg,depart && !goal.HasValue && !forging)) return true;
+                double stored=ReactorFuel.StoredEnergy(m),work=ReactorFuel.WorkTarget(m);
+                bool trip=depart && leg==null && tick>=retry && FuelBudget.RoadReserve(stored,m.coreEnergy,work) &&
+                    CanStartSurfaceOrder(worker);
+                double bonus=trip ? 0 : ReactorFuel.Bonus(m);
+                bool hungry=!trip && depart && leg==null && tick>=retry && !goal.HasValue && !forging &&
+                    FuelBudget.Hungry(m.coreEnergy,m.coreEnergyCap,bonus) && CanStartSurfaceOrder(worker);
+                if(hungry) trip=true;
+                if(!trip && tick<check) return false;
+                check=tick+30;
+                if(trip && !goal.HasValue && !forging) retry=tick+1800;
+                var f=worker.factory;
+                MallStock.Box best=null;
+                double score=0,bestTime=0,bestLoad=0,back=double.MaxValue;
+                bool price=trip && goal.HasValue;
+                int keep=0;
+                foreach(var box in MallStock.In(f))
+                {
+                    if(box.Item!=1109 && box.Item!=1006 && box.Item!=1801 || box.Entity<=0 ||
+                        box.Entity>=f.entityCursor || box.Entity>=f.entityPool.Length ||
+                        f.entityPool[box.Entity].id!=box.Entity || box.Locker!=null) continue;
+                    var pos=f.entityPool[box.Entity].pos;
+                    bool here=(pos-worker.position).sqrMagnitude<=64f;
+                    if(!here && (!trip || PickupParked(f,worker,box.Entity,tick)) || box.Item==1006 && stored>=2*work ||
+                        box.Find(f)==null || LogisticsBench.Reserved(f,box.Entity) ||
+                        !PlayerStock.Allowed(f,box.Entity,box.Item) || SurfaceWalk.UnreachableDepot(f,box.Entity)) continue;
+                    var fuel=LDB.items.Select(box.Item);
+                    if(fuel==null || fuel.HeatValue<=0 || !ReactorFuel.Routine(box.Item)) continue;
+                    int room=ReactorFuel.Room(m.reactorStorage,fuel);
+                    if(room<=0) continue;
+                    int claim=ReactorFuel.ProductionClaim==null ? MatrixBuffers.FuelReserve(worker,box.Item) :
+                        ReactorFuel.ProductionClaim(worker,box.Item);
+                    if(bench!=null) claim=Math.Max(claim,bench.FuelClaim(box.Item));
+                    int floor=Math.Max(owner==null ? 0 : owner.FuelToKeepInBox(box.Item),claim-worker.package.GetItemCount(box.Item));
+                    int units=FuelBudget.RoadLoad(room,box.FuelCount(f),floor);
+                    double load=units*(double)fuel.HeatValue;
+                    if(units<=0 || !here && load<(price || forging || box.Item==1109 ? 100e6 : work/2) ||
+                        here && !trip && load<30e6 && stored>work) continue;
+                    if(price) back=Math.Min(back,SurfaceGround.ArcLength(f.planet,goal.Value,pos));
+                    double meters=here ? 0 : SurfaceGround.ArcLength(f.planet,worker.position,pos);
+                    if(!here && (price && meters>80 || forging && meters>40)) continue;
+                    double seconds=meters/CompanionTransit.WalkSpeed(worker);
+                    if(hungry && (here ? fuel.ReactorInc-bonus<.3 :
+                        meters/Math.Max(.1,m.walkSpeed)>FuelBudget.BetterFuelWay(load,fuel.ReactorInc,bonus))) continue;
+                    double value=FuelBudget.RoadScore(fuel.ReactorInc,load,seconds);
+                    if(best!=null)
+                    {
+                        if(bestTime==0 && !here) continue;
+                        if(bestTime==0 || !here)
+                        {
+                            if(best.Item==1109 && box.Item==1006 && FuelBudget.PreferGraphite(bestTime,seconds,bestLoad)) continue;
+                            if(value<=score && !(best.Item==1006 && box.Item==1109 &&
+                                FuelBudget.PreferGraphite(seconds,bestTime,load))) continue;
+                        }
+                    }
+                    best=box; score=value; keep=floor; bestTime=seconds; bestLoad=load;
+                }
+                if(best==null) return false;
+                var target=f.entityPool[best.Entity].pos;
+                if((target-worker.position).sqrMagnitude>64f)
+                {
+                    if(price || forging)
+                    {
+                        double distance=SurfaceGround.ArcLength(f.planet,worker.position,target);
+                        double need=120e6;
+                        if(price)
+                        {
+                            double arc=SurfaceGround.ArcLength(f.planet,worker.position,goal.Value);
+                            double flight=CompanionTransit.TravelSeconds(worker,arc)<arc/Math.Max(.1,m.walkSpeed) ?
+                                CompanionTransit.FlightEnergy(m,f.planet,arc,15) : 0;
+                            need=FuelBudget.LegReserve(arc,back,m.walkSpeed,m.walkPower*m.reactorPowerConsRatio,flight,
+                                Math.Max(m.miningPower,m.replicatePower)*m.reactorPowerConsRatio);
+                        }
+                        if(!FuelBudget.FuelFirst(stored,need,distance,back,forging)) return false;
+                    }
+                    leg=SurfaceWalk.BeginApproach(worker,target,5,8);
+                    Destination=best.Entity;
+                    UnityEngine.Debug.Log("DSP Layout Planner site search: energy trip tick="+tick+" box="+best.Entity+
+                        " fuel="+best.Item+" stored="+(int)(stored/1e6)+" core="+(int)(m.coreEnergy/1e6)+" bench="+(bench!=null)+
+                        " leg="+price+" forge="+forging+(hungry ? " power=True" : ""));
+                    return true;
+                }
+                var item=LDB.items.Select(best.Item);
+                int n=FuelBudget.RoadLoad(ReactorFuel.Room(m.reactorStorage,item),MallStock.LiveFuelCount(f,best),keep);
+                int moved=ReactorFuel.LoadDepot(best.Find(f),m.reactorStorage,item,n);
+                if(moved>0)
+                {
+                    ReactorFuel.BurnFirst(m.reactorStorage);
+                    if(moved>=12 || stored<work) UnityEngine.Debug.Log("DSP Layout Planner site search: energy fuel tick="+tick+" box="+best.Entity+
+                        " fuel="+best.Item+" units="+moved+" stored="+(int)(stored/1e6)+" bench="+(bench!=null));
+                }
+                return false;
+            }
+        }
+
+        private RoadFuel roadFuel;
         private FuelStop topOff;
         internal long PlannedRoundTripTicks;
         private int reservedTripCoal;
@@ -72,6 +258,22 @@ namespace DspLayoutPlanner
                 traffic.beltPool[id].entityId==entity && traffic.beltPool[id].segPathId==path;
         }
 
+        // Quote the next stack before booking an optional surface stop.
+        // Once booked, keep accepting real deliveries until the deadline.
+        private void AfterDepotPickup(long tick,FuelDepot depot)
+        {
+            int limit=0;
+            if(expeditionReserve<=0 && depot.Fuel.ID==ThermalFuelBudget.Coal && AutomationActor.IsCompanion)
+            {
+                int room=ReactorFuel.Room(player.mecha.reactorStorage,depot.Fuel);
+                limit=FuelBudget.CoalWait(Math.Min(room,depot.Fuel.StackSize),depot.PerMinute,
+                    player.mecha.reactorPowerGen,depot.Fuel.HeatValue,depot.TravelSeconds);
+                if(limit<=0) return;
+            }
+            StayForFuel(tick,depot.Fuel,depot.PerMinute,depot.Box.Entity,box:depot.Box);
+            if(limit>0 && topOff!=null) topOff.LeaveBy=tick+limit;
+        }
+
         private void StayForFuel(long tick, ItemProto fuel, double rate, int entity,
             SurfaceOutlet belt = null, MallStock.Box box = null, int mine = 0)
         {
@@ -119,6 +321,13 @@ namespace DspLayoutPlanner
         {
             var stop = topOff;
             if (stop == null) return false;
+            if(stop.LeaveBy>0 && tick>=stop.LeaveBy)
+            {
+                topOff=null;
+                gatheringFuel=false;
+                nextFuelSurvey=tick+300;
+                return false;
+            }
             if (tick < stop.NextCheck && tick >= stop.Started) return true;
             int entity = stop.Entity, item = stop.Fuel.ID;
             if (AutomationActor.IsCompanion && player == AutomationActor.Current &&
@@ -206,8 +415,8 @@ namespace DspLayoutPlanner
                 {
                     if(stop.Belt!=null) stop.Belt.Pickup(player,factory,need);
                     else if(stop.Box!=null)
-                        MallStock.Take(player,stop.Box,Math.Min(need,Math.Max(0,
-                            MallStock.LivePickupCount(factory,stop.Box)-FuelToKeepInBox(item))));
+                        MallStock.TakeFuel(player,stop.Box,Math.Min(need,Math.Max(0,
+                            MallStock.LiveFuelCount(factory,stop.Box)-FuelToKeepInBox(item))));
                     else ReactorFuel.SaveCoal(player,factory,stop.Mine,need);
                 }
                 int collected=bag.GetItemCount(item);

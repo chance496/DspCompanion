@@ -419,8 +419,11 @@ namespace DspLayoutPlanner
                     var s=f.transport.stationPool[i];
                     if(s==null || s.id!=i || s.planetId!=p.id || !s.isCollector || s.entityId<=0 ||
                         s.entityId>=f.entityCursor || f.entityPool[s.entityId].id!=s.entityId ||
-                        f.entityPool[s.entityId].stationId!=i || s.storage==null ||
-                        !s.storage.Any(x=>x.itemId==1120 && x.remoteLogic==ELogisticStorage.Supply)) continue;
+                        f.entityPool[s.entityId].stationId!=i || s.storage==null) continue;
+                    bool supplies=false;
+                    foreach(var slotData in s.storage)
+                        if(slotData.itemId==1120 && slotData.remoteLogic==ELogisticStorage.Supply) { supplies=true; break; }
+                    if(!supplies) continue;
                     var d=LDB.items.Select(ItemProto.stationCollectorId).prefabDesc;
                     rate+=LogisticsSimulation.CollectorPerMinute(p.gasSpeeds[slot],d.stationCollectSpeed,
                         p.gasTotalHeat,d.workEnergyPerTick,GameMain.history.miningSpeedScale);
@@ -475,6 +478,7 @@ namespace DspLayoutPlanner
         }
 
         private static PlanetData parkedGiant;
+        internal static void ResetGiant() { parkedGiant=null; }
         internal static void Park(PlanetData p)
         {
             if(p==GameMain.localPlanet) parkedGiant=p;

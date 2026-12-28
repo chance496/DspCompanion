@@ -155,7 +155,8 @@ namespace DspLayoutPlanner
             }
             private bool RoomReady()
             {
-                if(stowCause=="manifest") return StudyCargo.FreeSlots(actor.package)>=stowGoal;
+                if(stowCause=="manifest" || wish!=null && stowCause=="kit" && wish.BagRounds>0 && stowGoal>=9)
+                    return StudyCargo.FreeSlots(actor.package)>=stowGoal;
                 if(stowEntity==0) return StudyCargo.FreeSlots(actor.package)>=stowFree+4;
                 if(stowGeneration<=0 || FactoryStock.Generation(f,stowEntity)!=stowGeneration) return true;
                 var e=f.entityPool[stowEntity];
@@ -469,6 +470,7 @@ namespace DspLayoutPlanner
                         actor.mecha.forge.tasks.Count!=0 || !AutoBuilder.LockerFits(bag,chestRecipe))) yield break;
                 }
                 if(RoomReady()) yield break;
+                while(MuzzleClearance.WaitForGround(f)) yield return true;
                 stowItem=Chest;
                 stowBuild=AutoBuilder.BuildLocker(actor,depot,stowPlan);
                 if(stowBuild==null) yield break;
@@ -491,6 +493,232 @@ namespace DspLayoutPlanner
 
             // A permanent outlet would draw through the player's reserve.
             // Quote one walk instead and recheck both ends on arrival.
+            // Cargo stays in the native package. The receipt protects only the units
+            // actually accepted there, even if the original tower disappears.
+            private sealed class KitParcel
+            {
+                internal int For,Item,From,To,Count,ReturnAfter;
+                internal long Source,Target;
+            }
+            private KitParcel relief;
+            internal bool CarryingRelief { get { return relief!=null && relief.Count>0; } }
+            private long nextRelief;
+            private readonly Queue<KeyValuePair<long,long>> reliefTrips=new Queue<KeyValuePair<long,long>>();
+            internal int ReliefReserve(int item)
+            {
+                return relief!=null && relief.Item==item ? relief.Count : 0;
+            }
+            private int ReliefSlot(StationComponent h,int item,bool returning)
+            {
+                int[] prior;
+                if(f==null || f.transport==null || !Standing(h) || !owned.Contains(h) ||
+                    h.id<=0 || h.id>=f.transport.stationCursor || f.transport.GetStationComponent(h.id)!=h ||
+                    removalStores.ContainsKey(h.entityId) || FactoryStock.Foreign(f,h.entityId) ||
+                    !PlayerStock.Allowed(f,h.entityId,item) || PrivateItem(h,item) || !settings.TryGetValue(h,out prior)) return -1;
+                int i=Array.FindIndex(h.storage,s=>s.itemId==item);
+                int at=7+5*i;
+                if(i<0 || at+4>=prior.Length || PrivateSlot(h,i)) return -1;
+                var slot=h.storage[i];
+                return slot.max>0 && slot.keepMode==0 && (slot.localLogic==ELogisticStorage.Demand ||
+                    returning && slot.localLogic==ELogisticStorage.Supply) && slot.remoteLogic==ELogisticStorage.None &&
+                    prior[at]==item && prior[at+1]==slot.max && prior[at+2]==(int)slot.localLogic &&
+                    prior[at+3]==(int)slot.remoteLogic && prior[at+4]==0 ? i : -1;
+            }
+            private int ReliefRoom(StationComponent h,int item,bool returning)
+            {
+                int i=ReliefSlot(h,item,returning);
+                if(i<0) return 0;
+                var s=h.storage[i];
+                Flow line;
+                if(!returning && (!flows.TryGetValue(h,out line) || !line.In.Contains(item) || line.Missing!=item ||
+                    s.count>=Math.Max(1,Math.Min(s.max/10,60)) ||
+                    h.storage.Any(x=>line.Out.Contains(x.itemId) && x.max>0 && x.count*2>=x.max))) return 0;
+                return Math.Max(0,s.max-s.count-Math.Max(0,s.localOrder)-Math.Max(0,s.remoteOrder));
+            }
+            private int ReliefSpare(StationComponent h,int item)
+            {
+                int i=ReliefSlot(h,item,false);
+                Flow line;
+                if(i<0 || !flows.TryGetValue(h,out line) || !line.In.Contains(item)) return 0;
+                int free=RemoteOreStation.Unreserved(h.storage[i]);
+                if(free<=0) return 0;
+                // Use the live output and other inputs again at pickup. A running
+                // row keeps ten minutes at the installed rate in its paid receipt.
+                if(h.storage.Any(s=>s.max>0 && (line.Out.Contains(s.itemId) && s.count>=s.max ||
+                    line.In.Contains(s.itemId) && s.itemId!=item && s.localLogic==ELogisticStorage.Demand && s.count==0)))
+                    return Math.Max(0,free-10);
+                var paid=lines.FirstOrDefault(l=>l.I[0]==h.id && l.S[0]==line.Key);
+                var draw=paid==null ? null : paid.Get("used");
+                int index=draw==null ? -1 : Array.IndexOf(draw.I,item);
+                if(index<0 || index>=draw.D.Length || draw.D[index]<=0) return 0;
+                int spare=free-Math.Max(10,(int)Math.Ceiling(10*draw.D[index]));
+                return spare>=30 ? spare : 0;
+            }
+            private bool FindRelief(int root,int product,HashSet<int> seen)
+            {
+                if(seen.Count>=14 || !seen.Add(product)) return false;
+                foreach(var p in flows)
+                {
+                    var line=p.Value;
+                    int item=line.Missing;
+                    if(item<=0 || line.Full!=0 || !line.Out.Contains(product) || GameMain.gameTick-line.Since<7200) continue;
+                    long pair=((long)root<<32)+(uint)item;
+                    if(ReliefRoom(p.Key,item,false)>0 && reliefTrips.Count(t=>t.Key==pair)<6 &&
+                        ReactorFuel.Room(actor.package,LDB.items.Select(item))>0)
+                    {
+                        int best=0;
+                        StationComponent source=null;
+                        foreach(var h in flows.Keys)
+                        {
+                            if(h==p.Key) continue;
+                            int spare=ReliefSpare(h,item);
+                            if(spare>best) { best=spare; source=h; }
+                            if(best>=300) break;
+                        }
+                        if(source!=null)
+                        {
+                            relief=new KitParcel { For=root,Item=item,From=source.id,To=p.Key.id,
+                                Source=towers[source].Serial,Target=towers[p.Key].Serial };
+                            return true;
+                        }
+                    }
+                    if(FindRelief(root,item,seen)) return true;
+                }
+                return false;
+            }
+            private bool PlanRelief()
+            {
+                long now=GameMain.gameTick;
+                if(now<nextRelief || actor==null || actor.factory!=f || actor.package==null) return false;
+                if(relief!=null && relief.Count>0)
+                {
+                    // Other jobs may have used the parcel while it waited in the bag.
+                    // The parcel is a reserve itself. Look at the bag without it.
+                    int count=relief.Count;
+                    relief.Count=0;
+                    int held=RemoteIndustry.Spendable(actor,relief.Item);
+                    relief.Count=count;
+                    if(held<count)
+                    {
+                        Log("kit relief parcel item="+relief.Item+" count="+count+" held="+held);
+                        relief.Count=held;
+                        if(held<=0) relief=null;
+                    }
+                }
+                if(relief==null)
+                {
+                    if(kitNeeds.Count==0) return false;
+                    while(reliefTrips.Count>0 && now-reliefTrips.Peek().Value>=216000) reliefTrips.Dequeue();
+                    bool shortKit=false;
+                    foreach(int id in KitShortages())
+                    {
+                        if(!feeds.Contains(id)) continue;
+                        shortKit=true;
+                        if(FindRelief(id,id,new HashSet<int>())) break;
+                    }
+                    if(relief==null)
+                    {
+                        if(shortKit)
+                        {
+                            Log("kit relief refused reason=no eligible load");
+                            nextRelief=now+18000;
+                        }
+                        return false;
+                    }
+                }
+                else if(relief.Count>0 && relief.To==0 && !owned.Any(h=>ReliefRoom(h,relief.Item,true)>0))
+                {
+                    // No tower takes it back. From now on it is ordinary stock.
+                    Log("kit relief parcel kept item="+relief.Item+" count="+relief.Count);
+                    relief=null;
+                    nextRelief=now+18000;
+                    return false;
+                }
+                name="KitRelief"; phase="relief"; start=now;
+                return true;
+            }
+            private void RefuseRelief(string reason)
+            {
+                nextRelief=GameMain.gameTick+18000;
+                if(relief!=null && relief.Count>0)
+                {
+                    relief.To=0;
+                    if(relief.ReturnAfter<0) relief.ReturnAfter=-relief.ReturnAfter;
+                }
+                else relief=null;
+                Log("kit relief refused reason="+reason);
+            }
+            private bool CarryRelief()
+            {
+                long now=GameMain.gameTick;
+                var q=relief;
+                if(q==null || now-start>=7200 || f==null || f.transport==null || actor==null ||
+                    actor.factory!=f || actor.package==null) { End("walk expired"); return true; }
+                var target=Station(q.To);
+                int room=target==null || towers[target].Serial!=q.Target ? 0 : ReliefRoom(target,q.Item,false);
+                if(q.Count==0)
+                {
+                    var source=Station(q.From);
+                    if(PlayerStock.Grown(f) || room==0 || source==null || towers[source].Serial!=q.Source ||
+                        !KitShortages().Contains(q.For)) { End("changed"); return true; }
+                    if(!Near(source)) return true;
+                    lock(source.storage)
+                    {
+                        int limit=q.Item==1116 ? 100 : q.Item==1123 ? 200 : q.Item==1006 ? 600 : 300;
+                        int n=Math.Min(Math.Min(room,limit),Math.Min(ReliefSpare(source,q.Item),
+                            ReactorFuel.Room(actor.package,LDB.items.Select(q.Item))));
+                        q.Count=RemoteOreStation.TakeAvailable(source,actor,q.Item,n,ReliefSlot(source,q.Item,false));
+                    }
+                    if(q.Count<=0) { End("empty"); return true; }
+                    reliefTrips.Enqueue(new KeyValuePair<long,long>(((long)q.For<<32)+(uint)q.Item,now));
+                    FactoryStock.Changed(f);
+                    return true;
+                }
+                if(room<=0 || PlayerStock.Grown(f))
+                {
+                    if(q.To!=0) Log("kit relief refused reason=target changed id="+q.To);
+                    q.To=0;
+                    // A negative cursor pins one return walk. On refusal advance
+                    // past that tower so an unreachable stop cannot win forever.
+                    target=q.ReturnAfter<0 ? Station(-q.ReturnAfter) : null;
+                    if(ReliefRoom(target,q.Item,true)<=0)
+                    {
+                        int after=Math.Abs(q.ReturnAfter);
+                        target=owned.Where(h=>ReliefRoom(h,q.Item,true)>0)
+                            .OrderBy(h=>h.id<=after).ThenBy(h=>h.id).FirstOrDefault();
+                        if(target==null) { End("no return slot"); return true; }
+                        q.ReturnAfter=-target.id;
+                    }
+                }
+                if(!Near(target)) return true;
+                int put=0;
+                lock(target.storage)
+                {
+                    int n=Math.Min(q.Count,Math.Min(ReliefRoom(target,q.Item,q.To==0),RemoteIndustry.Spendable(actor,q.Item)));
+                    if(n>0)
+                    {
+                        int inc;
+                        n=actor.package.TakeItem(q.Item,n,out inc);
+                        if(n>0)
+                        {
+                            put=target.AddItem(q.Item,n,inc);
+                            if(put<n) actor.package.AddItemStacked(q.Item,n-put,(int)((long)inc*(n-put)/n),out inc);
+                            q.Count-=put;
+                        }
+                    }
+                }
+                if(put<=0) { q.ReturnAfter=target.id; End("delivery changed"); return true; }
+                FactoryStock.Changed(f);
+                Log("kit relief item="+q.Item+" from="+q.From+" to="+target.id+" count="+put+" for="+q.For+(q.To==0 ? " returned" : ""));
+                if(q.Count==0)
+                {
+                    relief=null;
+                    nextRelief=now+(q.To==0 ? 18000 : 1800);
+                    End("delivered");
+                }
+                else q.To=0;
+                return true;
+            }
             private bool SharedParcel()
             {
                 if(!PlayerStock.Active(f) || GameMain.gameTick<nextParcel || f.transport==null ||
@@ -590,13 +818,32 @@ namespace DspLayoutPlanner
                 int cargo;
                 if(bulkBill.TryGetValue(item,out cargo)) count=Math.Max(count,cargo);
             }
-            return Math.Max(PaymentRequired(item,count),ReservedFuelItem(item));
+            return Math.Max(PaymentRequired(item,count),FuelBill(item));
         }
 
         // An in-flight export is not in the ordinary surveyed source list.
         internal void ResumeEnd(PlayerStock.End end)
         {
             sources=new[]{end.Outlet()};
+        }
+        // An active bench has already taken its inputs. Resume that lot before
+        // repricing the bill. Recheck the paid machines and their connections.
+        internal void SaveWishLot(BlockRecord work)
+        {
+            if(craftLot==null) return;
+            var lot=work.Add("wishLot",craftLot.Machines);
+            lot.Bytes=FactoryStock.Proof(factory,lot.I);
+            lot.Add("batch",craftLot.Recipe,craftLot.Item,craftLot.Goal,craftLot.Done).T=new[]{craftLot.Moved,craftLot.Mark};
+        }
+        internal void LoadWishLot(BlockRecord lot)
+        {
+            if(lot==null || lot.I.Length==0 || factory.entityConnPool==null || !FactoryStock.ValidProof(factory,lot)) return;
+            var batch=lot.Get("batch");
+            if(batch==null || batch.I.Length!=4 || batch.T.Length!=2 || lot.I.Any(id=>id<=0 ||
+                id>=factory.entityConnPool.Length/16 || !Loose(factory,id))) return;
+            craftLot=new CraftLot { Machines=lot.I,Recipe=batch.I[0],Item=batch.I[1],Goal=batch.I[2],Done=batch.I[3],
+                Moved=batch.T[0],Mark=batch.T[1] };
+            PlanetaryFreight.BlockWorks.Log("wish resume bench item="+craftLot.Item+" done="+craftLot.Done);
         }
         private bool NetworkKit { get { return BlockKit!=null && BlockKit.BuyingKit; } }
         private readonly Queue<int> kitCircuit=new Queue<int>();
@@ -682,6 +929,7 @@ namespace DspLayoutPlanner
 
         private int KitBoxLot(MallStock.Box box,int wanted)
         {
+            if(NetworkKit && BlockKit.ShoppingWish) return Math.Min(wanted,BlockKit.WishRoom(box.Item));
             if(!NetworkKit || box.Exports!=0 || box.Locker!=null) return wanted;
             int id=box.Item;
             if(id!=2001 && id!=2011 && id!=2012 && id!=2103 && id!=2308) return wanted;
@@ -817,7 +1065,7 @@ namespace DspLayoutPlanner
                     StudyCargo.FreeSlots(player.package)<=3 && n>ReactorFuel.Room(player.package,LDB.items.Select(box.Item))%LDB.items.Select(box.Item).StackSize) continue;
                 if ((stop.At-player.position).sqrMagnitude>64)
                 {
-                    double cost=60*Math.Max(0,(stop.At-player.position).magnitude-8)/Math.Max(0.1f,player.mecha.walkSpeed);
+                    double cost=60*Math.Max(0,(stop.At-player.position).magnitude-8)/CompanionTransit.WalkSpeed(player);
                     if (cost>=(double)make.TimeSpend*n/(make.ResultCounts[0]*Math.Max(.1f,player.mecha.replicateSpeed))) continue;
                     SurfaceWalkMap.Path path;
                     if (!PollCargoPath(stop.At,5,tick,out path)) return true;
@@ -896,7 +1144,7 @@ namespace DspLayoutPlanner
                 if (range>8 && take<Math.Min(frameParcel ? 12 : 4,due)) continue;
                 if (opening && (take<1 || batch<=0 || LDB.recipes.Select(m.recipeId)==null ||
                     MatrixBuffers.Reserved(factory,m.entityId) ||
-                    Math.Max(0,range-8)*60/Math.Max(.1f,player.mecha.walkSpeed)>=
+                    Math.Max(0,range-8)*60/CompanionTransit.WalkSpeed(player)>=
                     (long)LDB.recipes.Select(m.recipeId).TimeSpend*take/batch)) continue;
                 float score=Math.Max(0,range-8)/take;
                 if (score>=best) continue;
@@ -1046,15 +1294,24 @@ namespace DspLayoutPlanner
             var due=FactoryExpansion.OpeningBill(LDB.recipes.Select(41),2);
             if (due==null || req==null || req.requires==null || m.served==null ||
                 req.requires.Length!=m.served.Length || req.requires.Any(id=>!due.ContainsKey(id)) ||
+                !WithinSelectRange(player,maker) || factory.entityNeeds==null || maker>=factory.entityNeeds.Length ||
+                factory.entityNeeds[maker]==null || m.incServed==null || m.incServed.Length!=m.served.Length ||
                 due.Any(x=>RemoteIndustry.Spendable(player,x.Key)<x.Value))
                 throw new ProductionSiteUnavailable("핵융합 연료 투입 재료 재확인");
+            // Check the entire two-cycle bill before paying the first ingredient.
+            for(int i=0;i<req.requires.Length;i++)
+            {
+                int part=req.requires[i],n=due[part]-m.served[i];
+                if(n>0 && (n>ResearchSupply.DeliveryBatch || n>ManualRoom(factory,maker,part)))
+                    throw new ProductionSiteUnavailable("핵융합 연료 투입 여유 확인");
+            }
             for (int i=0;i<req.requires.Length;i++)
             {
                 int part=req.requires[i],old=m.served[i],amount=Math.Max(0,due[part]-old);
                 if (amount==0) continue;
                 CargoReceipt receipt;
                 int paid=InsertCarriedCargoWithReceipt(player,maker,part,amount,out receipt);
-                if (!receipt.Balanced || m.served[i]-old!=paid || paid==0)
+                if (!receipt.Balanced || m.served[i]-old!=paid || paid!=amount)
                     throw new ProductionSiteUnavailable("핵융합 연료 투입 여유 확인");
                 UnityEngine.Debug.Log("DSP Layout Planner site search: rod input tick="+tick+" maker="+maker+
                     " item="+part+" units="+paid+" balanced="+receipt.Balanced);
@@ -1178,6 +1435,8 @@ namespace DspLayoutPlanner
         {
             if (walk!=null)
             {
+                // This pickup shares the parked job's fixed one-minute window.
+                roadFuel.Visit(player,this,null,tick,ref walk,false);
                 try { if (walk.Advance(tick)) return true; }
                 catch (ProductionSiteUnavailable) { ParkPickup(walkingToOutput,tick); }
                 walk.Dispose();
@@ -1306,6 +1565,30 @@ namespace DspLayoutPlanner
                         depots(need.Item).Any(box=>box.Count>=count && !SurfaceWalk.UnreachableDepot(factory,box.Box.Entity) &&
                             (factory.entityPool[box.Box.Entity].pos-player.position).magnitude/Math.Min(need.Units,box.Count)
                             <=distance/count)) continue;
+                    // A small partial stop can lose its surplus to a sorter before arrival.
+                // Prefer a single stocked stop if it can cover the entire shortfall.
+                if(count<need.Units && (count<4 || went>0) && depots(need.Item).Any(box=>
+                    box.Count>=need.Units && !SurfaceWalk.UnreachableDepot(factory,box.Box.Entity) &&
+                    (factory.entityPool[box.Box.Entity].pos-player.position).magnitude<=distance+36))
+                {
+                    if(tick>=farMakerLog)
+                    {
+                        farMakerLog=tick+3600;
+                        UnityEngine.Debug.Log("DSP Layout Planner site search: whole box tick="+tick+" item="+need.Item+
+                            " maker="+source.Entity+" partial="+count+" need="+need.Units);
+                    }
+                    continue;
+                }
+                if(distance>36 && distance>TripReach(plan,need,count,depots))
+                    {
+                        if(tick>=farMakerLog)
+                        {
+                            farMakerLog=tick+3600;
+                            UnityEngine.Debug.Log("DSP Layout Planner site search: far maker left item="+need.Item+" count="+count+
+                                " need="+need.Units+" metres="+(int)distance+" entity="+source.Entity+" tick="+tick);
+                        }
+                        continue;
+                    }
                     SurfaceWalkMap.Path path;
                     if(!PollCargoPath(source.Position,5,tick,out path)) { finishedStop=went; return true; }
                     if(path==null) continue;
@@ -1326,6 +1609,35 @@ namespace DspLayoutPlanner
             }
             MissedStop(went,tick);
             return false;
+        }
+
+        // Two ingots are not worth crossing half the planet, the last part
+        // that nobody can forge is. Walking there and back may take as long
+        // as the work it saves, never longer.
+        private long farMakerLog;
+        private float TripReach(FabricationPlan.Work[] plan,FabricationPlan.Work need,int count,Func<int,BoxPickup[]> depots)
+        {
+            bool forged=need.Recipe!=null && need.Recipe.Handcraft;
+            if(!forged && count>=need.Units && depots(need.Item).Length==0) return float.PositiveInfinity;
+            double seconds=Math.Min(3600,count*HandSeconds(plan,need.Item,depots,0));
+            return (float)(36+.5*CompanionTransit.WalkSpeed(player)*seconds);
+        }
+
+        private double HandSeconds(FabricationPlan.Work[] plan,int item,Func<int,BoxPickup[]> depots,int depth)
+        {
+            FabricationPlan.Work step=null;
+            foreach(var w in plan)
+                if(w.Item==item && w.Units>0 && (step==null || step.Recipe==null)) step=w;
+            // Already in the bag.
+            if(step==null) return 0;
+            if(step.Recipe==null)
+                return depots(item).Length>0 || inventorySources.Concat(FactoryStock.In(factory)).Any(o=>
+                    o.ItemId==item && FactoryStock.Available(factory,o)) ? 1.5 : 10;
+            if(!step.Recipe.Handcraft || step.Recipe.Output<=0 || depth>8) return 10;
+            double work=step.Recipe.Duration/60.0/Math.Max(.1,player.mecha.replicateSpeed);
+            for(int i=0;i<step.Recipe.Inputs.Length;i++)
+                work+=step.Recipe.Counts[i]*HandSeconds(plan,step.Recipe.Inputs[i],depots,depth+1);
+            return work/step.Recipe.Output;
         }
 
         private bool FitsDuringCraft(int item,int amount)
@@ -1495,7 +1807,6 @@ namespace DspLayoutPlanner
                 return true;
             }
             int taken=TakeMinedProduct(player,factory,id,item,Math.Min(units,SharedOre(m)));
-            PlayerStock.Took(factory,m.entityId,item,taken);
             if(taken<=0) return false;
             Status=summary+"\n채굴기에서 "+LayoutPlanner.ItemName(item)+" "+taken+"개 직접 수거";
             return true;
@@ -1558,22 +1869,79 @@ namespace DspLayoutPlanner
             if(recipe.Output<=0) return 0;
             if(room>=(long)batches*recipe.Output) return batches;
             for(int n=batches;n>0;n--)
-            {
-                long space=room;
-                for(int i=0;i<recipe.Inputs.Length && space<(long)n*recipe.Output;i++)
-                {
-                    int item=recipe.Inputs[i];
-                    if(item==product || Array.IndexOf(recipe.Inputs,item)!=i) continue;
-                    long left=bag.GetItemCount(item)-(long)n*recipe.Counts[i];
-                    if(left<0) continue;
-                    int used=0;
-                    for(int g=0;g<bag.size-bag.bans;g++)
-                        if(bag.grids[g].itemId==item && bag.grids[g].filter==0 && bag.grids[g].count>0) used++;
-                    if(used>left) space+=(used-left)*proto.StackSize;
-                }
-                if(space>=(long)n*recipe.Output) return n;
-            }
+                if(room+(long)SlotsFreed(bag,product,recipe,n)*proto.StackSize>=(long)n*recipe.Output) return n;
             return 0;
+        }
+
+        // Slots that are empty after the inputs are gone, whatever order they are taken in:
+        // the biggest stacks go first, after those whose slot is kept for its item anyway.
+        private static int SlotsFreed(StorageComponent bag,int product,FabricationPlan.Recipe recipe,int batches)
+        {
+            int slots=0;
+            for(int i=0;i<recipe.Inputs.Length;i++)
+            {
+                int item=recipe.Inputs[i];
+                if(item==product || Array.IndexOf(recipe.Inputs,item)!=i) continue;
+                long need=(long)batches*recipe.Counts[i];
+                if(bag.GetItemCount(item)<need) continue;
+                var stacks=new List<int>();
+                for(int g=0;g<bag.size;g++)
+                {
+                    if(bag.grids[g].itemId!=item || bag.grids[g].count<=0) continue;
+                    if(bag.grids[g].filter!=0 || g>=bag.size-bag.bans) need-=bag.grids[g].count;
+                    else stacks.Add(bag.grids[g].count);
+                }
+                stacks.Sort();
+                for(int k=stacks.Count-1;k>=0 && stacks[k]<=need;k--) { need-=stacks[k]; slots++; }
+            }
+            return slots;
+        }
+
+        private static long packedSince,packedSeen=-1;
+        private static readonly int[][] OreAndIngot={new[]{1003,1105},new[]{1004,1106},new[]{1002,1104},new[]{1001,1101}};
+        // The ore of a given up kit can fill the bag while every box is full and no chest is at hand.
+        // Then nothing can be fetched or built any more, not even the chest.
+        private bool MeltForRoom(long tick)
+        {
+            return MeltUnreserved(tick,0,new Dictionary<int,long>());
+        }
+
+        private bool MeltUnreserved(long tick,int wanted,Dictionary<int,long> reserve)
+        {
+            if(packedSeen<0 || tick<packedSeen || tick-packedSeen>1800) packedSince=tick;
+            packedSeen=tick;
+            var forge=player.mecha.forge;
+            if(tick-packedSince<3600 || StockOnly || craft!=null || craftLot!=null || forge==null || forge.tasks.Count>0 ||
+                StudyCargo.FreeSlots(player.package)>0) return false;
+            foreach(var pair in OreAndIngot)
+            {
+                int ore=pair[0],ingot=pair[1],held=RemoteIndustry.Spendable(player,ore);
+                // What this very job still needs stays ore for three minutes. After that any room is better than none.
+                if(tick-packedSince<10800)
+                {
+                    long promised;
+                    if(ore==wanted) continue;
+                    if(reserve.TryGetValue(ore,out promised)) held=(int)Math.Max(0,held-promised);
+                }
+                var melt=held<2 ? null : FabricationRecipes(history,ingot,false).FirstOrDefault(r=>r.Handcraft && r.Output==1 &&
+                    r.Inputs.Length==1 && r.Inputs[0]==ore);
+                if(melt==null) continue;
+                var proto=LDB.items.Select(ingot);
+                int room=ReactorFuel.Room(player.package,proto),most=Math.Min(200,held/melt.Counts[0]);
+                for(int n=Math.Min(10,most);n>0;n=n<most ? Math.Min(most,n+10) : 0)
+                {
+                    int filled=(Math.Max(0,n-room)+proto.StackSize-1)/proto.StackSize;
+                    if(SlotsFreed(player.package,ingot,melt,n)<=filled || forge.PredictTaskCount(melt.Id,n)<n) continue;
+                    craft=forge.AddTask(melt.Id,n);
+                    if(craft==null) return false;
+                    deadline=tick+3600;
+                    packedSince=tick;
+                    Status=summary+"\n가방 정리 · "+LayoutPlanner.ItemName(ingot)+" "+n+"개 제련 중";
+                    UnityEngine.Debug.Log("DSP Layout Planner site search: bag melted ore="+ore+" ingots="+n+" tick="+tick);
+                    return true;
+                }
+            }
+            return false;
         }
 
         private bool StowSurplus(int wanted,IDictionary<int,int> requirements,long tick,FabricationPlan.Work[] work,int needed=1)
@@ -1664,11 +2032,14 @@ namespace DspLayoutPlanner
             var launchRows=BlockKit ?? (RemoteIndustry.Current==null ? null : RemoteIndustry.Current.LocalRoutes.Blocks);
             if(launchRows!=null && PlayerStock.Grown(factory) && RemoteIndustry.Current!=null &&
                 RemoteIndustry.Current.Campaign.Local(factory))
-                foreach(int part in new[]{1103,1107,1125,1201,1205,1209,1303,1305})
+                foreach(int part in new[]{1103,1106,1107,1125,1201,1205,1206,1209,1303,1305})
                 {
                     int launch=launchRows.PartsDue(part);
                     if(launch>0) add(part,launch);
                 }
+            foreach(var part in LogisticsBench.KitParts(factory,player))
+                if(part.Value==int.MaxValue) keep.Add(part.Key);
+                else add(part.Key,part.Value);
             var bag = player.package;
             var loose = new Dictionary<int,int>();
             for (int i = 0; i < bag.size; i++)
@@ -1677,7 +2048,7 @@ namespace DspLayoutPlanner
                 int item = slot.itemId;
                 if (item <= 0 || item >= 1800 && (item<6001 || item>6006) &&
                     !(scale && (item==2001 || item==2011 || item==2201 || item==2012)) ||
-                    slot.count <= 0 || keep.Contains(item) || ReactorFuel.Routine(item)) continue;
+                    slot.count <= 0 || keep.Contains(item) || ReactorFuel.Routine(item) || RemoteIndustry.Parked(player,item)>0) continue;
                 if (slot.filter != 0 || i >= bag.size - bag.bans)
                 {
                     keep.Add(item);
@@ -1685,12 +2056,20 @@ namespace DspLayoutPlanner
                 }
                 else loose[item] = slot.count;
             }
+            var routes=RemoteIndustry.Current==null ? null : RemoteIndustry.Current.LocalRoutes;
+            var rows=routes==null ? null : routes.Blocks;
+            bool resting=routes!=null && routes.PendingRecord!=null;
+            if(resting || rows!=null && (rows.HasWish || rows.CarryingRelief)) foreach(int id in loose.Keys.ToArray())
+            {
+                int n=resting ? Companion.PendingGoods(player,id) : rows.WishReserve(id)+rows.ReliefReserve(id);
+                if(n>0) add(id,n);
+            }
             // Transfer the whole tail slot or none. A partial move leaves
             // the bag just as full and invites a return trip for the same item.
             foreach(var entry in reserve)
                 if(loose.ContainsKey(entry.Key) && bag.GetItemCount(entry.Key)-loose[entry.Key]<entry.Value)
                     loose.Remove(entry.Key);
-            if (loose.Count == 0) return false;
+            if (loose.Count == 0) return MeltUnreserved(tick,wanted,reserve);
             var origin = player.position;
             var stores = MallStock.Reserves(factory).Where(box => box.Supplied && loose.ContainsKey(box.Item) &&
                 (excludedBoxes == null || !excludedBoxes.Contains(box.Entity)) && !PickupBlocked(box.Entity,tick) &&
@@ -1726,7 +2105,7 @@ namespace DspLayoutPlanner
                 Status = summary + "\n가방 정리 · " + LayoutPlanner.ItemName(item) + " " + accepted + "개 반납";
                 return true;
             }
-            return PlanLocker(loose,reserve,tick);
+            return PlanLocker(loose,reserve,tick) || MeltUnreserved(tick,wanted,reserve);
         }
     }
 }

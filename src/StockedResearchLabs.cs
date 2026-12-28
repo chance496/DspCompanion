@@ -192,45 +192,106 @@ namespace DspLayoutPlanner
             return best;
         }
 
-        // Price a common hash window, not the sum of unrelated floor balances.
-        // Count only the chest as freely distributable. Subtract in-flight
-        // sorters and committed lab points once, at the end of a level.
+        // Quote each color against its own unpaid balance. A belt-only
+        // complement can be present in a tower but absent from the chest.
         internal static Dictionary<int,int> BufferBill(int[] colors,int[] prices,long remaining,int speed,
             long[] chest,long[] committed,Func<int,long> available,Func<int,long> room)
         {
-            if (remaining<=0 || speed<=0 || prices.Any(p=>p<=0)) return null;
-            long goal=Math.Min(remaining,12L*3600*speed);
-            long funded=ResearchSupply.FundedHashes(prices,i=>chest[i]);
-            if (funded>=Math.Min(goal,4L*3600*speed)) return null;
-            for (int i=0;i<colors.Length;i++)
+            return TowerBill(colors,prices,remaining,speed,chest,committed,available,room,false);
+        }
+        internal bool DryTower(TechProto tech)
+        {
+            return !LabStack.Members(factory.factorySystem,labId).Any(u=>u.researchMode && u.techId==tech.ID && u.replicating);
+        }
+        // Red cubes alone do not continue a study which is short of yellow.
+        // At least one floor must hold every color after this parcel.
+        internal bool Completes(TechProto tech,StorageComponent store,Dictionary<int,int> cargo)
+        {
+            var system=factory.factorySystem;
+            for(int i=1;i<system.inserterCursor;i++)
             {
-                long stock=Math.Min(room(colors[i]),available(colors[i]));
-                goal=Math.Min(goal,(chest[i]+3600L*stock)/prices[i]);
+                var arm=system.inserterPool[i];
+                if(arm.id!=i || arm.pickTarget!=StorageEntity || arm.insertTarget<=0 || arm.insertTarget>=factory.entityCursor ||
+                    arm.filter!=0 || arm.bidirectional) continue;
+                int id=factory.entityPool[arm.insertTarget].labId;
+                if(id<=0 || id>=system.labCursor) continue;
+                foreach(var unit in LabStack.Members(system,id))
+                {
+                    if(unit.matrixServed==null || unit.techId!=tech.ID || !unit.researchMode) continue;
+                    bool whole=true;
+                    for(int j=0;whole && j<tech.Items.Length;j++)
+                    {
+                        int units, color=Array.IndexOf(LabComponent.matrixIds,tech.Items[j]);
+                        cargo.TryGetValue(tech.Items[j],out units);
+                        long points=3600L*(store.GetItemCount(tech.Items[j])+units);
+                        if(color>=0 && color<unit.matrixServed.Length) points+=unit.matrixServed[color];
+                        whole=points>=tech.ItemPoints[j];
+                    }
+                    if(whole) return true;
+                }
             }
-            if (goal<=funded || goal<Math.Min(remaining,600L*speed) && funded>0) return null;
+            return false;
+        }
+        internal static Dictionary<int,int> TowerBill(int[] colors,int[] prices,long remaining,int speed,
+            long[] chest,long[] committed,Func<int,long> available,Func<int,long> room,bool dry)
+        {
+            if (remaining<=0 || speed<=0 || prices.Any(p=>p<=0)) return null;
+            long funded=ResearchSupply.FundedHashes(prices,i=>chest[i]);
+            if (funded>=Math.Min(remaining,4L*3600*speed)) return null;
             var bill=new Dictionary<int,int>();
             for (int i=0;i<colors.Length;i++)
             {
-                int units=(int)Math.Min(ResearchSupply.ItemsNeeded(goal,prices[i],chest[i]),
-                    ResearchSupply.ItemsNeeded(remaining,prices[i],committed[i]));
+                long due=ResearchSupply.ItemsNeeded(remaining,prices[i],committed[i]);
+                long stock=Math.Min(room(colors[i]),available(colors[i]));
+                if (!dry && stock<=0 && committed[i]<prices[i]) return null;
+                if (stock<due && committed[i]>=prices[i] && (!dry || chest[i]>=prices[i])) continue;
+                int units=(int)Math.Min(due,stock);
                 if (units>0) bill.Add(colors[i],units);
             }
             return bill.Count==0 ? null : bill;
+        }
+
+        // Blue can enter the base by its own belt, bypassing the chest.
+        // Only price a short refill against a working inlet and a receipt
+        // on this exact floor. Nothing on another floor funds this quote.
+        private long[] ReaderBalances(TechProto tech,StorageComponent store)
+        {
+            var chest=tech.Items.Select(id=>3600L*store.GetItemCount(id)).ToArray();
+            if(tech.ID!=1605 || !Buffered) return chest;
+            int blue=Array.IndexOf(tech.Items,6001);
+            var unit=factory.factorySystem.labPool[labId];
+            if(blue<0 || unit.matrixServed==null || unit.matrixServed.Length==0 ||
+                unit.matrixServed[0]<3600 || unit.techId!=tech.ID) return chest;
+            double rate=FeedRate(6001);
+            if(rate>0) chest[blue]+=unit.matrixServed[0]+3600L*(long)Math.Min(120,6*rate);
+            return chest;
         }
 
         private Dictionary<int,int> BufferQuote(Player player,TechProto tech,long remaining)
         {
             if (!AssignedReader(tech.ID) || GameMain.history.currentTech!=tech.ID ||
                 GameMain.history.techQueueLength!=1 || SharedWorkers()<3) return null;
+            return SharedBill(player,tech,remaining);
+        }
+
+        private Dictionary<int,int> SharedBill(Player player,TechProto tech,long remaining)
+        {
             var store=factory.factoryStorage.storagePool[factory.entityPool[StorageEntity].storageId];
             int count=tech.Items.Length;
             int speed=SharedWorkers()*Math.Max(1,GameMain.history.techSpeed);
-            var chest=tech.Items.Select(id=>3600L*store.GetItemCount(id)).ToArray();
+            bool dry=DryTower(tech);
+            var chest=dry ? tech.Items.Select(id=>3600L*store.GetItemCount(id)).ToArray() : ReaderBalances(tech,store);
             if (ResearchSupply.FundedHashes(tech.ItemPoints,k=>chest[k])>=Math.Min(remaining,14400L*speed)) return null;
-            return BufferBill(tech.Items,tech.ItemPoints,remaining,speed,chest,DepotPoints(tech,store),
-                id=>player.package.GetItemCount(id)+Math.Min(MallStock.CollectableOutside(factory,id,StorageEntity),
-                    ReactorFuel.Room(player.package,LDB.items.Select(id))/count),
-                id=>ReactorFuel.Room(store,LDB.items.Select(id))/count);
+            long packed=tech.Items.Sum(id=>(long)player.package.GetItemCount(id));
+            var committed=dry ? MatchedPoints(tech,store) : DepotPoints(tech,store);
+            var cargo=TowerBill(tech.Items,tech.ItemPoints,remaining,speed,chest,dry ? committed : InletCoverage(tech,remaining,committed),
+                id=>{
+                    int held=player.package.GetItemCount(id);
+                    long share=(packed+ReactorFuel.Room(player.package,LDB.items.Select(id)))/count;
+                    return Math.Max(held,Math.Min(held+(long)MallStock.CollectableOutside(factory,id,StorageEntity),share));
+                },
+                id=>ReactorFuel.Room(store,LDB.items.Select(id))/count,dry);
+            return cargo!=null && dry && !Completes(tech,store,cargo) ? null : cargo;
         }
 
         internal static double HashGain(int[] price,long[] local,int[] cargo,long remaining,double ticks)
@@ -299,8 +360,18 @@ namespace DspLayoutPlanner
             if (Buffered)
             {
                 var store=factory.factoryStorage.storagePool[factory.entityPool[StorageEntity].storageId];
-                balances=tech.Items.Select(id=>3600L*store.GetItemCount(id)).ToArray();
+                bool dry=DryTower(tech);
+                balances=dry ? MatchedPoints(tech,store) : DepotPoints(tech,store);
+                if(!dry && tech.ID==1605)
+                {
+                    var direct=ReaderBalances(tech,store);
+                    for(int i=0;i<balances.Length;i++) balances[i]=Math.Max(balances[i],direct[i]);
+                }
+                // Only a ranking credit. Never spend these points in a lab.
+                for (int i=0;i<balances.Length;i++)
+                    if (cargo[i]==0 && balances[i]>=tech.ItemPoints[i]) balances[i]=remaining*tech.ItemPoints[i];
             }
+            balances=InletCoverage(tech,remaining,balances);
             return HashGain(tech.ItemPoints,balances,cargo,remaining,60*seconds);
         }
 
@@ -314,7 +385,8 @@ namespace DspLayoutPlanner
             if (previous!=null) previous.Received();
             var sys=f.factorySystem;
             double best=buffer==null ? 0 : buffer.TripValue(player,tech,remaining,buffer.BufferQuote(player,tech,remaining));
-            var winner=best>0 ? buffer : null;
+            if (best>0) { buffer.pinned=true; buffer.quoteLevel=level; return buffer; }
+            ResearchLab winner=null;
             for (int i=1;i<sys.labCursor;i++)
             {
                 var u=sys.labPool[i];
@@ -394,6 +466,17 @@ namespace DspLayoutPlanner
                 if (parallel || mixed) rank=Math.Max(1,rank);
                 if (rank<=0) continue;
                 if (previous!=null && previous.Entity==lab.Entity && previous.DirectStudy(tech.ID)) rank+=64;
+                // A single blocked reader gets its missing complement first.
+                // Leave the other carried colors available for its neighbors.
+                if (!parallel && !mixed)
+                {
+                    var missing=Enumerable.Range(0,local.Length).Where(k=>local[k]<tech.ItemPoints[k]).ToArray();
+                    if (missing.Length==1)
+                    {
+                        lab.marginalColor=tech.Items[missing[0]];
+                        lab.quoteLevel=GameMain.history.TechState(tech.ID).curLevel;
+                    }
+                }
                 if (rank<=score || lab.MixedDelivery(player,tech,remaining)==null) continue;
                 best=lab;
                 score=rank;
@@ -407,17 +490,12 @@ namespace DspLayoutPlanner
         internal static Dictionary<int,int> DirectBill(int[] colors,int[] price,long[] local,long remaining,
             Func<int,long> available)
         {
-            long budget=remaining;
-            for(int i=0;i<colors.Length;i++)
-            {
-                long room=Math.Max(0,(ResearchSupply.LabInputLimit-local[i])/3600);
-                budget=Math.Min(budget,(local[i]+3600L*Math.Min(room,available(colors[i])))/price[i]);
-            }
-            if (budget<=0) return null;
             var bill=new Dictionary<int,int>();
             for(int i=0;i<colors.Length;i++)
             {
-                int units=(int)ResearchSupply.ItemsNeeded(budget,price[i],local[i]);
+                long room=Math.Max(0,(ResearchSupply.LabInputLimit-local[i])/3600);
+                int units=(int)Math.Min(Math.Min(room,available(colors[i])),ResearchSupply.ItemsNeeded(remaining,price[i],local[i]));
+                if (units<=0 && local[i]<price[i]) return null;
                 if (units>0) bill.Add(colors[i],units);
             }
             return bill.Count==0 ? null : bill;
@@ -460,7 +538,7 @@ namespace DspLayoutPlanner
                 var grid=power.Plan(new[]{unit},f.entityPool[root].pos,stand,reach,out work,out cost);
                 if (grid==null) continue;
                 var parts=grid.Concat(new[]{unit}).ToArray();
-                if (!ConstructionClearance.Fits(f,parts)) continue;
+                if (!LandingGround.Fits(f,parts)) continue;
                 Debug.Log("DSP Layout Planner site search: study tick="+GameMain.gameTick+" raise="+recipe+
                     " base="+root+" floors="+tower.Length+" total="+floors.Length);
                 return new AutoBuilder(parts,stand,"Matrix tower",known,1)
@@ -883,7 +961,49 @@ namespace DspLayoutPlanner
                     stand => StockedSaving(player, tech, remaining, workers, stand, 0, 0));
             }
             int arms = SharedWorkers();
-            return arms == 0 ? null : PlanAtDepot(player, tech, sources, remaining, workers, StorageEntity, 0, arms, out planned);
+            if (arms == 0) return null;
+            Walled = false;
+            var grown = PlanAtDepot(player, tech, sources, remaining, workers, StorageEntity, 0, arms, out planned);
+            return grown != null || !Walled || !AutomationActor.IsCompanion ? grown :
+                PlanBeside(player, tech, sources, remaining, workers, out planned);
+        }
+
+        // One laboratory must never stay the only one. When its tower cannot
+        // grow and its chest has no free side, another tower goes on.
+        private long nextBeside;
+        private AutoBuilder PlanBeside(Player player, TechProto tech, SurfaceOutlet[] sources, long remaining,
+            double workers, out BuildPreview planned)
+        {
+            planned = null;
+            if (GameMain.gameTick < nextBeside) return null;
+            nextBeside = GameMain.gameTick + 1800;
+            var system = factory.factorySystem;
+            var chests = new HashSet<int> { StorageEntity };
+            var towers = new HashSet<int> { labId };
+            for (int i = 1; i < system.inserterCursor; i++)
+            {
+                var arm = system.inserterPool[i];
+                if (arm.id != i || arm.filter != 0 || arm.bidirectional || arm.pickTarget <= 0 || arm.insertTarget <= 0 ||
+                    factory.entityPool[arm.pickTarget].storageId <= 0) continue;
+                int id = factory.entityPool[arm.insertTarget].labId;
+                if (id <= 0 || !system.labPool[id].researchMode) continue;
+                chests.Add(arm.pickTarget);
+                if (!towers.Add(id) || FactoryStock.Foreign(factory, arm.pickTarget) || FactoryStock.Foreign(factory, arm.insertTarget)) continue;
+                var other = new ResearchLab(factory, id, arm);
+                int readers = other.Working() ? other.SharedWorkers() : 0;
+                if (readers == 0) continue;
+                var order = other.PlanAtDepot(player, tech, sources, remaining, workers, other.StorageEntity, 0, readers, out planned);
+                if (order == null) continue;
+                Debug.Log("DSP Layout Planner site search: study tower beside tick=" + GameMain.gameTick + " lab=" + Entity +
+                    " goes on at=" + other.Entity);
+                return order;
+            }
+            if (chests.Count > 3 || MaximumSaving(player, tech, remaining, workers, 0, 0) <= ConstructionBudget.PlacementMinutes(3)) return null;
+            var first = Choose(player, tech, sources, out planned, null,
+                stand => StockedSaving(player, tech, remaining, workers, stand, 0, 0));
+            if (first != null)
+                Debug.Log("DSP Layout Planner site search: study tower beside tick=" + GameMain.gameTick + " lab=" + Entity + " begins anew");
+            return first;
         }
 
         private AutoBuilder PlanAtDepot(Player player, TechProto tech, SurfaceOutlet[] sources, long remaining,

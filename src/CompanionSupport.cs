@@ -116,6 +116,35 @@ namespace DspLayoutPlanner
         private long newInlet, firstDeliveryUntil;
         private int cursor = 1, labCursor = 1;
         private Request candidate, active;
+        private PowerNetwork requestedGrid;
+        // Keep the current builder (including any paid ghosts, walk and
+        // recovery) under its original owner. The question follows that job.
+        internal AutoBuilder ClaimGrid(PlanetFactory f,int grid)
+        {
+            HoldGrid(f.powerSystem.netPool[grid]);
+            if(!WorkingGrid(f,grid)) return null;
+            active.Network=grid;
+            return build;
+        }
+        internal bool WorkingGrid(PlanetFactory f,int grid)
+        {
+            if(build==null || active==null || active.Item!=0) return false;
+            var live=Companion.RequestNetwork(f,active.Entity,active.Position,false);
+            return live!=null && live.id==grid;
+        }
+        internal void HoldGrid(PowerNetwork grid)
+        {
+            requestedGrid=grid;
+            if(candidate!=null && candidate.Item==0 && candidate.Network==grid.id) Observe(null);
+        }
+        internal void ReleaseGrid() { requestedGrid=null; }
+        internal bool FinishingGrid(AutoBuilder job) { return job==build; }
+        internal void ContinueGrid(Player worker,long tick,int grid)
+        {
+            // AutoBuilder checks this same request before paying the next part.
+            if(active.Network!=grid && WorkingGrid(worker.factory,grid)) active.Network=grid;
+            Advance(worker,tick,false);
+        }
         private int observations;
         private AutoBuilder build;
         private CourierRoute courier;
@@ -394,7 +423,7 @@ namespace DspLayoutPlanner
             var power = f.powerSystem;
             for (int id = 1; id < power.netCursor && id<power.netPool.Length; id++)
             {
-                if (Cooling(-id,tick) || !LowPower(power,id) && SurfacePower.SharedBudget(power.netPool[id])==0) continue;
+                if (power.netPool[id]==requestedGrid || Cooling(-id,tick) || !LowPower(power,id) && SurfacePower.SharedBudget(power.netPool[id])==0) continue;
                 if(power.netPool[id].consumers==null) continue;
                 foreach (var n in power.netPool[id].consumers)
                 {
@@ -624,7 +653,8 @@ namespace DspLayoutPlanner
                 Status=LayoutPlanner.ItemName(item)+" 부족 · 설비에 직접 가져가는 중";
                 if(SurfaceWalk.Pending(ref visitWalk,tick)) return true;
                 // Even a fully sprayed parcel must fit the native byte for inc.
-                int limit=Math.Min(25,LDB.items.Select(item).StackSize);
+                int limit=Math.Min(Math.Min(25,LDB.items.Select(item).StackSize),AutoBuilder.ManualRoom(f,visit.Entity,item));
+                if(limit<=0) return EndVisit();
                 if(visitBox!=null)
                 {
                     if(f.factoryStorage==null || f.factoryStorage.storagePool==null || visitBox.Find(f)==null) return EndVisit();
@@ -829,6 +859,7 @@ namespace DspLayoutPlanner
 
         private readonly HashSet<int> skippedRows=new HashSet<int>();
         private bool personSupplies;
+        private long nextStationNote;
         private bool StartUpstream(Player player,long tick)
         {
             long next;
@@ -849,6 +880,23 @@ namespace DspLayoutPlanner
             var recipe = item == null ? null : item.maincraft;
             if (recipe == null || item.IsFluid || !GameMain.history.RecipeUnlocked(recipe.ID) ||
                 !LayoutPlanner.HasMaterialStreams(recipe) || recipe.ID == active.Recipe) return false;
+            // A whole chain for a line that only makes stock took up to fifty minutes from the first station.
+            var industry=RemoteIndustry.Current;
+            var made=LDB.recipes.Select(active.Recipe);
+            if(industry!=null && industry.Scaling && industry.Campaign.Controller!=null &&
+                industry.Campaign.Controller.StationFirst() && !FactoryStock.MatrixPart(site,active.Entity) &&
+                !industry.Campaign.Controller.BenchLacks(active.Item) &&
+                !(made!=null && made.Results!=null && made.Results.Any(industry.Campaign.Controller.BenchLacks)))
+            {
+                expandAfter[active.Item]=tick+7200;
+                if(tick>=nextStationNote)
+                {
+                    nextStationNote=tick+18000;
+                    UnityEngine.Debug.Log("DSP Layout Planner site search: support waits for station tick="+tick+
+                        " item="+active.Item+" recipe="+active.Recipe+" entity="+active.Entity);
+                }
+                return false;
+            }
             var supplies = FactoryStock.In(player.factory);
             if ((active.Item==1115 || active.Item==1117) && MatrixBuffers.PlasticReady(player)) return false;
             if (supplies.Any(o=>o.ItemId==active.Item && o.SelfFed &&
@@ -935,6 +983,9 @@ namespace DspLayoutPlanner
             }
             return true;
         }
+
+        // An own supply line or belt is under way. The person's visits do not count.
+        internal bool Expanding { get { return visit==null && (upstream!=null || build!=null); } }
 
         // Only stop before commitment. An issued part or a loaded courier
         // must finish through its original builder and recovery path.
@@ -1105,6 +1156,7 @@ namespace DspLayoutPlanner
                 // Ten minutes instead of the hour after poles that were built.
                 if(active.Item==0 && joining) joins.Add(new KeyValuePair<Vector3,long>(joinAt,tick-180000));
                 Event = active.Item == 0 ? "power-deferred" : "feed-deferred";
+                UnityEngine.Debug.Log("DSP Layout Planner site search: support refused kind="+Event+" reason="+error.Message);
                 Status = "지원 보류 · " + error.Message;
                 retry[active.Key] = tick + 7200;
                 if(active.Item>0 && PlayerStock.SharedHome(f)) DeferMachine(active,tick,Event);

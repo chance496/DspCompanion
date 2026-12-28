@@ -55,16 +55,16 @@ namespace DspLayoutPlanner
                 if (!arm.desc.isInserter) continue;
                 checkedParts.Add(arm);
                 var layout=checkedParts.ToArray();
-                if (arm!=rejected && ConstructionClearance.Fits(f,layout)) continue;
+                if (arm!=rejected && LandingGround.Fits(f,layout)) continue;
                 var replacement=Alternative(f,arm,proposal,candidate=>{
                     layout[layout.Length-1]=candidate;
-                    return ConstructionClearance.Fits(f,layout) && (accept==null || accept(arm,candidate));
+                    return LandingGround.Fits(f,layout) && (accept==null || accept(arm,candidate));
                 });
                 if (replacement==null) return false;
                 checkedParts[checkedParts.Count-1]=proposal[i]=replacement;
                 changed=true;
             }
-            if (!changed || !ConstructionClearance.Fits(f,proposal)) return false;
+            if (!changed || !LandingGround.Fits(f,proposal)) return false;
             for (int i=0;i<pending.Length;i++)
                 if (pending[i]!=proposal[i]) Redirect(pending[i],proposal[i]);
             return true;
@@ -78,7 +78,7 @@ namespace DspLayoutPlanner
             var probe=new BuildPreview { item=arm.item,desc=arm.desc,input=arm.input,output=arm.output,
                 inputObjId=tile,outputObjId=machine,filterId=arm.filterId,outputToSlot=arm.outputToSlot,
                 paramCount=1,parameters=new[]{1} };
-            return Alternative(f,probe,new BuildPreview[0],p=>ConstructionClearance.Fits(f,new[]{p}));
+            return Alternative(f,probe,new BuildPreview[0],p=>LandingGround.Fits(f,new[]{p}));
         }
 
         private static BuildPreview Alternative(PlanetFactory f, BuildPreview arm, BuildPreview[] pending,

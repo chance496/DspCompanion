@@ -112,9 +112,14 @@ namespace DspLayoutPlanner
                    __instance.star!=source.star || __instance.seed!=source.seed ||
                    __instance.precision!=source.precision || __instance.algoId!=source.algoId ||
                    __instance.factory!=null || __instance.data!=null || __instance.loaded ||
+                   source.star==null || source.star.galaxy==null || source.data==null ||
                    source.star.galaxy.PlanetById(source.id)==__instance || CloneHeader==null) return true;
                 factoryInput=null;
-                __instance.data=(PlanetRawData)CloneHeader.Invoke(source.data,null);
+                // If reflection is unavailable, let DSP generate the untouched copy.
+                PlanetRawData header;
+                try { header=(PlanetRawData)CloneHeader.Invoke(source.data,null); }
+                catch(Exception ex) { Companion.HookFailure("terrain copy",ex); return true; }
+                __instance.data=header;
                 __instance.modData=source.modData;
                 __instance.veinGroups=source.veinGroups;
                 return false;

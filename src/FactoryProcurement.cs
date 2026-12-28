@@ -56,6 +56,23 @@ namespace DspLayoutPlanner
                 work.Sum(w=>w.Recipe==null ? 0L : (long)w.Recipe.Duration*w.Batches)<=24000;
         }
 
+        // Ore that waits inside the companion's own miners. A line that runs straight into its
+        // smelters leaves nothing in any box.
+        private static long MinedOre(PlanetFactory f,int ore)
+        {
+            var sys=f.factorySystem;
+            if (ore<1001 || ore>1006 || sys==null || sys.minerPool==null) return 0;
+            long sum=0;
+            for (int id=1;id<sys.minerCursor;id++)
+            {
+                var m=sys.minerPool[id];
+                if (m.id!=id || m.type!=EMinerType.Vein || m.productId!=ore || m.entityId<=0 || m.entityId>=f.entityCursor) continue;
+                int units=Math.Min(SpareOre(m),PlayerStock.Free(f,m.entityId,ore,m.productCount));
+                if (units>=12) sum+=units;
+            }
+            return sum;
+        }
+
         internal static bool QuoteMecha(TechProto tech,Player actor,GameHistoryData h)
         {
             if (!AutomationActor.IsCompanion || tech==null || tech.IsLabTech || tech.Items==null ||
@@ -75,7 +92,7 @@ namespace DspLayoutPlanner
             return FiniteMechaBill(bill,actor.package.GetItemCount,id=>{
                 int available;
                 if (!stock.TryGetValue(id,out available))
-                    stock[id]=available=(int)Math.Min(300,MallStock.StudySources(f,id).Sum(b=>(long)MallStock.StudyPickup(f,b)));
+                    stock[id]=available=(int)Math.Min(300,MallStock.StudySources(f,id).Sum(b=>(long)MallStock.StudyPickup(f,b))+MinedOre(f,id));
                 return available;
             },id=>FabricationRecipes(h,id,false).ToArray());
         }

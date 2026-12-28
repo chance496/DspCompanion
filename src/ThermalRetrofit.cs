@@ -46,7 +46,10 @@ namespace DspLayoutPlanner
             foreach (var gen in burning)
             {
                 var site = f.entityPool[gen.entityId];
-                if (FactoryStock.FuelRate(f, gen.id, Graphite) + 0.000001 >= burn)
+                if (FactoryStock.Foreign(f,site.id)) continue;
+                if (FactoryStock.FuelRate(f, gen.id, Graphite) + 0.000001 >= burn &&
+                    f.factorySystem.inserterPool.Take(f.factorySystem.inserterCursor).Any(a => a.id>0 &&
+                    !a.bidirectional && a.filter==Graphite && a.insertTarget==site.id && OwnIntake(f,a.pickTarget)))
                     return new ThermalRetrofit(player, site.id, null);
                 if (HasIntake(f, site.id, Graphite) || !Spare(f, Graphite, burn, false)) continue;
                 if (supply == null) supply = new SurfaceSupply(f.planet, GameMain.history, known);
@@ -76,8 +79,9 @@ namespace DspLayoutPlanner
                 if (gen.id != id || gen.networkId != network || gen.fuelEnergy > 0 || gen.fuelCount > 0 ||
                     gen.entityId <= 0 || gen.entityId >= f.entityCursor) continue;
                 var site = f.entityPool[gen.entityId];
-                if (site.id != gen.entityId || site.powerGenId != id || ThermalFuelBudget.FuelFor(site.protoId) == 0)
+                if (site.id != gen.entityId || FactoryStock.Foreign(f,site.id) || site.powerGenId != id || ThermalFuelBudget.FuelFor(site.protoId) == 0)
                     continue;
+                if (site.protoId==2204 && HasIntake(f,site.id,1114)) continue;
                 var plant = LDB.items.Select(site.protoId);
                 foreach (int item in ThermalFuelBudget.Fuels(site.protoId))
                 {
@@ -93,6 +97,14 @@ namespace DspLayoutPlanner
                 }
             }
             return null;
+        }
+
+        private static bool OwnIntake(PlanetFactory f,int id)
+        {
+            if(id<=0 || id>=f.entityCursor || f.entityPool==null || id>=f.entityPool.Length) return false;
+            var source=f.entityPool[id];
+            return source.id==id && source.battleBaseId==0 && (source.storageId>0 || source.beltId>0) &&
+                !FactoryStock.Foreign(f,id);
         }
 
         private static bool HasIntake(PlanetFactory f, int entity, int item)
@@ -118,7 +130,8 @@ namespace DspLayoutPlanner
                 lrot = site.rot, lrot2 = site.rot };
             Vector3 stand; SurfaceOutlet outlet;
             var parts = supply.ResearchBelt(target, site.id, slot => Free(f, site.id, slot), fuel.ID, burn,
-                new System.Collections.Generic.List<BuildPreview>(), true, out stand, out outlet);
+                new System.Collections.Generic.List<BuildPreview>(), true, out stand, out outlet,
+                (route,point) => route.All(p => p.inputObjId<=0 || OwnIntake(f,p.inputObjId)));
             if (parts == null) return null;
             long watts; int cost;
             var power = new SurfacePower(f.planet, GameMain.history);
@@ -174,7 +187,7 @@ namespace DspLayoutPlanner
                 f.powerSystem == null || f.powerSystem.genPool == null || f.factorySystem == null ||
                 f.factorySystem.inserterPool == null) return false;
             var target = f.entityPool[entity];
-            if (target.id != entity || target.protoId != ThermalFuelBudget.Plant || target.powerGenId <= 0 ||
+            if (target.id != entity || FactoryStock.Foreign(f,entity) || target.protoId != ThermalFuelBudget.Plant || target.powerGenId <= 0 ||
                 (target.pos - player.position).sqrMagnitude > 64) return false;
             var gen = f.powerSystem.genPool[target.powerGenId];
             if (gen.id != target.powerGenId || gen.entityId != entity) return false;
@@ -188,7 +201,7 @@ namespace DspLayoutPlanner
                 if (arm.id <= 0 || arm.bidirectional || arm.filter != Graphite || arm.insertTarget != entity ||
                     arm.pickTarget <= 0 || arm.pickTarget >= f.entityCursor) continue;
                 var source = f.entityPool[arm.pickTarget];
-                if (source.id != arm.pickTarget || (source.pos - player.position).sqrMagnitude > 64) continue;
+                if (!OwnIntake(f,arm.pickTarget) || (source.pos - player.position).sqrMagnitude > 64) continue;
                 int count = 0, inc = 0;
                 if (source.storageId > 0)
                 {

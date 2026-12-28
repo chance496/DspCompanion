@@ -11,6 +11,7 @@ namespace DspLayoutPlanner
         private const int Miner = 2301, Thruster = 1405;
         internal static bool Enabled { get; set; }
         private static CompanionOre pending;
+        internal static void ForgetPending() { pending=null; }
         private readonly Player worker = AutomationActor.Current;
         private readonly GameData game = GameMain.data;
         private readonly PlanetData home = GameMain.localPlanet;
@@ -19,7 +20,8 @@ namespace DspLayoutPlanner
         private PlanetData target;
         private AutoBuilder preparation;
         private long scanDeadline;
-        private double progress, ticks, joulesPerTick;
+        private RemoteTerrain surveyTerrain;
+        private double progress, ticks, joulesPerTick, airTicks;
         private int amount;
         private bool cancelled, failed;
         private int fuelStops;
@@ -40,7 +42,9 @@ namespace DspLayoutPlanner
 
         internal static int CourierLimit(int id)
         {
-            return 2*ShipmentLimit(id);
+            // The processors of the first station take a little more than twelve stacks of silicon ore.
+            // The rest of sixteen pieces cost a second journey to another planet.
+            return 2*ShipmentLimit(id)+(id==1003 ? LDB.items.Select(id).StackSize : 0);
         }
 
         internal static TechProto PropulsionResearch()
@@ -122,6 +126,14 @@ namespace DspLayoutPlanner
                     planet.physics != null || planet.runtimeVeinGroups == null) continue;
                 lock (planet.veinGroupsLock)
                     if (!planet.runtimeVeinGroups.Any(g => g.type == type && g.amount > 1)) continue;
+                if(EnemyGround.Active && planet.factory==null)
+                {
+                    if(GameMain.gameTick>=scanDeadline+5400) continue;
+                    target=planet;
+                    pending=this;
+                    Status="원격 광맥 안전 확인 중";
+                    return false;
+                }
                 if (planet.factory != null && BestVein(planet.factory) == 0) continue;
                 target = planet;
                 return true;
@@ -132,21 +144,29 @@ namespace DspLayoutPlanner
         private void Dispatch()
         {
             var mecha = worker.mecha;
-            var miner = LDB.items.Select(Miner).prefabDesc;
+            // The spare miner is still in the bag. Only manual mining is available.
+            var vein=LDB.veins.Select((int)type);
             double speed = mecha.maxSailSpeed * 0.75;
-            double rate = ProductionSimulation.MiningPerMinute(miner.minerPeriod,game.history.miningSpeedScale,1);
-            if (rate <= 0 || speed <= 0 || mecha.thrustPowerPerAcc <= 0 || miner.workEnergyPerTick <= 0)
+            double power=mecha.miningPower*mecha.reactorPowerConsRatio*(double)(1f/60);
+            if (vein==null || vein.MiningItem!=item || vein.MiningTime<=0 || mecha.miningSpeed<=0 ||
+                speed<=0 || mecha.thrustPowerPerAcc<=0 || power<=0)
                 throw new LocalSupplyNeeded(item);
             // Leave working room for the receiving line and the next construction bill.
             amount = Math.Min(requested, Math.Min(RemoteProcurement.CargoRoom(worker,item,2),
                 ReactorFuel.Room(worker.package,LDB.items.Select(item))));
             if (amount <= 0) throw new LocalSupplyNeeded("무인 채굴 화물을 받을 동료 가방 공간 부족");
             double distance = (home.uPosition-target.uPosition).magnitude + home.realRadius + target.realRadius;
-            double transit = 120 * ExpeditionSimulation.TransitSeconds(distance,speed,InterplanetaryFlight.Acceleration);
-            double mining = Math.Ceiling(3600 * amount / rate);
+            double mining = Math.Ceiling(3600*ExpeditionSimulation.MiningMinutes(vein.MiningTime,amount,mecha.miningSpeed));
             double leg = ExpeditionSimulation.SolidLegOverhead(mecha.thrustPowerPerAcc,mecha.walkPower,mecha.reactorPowerConsRatio);
+            speed = ExpeditionSimulation.ThriftyCruise(distance,speed,InterplanetaryFlight.Acceleration,2,mining/60,
+                2*leg+mining*power,12*mecha.thrustPowerPerAcc*mecha.reactorPowerConsRatio,
+                mecha.coreEnergy,ReactorFuel.Income(mecha));
+            if(!(speed>0)) throw new LocalSupplyNeeded(item);
+            double transit = 120 * (ExpeditionSimulation.TransitSeconds(distance,speed,InterplanetaryFlight.Acceleration)+
+                ExpeditionSimulation.AtmosphereSeconds(mecha.walkSpeed));
             double energy = 2 * leg + 12 * speed * mecha.thrustPowerPerAcc * mecha.reactorPowerConsRatio +
-                mining * miner.workEnergyPerTick;
+                mining * power;
+            airTicks=Math.Ceiling(transit);
             ticks = Math.Ceiling(transit + mining);
             joulesPerTick = energy / ticks;
             if (!(joulesPerTick > 0) || double.IsInfinity(joulesPerTick)) throw new LocalSupplyNeeded(item);
@@ -155,9 +175,15 @@ namespace DspLayoutPlanner
         public void Tick()
         {
             if (cancelled || Complete || GameMain.isPaused) return;
+            if(worker!=null && FlightReturn.ForPilot(worker).AdvanceReturn(worker)) return;
             if (!Enabled || failed || game != GameMain.data || worker != AutomationActor.Current ||
                 home != game.localPlanet || worker.planetData != home || !worker.isAlive)
                 throw new LocalSupplyNeeded(item);
+            if(EnemyGround.Active && pending==this && ticks==0)
+            {
+                if(GameMain.gameTick<scanDeadline+5400) return;
+                pending=null;
+            }
             if (preparation != null)
             {
                 preparation.Tick();
@@ -167,19 +193,20 @@ namespace DspLayoutPlanner
             }
             if (ticks == 0)
             {
+                if(EnemyGround.Active && CompanionConstruction.Recent(home.factory)) throw new LocalSupplyNeeded(item);
                 if (!Prepare() || !Survey()) return;
                 Dispatch();
                 if (RefuelTrip(true)) { ticks=0; return; }
             }
             if (progress < ticks)
             {
-                // The same energy pool also pays for ongoing research. Avoid
-                // spending the rest of a long trip on passive regeneration
-                // if the original bill was overtaken by that real demand.
-                if (progress>0 && GameMain.gameTick%300==0 && RefuelTrip(false)) return;
+                if (progress>0 && GameMain.gameTick%300==0) ReactorFuel.LoadForTravel(worker);
                 double fraction = Math.Min(1,ticks-progress);
-                progress += fraction * worker.mecha.UseEnergy(fraction * joulesPerTick);
-                if (GameMain.gameTick % 60 == 0 || progress == 1)
+                progress += fraction * EnergyLedger.Pay(worker.mecha,fraction * joulesPerTick,5);
+                // During the mining interval the worker is at most one leg away.
+            FlightReturn.ForPilot(worker).TrackFlight(this,
+                Math.Min(airTicks*.5,FlightReturn.Remaining(progress,ticks)),joulesPerTick);
+            if (GameMain.gameTick % 60 == 0 || progress == 1)
                     Status = target.displayName + " · " + LayoutPlanner.ItemName(item) + " ×" + amount +
                         " 무인 채굴 왕복 " + (int)(100 * progress / ticks) + "%";
                 if (progress < ticks) return;
@@ -221,20 +248,55 @@ namespace DspLayoutPlanner
         // Run this only between simulation ticks on the Unity main thread.
         internal static void Receive(Player body)
         {
+            SettleOre(body,false);
+        }
+
+        // LateUpdate follows the statistics pass. The next PrepareTick clears both
+        // registers, so a late hand delivery must go straight to the native total.
+        private static void CreditOre(FactoryProductionStat stat,int item,int added,bool statisticsClosed)
+        {
+            if(statisticsClosed) stat.AddProductionToTotalArray(item,added);
+            else stat.productRegister[item]+=added;
+        }
+
+        internal static void SettleOre(Player body,bool statisticsClosed)
+        {
             RemoteIndustry.Process(body);
             var trip = pending;
             if (trip == null) return;
             pending = null;
+            if(EnemyGround.Active && (body==null || trip.game==null || trip.game.mainPlayer==null)) return;
             if (trip.cancelled || trip.Complete || trip.failed || !Enabled || trip.worker != body ||
                 trip.game != GameMain.data || trip.game.localPlanet != trip.home || body.planetData != trip.home ||
                 trip.game.mainPlayer == body || trip.game.mainPlayer.planetData != trip.home || !body.isAlive ||
                 !trip.game.mainPlayer.isAlive || trip.game.mainPlayer.sailing) return;
+            if(EnemyGround.Active && trip.ticks==0)
+            {
+                var p=trip.target;
+                if(p==null || !RemoteTerrain.Idle(p) || p.factory!=null || p.star!=trip.home.star ||
+                    trip.game.galaxy.PlanetById(p.id)!=p) return;
+                var game=trip.game;
+                var stats=game.statistics.production.factoryStatPool;
+                if(stats==null || game.factoryCount>=game.factories.Length || game.factoryCount>=stats.Length ||
+                    game.factories[game.factoryCount]!=null) { trip.failed=true; return; }
+                trip.failed=true;
+                if(trip.surveyTerrain==null) trip.surveyTerrain=new RemoteTerrain();
+                if(!trip.surveyTerrain.Prepare(p,false)) { trip.failed=false; return; }
+                var opened=trip.surveyTerrain.OpenFactory(game,p);
+                trip.surveyTerrain.Dispose();
+                trip.surveyTerrain=null;
+                if(opened==null || opened!=p.factory || opened.planet!=p || opened.gameData!=game ||
+                    opened.index<0 || opened.index>=game.factoryCount || opened.index>=stats.Length || stats[opened.index]==null) return;
+                trip.failed=false;
+                EnemyGround.Note(trip.home.factory,"ore","survey opened target="+p.id);
+                return;
+            }
             // A failed settlement must never be retried with the same payment.
             trip.failed = true;
             if (!trip.Ready()) return;
             using (new AutomationActor(body))
             {
-                int loaded = trip.Deliver();
+                int loaded = trip.DeliverCore(statisticsClosed);
                 if (loaded <= 0) return;
                 trip.Complete = true;
                 trip.Status = LayoutPlanner.ItemName(trip.item) + " ×" + loaded + " 무인 채굴 입고";
@@ -243,6 +305,8 @@ namespace DspLayoutPlanner
 
         private int BestVein(PlanetFactory factory)
         {
+            if(EnemyGround.Active && (factory==null || factory.veinPool==null || factory.veinGroups==null ||
+                factory.planet==null || factory.veinCursor>factory.veinPool.Length)) return 0;
             int best = 0, largest = 1;
             for (int i=1; i<factory.veinCursor; i++)
             {
@@ -252,6 +316,11 @@ namespace DspLayoutPlanner
                     vein.pos.magnitude < factory.planet.realRadius - 2) continue;
                 var group = factory.veinGroups[vein.groupIndex];
                 if (group.type != type || group.amount < vein.amount) continue;
+                if(EnemyGround.Active && (EnemyGround.Near(factory,vein.pos,0) || CompanionConstruction.Unsafe(factory,vein.pos)))
+                {
+                    EnemyGround.Note(factory,"ore","refused vein="+i);
+                    continue;
+                }
                 best = i;
                 largest = vein.amount;
             }
@@ -259,6 +328,11 @@ namespace DspLayoutPlanner
         }
 
         private int Deliver()
+        {
+            return DeliverCore(false);
+        }
+
+        private int DeliverCore(bool statisticsClosed)
         {
             int room = ReactorFuel.Room(worker.package,LDB.items.Select(item));
             if (target == null || target == home || target.star != home.star || target.loading || target.factoryLoaded ||
@@ -273,15 +347,16 @@ namespace DspLayoutPlanner
                 factory.index >= game.factoryCount || game.factories[factory.index] != factory ||
                 factory.index >= stats.Length || stats[factory.index] == null) return 0;
             var register = stats[factory.index].productRegister;
-            if (register == null || register.Length <= item) return 0;
+            if (register == null || register.Length <= item || factory.veinPool==null ||
+                factory.veinGroups==null || factory.veinAnimPool==null || factory.veinCursor>factory.veinPool.Length) return 0;
             lock (factory.veinPool)
             {
                 int id = BestVein(factory);
-                if (id == 0) return 0;
+                if (id == 0 || id>=factory.veinAnimPool.Length) return 0;
                 var vein = factory.veinPool[id];
                 // Keep the last unit. Exhaustion removes visuals and components that
                 // may not be loaded. Debit only what fits at the actual return tick.
-                double cost = game.gameDesc.isInfiniteResource ? 0 : game.history.miningCostRate;
+                double cost = game.gameDesc.isInfiniteResource ? 0 : 1;
                 if (double.IsNaN(cost) || double.IsInfinity(cost) || cost < 0) return 0;
                 int count = Math.Min(amount,room);
                 if (cost > 0) count = (int)Math.Min(count, Math.Floor((vein.amount-1)/cost));
@@ -292,15 +367,23 @@ namespace DspLayoutPlanner
                 int debit = (int)Math.Ceiling(cost * added);
                 factory.veinPool[id].amount -= debit;
                 System.Threading.Interlocked.Add(ref factory.veinGroups[vein.groupIndex].amount,-debit);
-                lock (register) register[item] += added;
+                CreditOre(stats[factory.index],item,added,statisticsClosed);
+                factory.AddMiningFlagUnsafe(vein.type);
+                factory.AddVeinMiningFlagUnsafe(vein.type);
+                factory.veinAnimPool[id].time=vein.amount-debit>=20000 ? 0f : 1f-(vein.amount-debit)*.00005f;
+                game.history.AddFeatureValue(2200000+item,added);
+                UnityEngine.Debug.Log("DSP Layout Planner site search: manual expedition item="+item+" added="+added+
+                    " debit="+debit+" ticks="+ticks+" joules="+(long)(ticks*joulesPerTick));
                 return added;
             }
         }
 
         public void Dispose()
         {
+            if(worker!=null && progress>0 && progress<ticks) FlightReturn.ForPilot(worker).DropJob(this);
             cancelled = true;
             if (pending == this) pending = null;
+            if(EnemyGround.Active && surveyTerrain!=null) { surveyTerrain.Dispose(); surveyTerrain=null; }
             if (preparation != null) preparation.Dispose();
         }
     }

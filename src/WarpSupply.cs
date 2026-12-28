@@ -5,6 +5,173 @@ using UnityEngine;
 
 namespace DspLayoutPlanner
 {
+    // The decision belongs to a running layer, not to the galaxy's first sphere.
+    internal sealed class WarpPlan
+    {
+        private PlanetData home;
+        private long structure,cells,next;
+        private int mask,last=-1;
+        private double cost;
+        internal bool Urgent { get { return mask>0; } }
+        internal bool Shortcuts { get; private set; }
+        internal static bool Rare(int ore) { return ore==1015 || ore==1116 || ore==1117; }
+        internal bool Prepare { get; private set; }
+        internal bool Needs(int ore) { return (mask & (ore==1003 ? 1 : ore==1004 ? 2 : 0))!=0; }
+
+        internal void Target(PlanetData p,long sp,long cp)
+        {
+            if(home!=p || sp>structure || cp>cells) next=0;
+            if(home!=p) { mask=0; last=-1; Prepare=Shortcuts=false; scanned.Clear(); }
+            home=p; structure=sp; cells=cp;
+        }
+
+        // Reserve veins tapped by the human before budgeting our own shell.
+        private static bool Taken(PlanetFactory f,int id)
+        {
+            return id>0 && id<f.entityCursor && f.entityPool[id].id==id && FactoryStock.Foreign(f,id);
+        }
+        internal static int Deficit(long silicon,long titanium,double fraction,double rate)
+        {
+            double scale=fraction*Math.Min(1,rate/(.94*.94));
+            return (silicon<1570000*scale ? 1 : 0) | (titanium<1220000*scale ? 2 : 0);
+        }
+        private readonly Dictionary<PlanetData,long[]> scanned=new Dictionary<PlanetData,long[]>();
+        private System.Threading.Tasks.Task<long[]> pending;
+        private PlanetData surveying;
+        private static long[] ReadOre(PlanetData p)
+        {
+            var totals=new long[5];
+            lock(p.veinGroupsLock)
+            {
+                var groups=p.runtimeVeinGroups;
+                if(groups!=null) foreach(var g in groups)
+                {
+                    if(g.type==EVeinType.Silicium) totals[0]+=g.amount;
+                    if(g.type==EVeinType.Titanium) totals[1]+=g.amount;
+                    if(g.type==EVeinType.Fireice) totals[2]+=g.amount;
+                    if(g.type==EVeinType.Bamboo) totals[3]+=g.amount;
+                    if(g.type==EVeinType.Crysrub) totals[4]+=g.amount;
+                }
+            }
+            return totals;
+        }
+        private IEnumerable<PlanetData> Neighbours()
+        {
+            return GameMain.data.galaxy.stars.Where(s=>s!=null && s!=home.star && s.planets!=null &&
+                (home.uPosition-s.uPosition).magnitude<14400000).OrderBy(s=>(home.uPosition-s.uPosition).magnitude)
+                .Take(4).SelectMany(s=>s.planets).Where(p=>p!=null && p.type!=EPlanetType.Gas &&
+                    (p.windStrength>0 || p.luminosity>0));
+        }
+        private void Survey(PlanetData missing)
+        {
+            if(pending!=null)
+            {
+                if(!pending.IsCompleted) return;
+                var task=pending;
+                pending=null;
+                long[] found=task.IsFaulted ? new long[5] : task.Result;
+                if(surveying.galaxy!=home.galaxy) return;
+                scanned[surveying]=found;
+                Debug.Log("DSP Layout Planner site search: warp survey planet="+surveying.id+
+                    " Si/Ti/ice/spin/org="+string.Join("/",found)+" sea="+surveying.waterItemId+" wind="+surveying.windStrength+
+                    (task.IsFaulted ? " error="+task.Exception.GetBaseException().Message : ""));
+            }
+            var p=missing ?? Neighbours().FirstOrDefault(x=>!scanned.ContainsKey(x) && RemoteTerrain.Available(x) &&
+                (x.factory==null || x.runtimeVeinGroupsScanned));
+            if(p==null || scanned.ContainsKey(p)) return;
+            if(p.runtimeVeinGroupsScanned) { scanned[p]=ReadOre(p); next=GameMain.gameTick+600; return; }
+            if(p.factory!=null) return;
+            // One detached copy at a time, as in RemoteTerrain. No mutation of live scan flags.
+            surveying=p;
+            var copy=PlanetData.GetUnloadedCopy(p);
+            pending=System.Threading.Tasks.Task.Factory.StartNew(()=>{
+                try { copy.RegenerateRawDataImmediately(); return ReadOre(copy); }
+                finally { PlanetData.ReleaseCopy(copy); }
+            },System.Threading.CancellationToken.None,System.Threading.Tasks.TaskCreationOptions.None,
+                System.Threading.Tasks.TaskScheduler.Default);
+        }
+        internal PlanetData SourceFor(int ore,Func<PlanetData,bool> allowed)
+        {
+            if(ore==1116)
+                return GameMain.data.galaxy.stars.Where(s=>s!=null && s!=home.star && s.planets!=null &&
+                    (home.uPosition-s.uPosition).magnitude<14400000).SelectMany(s=>s.planets)
+                    .Where(p=>p!=null && p.waterItemId==1116 && ImportOrder.PoweredWorld(p) &&
+                        RemoteTerrain.Available(p) && allowed(p)).OrderBy(p=>(home.uPosition-p.uPosition).magnitude).FirstOrDefault();
+            int index=ore==1003 ? 0 : ore==1004 ? 1 : ore==1015 ? 3 : ore==1117 ? 4 : 2;
+            return Neighbours().Where(p=>scanned.ContainsKey(p) && ImportOrder.PoweredWorld(p) &&
+                RemoteTerrain.Available(p) && allowed(p) &&
+                (p.factory==null ? scanned[p] : ReadOre(p))[index]>=60000)
+                .OrderBy(p=>(home.uPosition-p.uPosition).magnitude/2400000d+Math.Max(0,1-p.windStrength))
+                .FirstOrDefault();
+        }
+        internal void Poll(RemoteIndustry owner,Player body)
+        {
+            long now=GameMain.gameTick;
+            if(now<next) return;
+            next=now+3600;
+            var h=GameMain.history;
+            if(home==null || home.factory==null || body==null || body.factory!=home.factory || home.star==null ||
+                h==null || !h.TechUnlocked(1605) || GameMain.data==null || GameMain.data.galaxy==null) return;
+            try
+            {
+                long sp=structure,cp=cells;
+                var launch=owner.Launch;
+                if(launch!=null && launch.Home==home && launch.Layer!=null && !launch.Parked)
+                    DysonForecast.RemainingForLayer(launch.Layer,out sp,out cp);
+                long si=0,ti=0,privateSi=0,privateTi=0;
+                foreach(var p in home.star.planets)
+                {
+                    if(p==null || p.type==EPlanetType.Gas || p.windStrength<=0 && p.luminosity<=0) continue;
+                    if(p.scanning || p.loading || p.factoryLoading) return;
+                    var f=p.factory;
+                    if(f==null)
+                    {
+                        long[] ore;
+                        if(p.runtimeVeinGroupsScanned) ore=ReadOre(p);
+                        else if(!scanned.TryGetValue(p,out ore)) { Survey(p); return; }
+                        si+=ore[0]; ti+=ore[1];
+                        continue;
+                    }
+                    if(f.veinPool==null || f.entityPool==null) return;
+                    for(int i=1;i<f.veinCursor;i++)
+                    {
+                        var v=f.veinPool[i];
+                        if(v.id!=i || v.amount<=0 || v.productId!=1003 && v.productId!=1004) continue;
+                        if(v.productId==1003) si+=v.amount; else ti+=v.amount;
+                        if(v.minerCount==0) continue;
+                        if(Taken(f,v.minerId0) || Taken(f,v.minerId1) || Taken(f,v.minerId2) || Taken(f,v.minerId3))
+                        { if(v.productId==1003) privateSi+=v.amount; else privateTi+=v.amount; }
+                    }
+                }
+                double left=.42*sp/7560d+.13*cp/82604d+.25*(1-new[]{1104,1131,1606,1705,1416}.Count(h.TechUnlocked)/5d)
+                    +.20*Math.Max(0,1-home.factory.entityCount/20000d);
+                bool possible=GameMain.data.galaxy.starCount>1 && (sp>0 || cp>0) &&
+                    (launch==null || !launch.Parked) && Neighbours().Any();
+                mask=possible && !GameMain.data.gameDesc.isInfiniteResource ?
+                    Deficit(si-privateSi,ti-privateTi,left,h.miningCostRate) : 0;
+                Shortcuts=possible && sp>1500;
+                Prepare=Shortcuts && !Urgent && (!h.logisticShipWarpDrive || h.universeObserveLevel<3) &&
+                    !owner.Balance.FireVein && !home.star.planets.Any(p=>p!=null && p.gasItems!=null && p.gasItems.Contains(1011));
+                int decision=Prepare ? -2 : mask;
+                if(last!=decision || cost!=h.miningCostRate)
+                {
+                    cost=h.miningCostRate; last=decision;
+                    double scale=left*Math.Min(1,cost/(.94*.94));
+                    Debug.Log("DSP Layout Planner site search: warp plan="+(Urgent ? "now" : Prepare ? "launch" : "none")+
+                        " mask="+mask+" sp="+sp+" cp="+cp+" cost="+cost+" Si="+si+"-"+privateSi+"/"+Math.Ceiling(1570000*scale)+
+                        " Ti="+ti+"-"+privateTi+"/"+Math.Ceiling(1220000*scale)+" stars="+GameMain.data.galaxy.starCount);
+                }
+                next=now+36000;
+                if((Urgent || Prepare || h.logisticShipWarpDrive && Shortcuts) && h.universeObserveLevel>=3)
+                {
+                    Survey(null);
+                    if(pending!=null) next=now+600;
+                }
+            }
+            catch(Exception e) { next=now+36000; Debug.LogWarning("DSP Layout Planner site search: warp reserve deferred "+e.Message); }
+        }
+    }
+
     internal sealed partial class RemoteIndustry
     {
         private long nextWarpOffer;
@@ -156,7 +323,7 @@ namespace DspLayoutPlanner
                     long trips=1+(units-stock.count-Math.Max(0,stock.remoteOrder)-1)/history.logisticShipCarries;
                     if(saving*trips<=best.Gain*best.Trips) continue;
                     best.Gain=saving;
-                    best.Threshold=Math.Max(20000,Math.Floor(distance/40000)*20000);
+                    best.Threshold=ImportStationPower.WarpThreshold(distance/2);
                     best.Trips=trips;
                 }
             }
@@ -186,7 +353,8 @@ namespace DspLayoutPlanner
             foreach(int item in new[]{Warper,Green,Lens})
             {
                 int recipe=item==Warper ? 0 : item==Green ? 79 : 78;
-                if(recipe!=0 && (!history.RecipeUnlocked(recipe) || actor.mecha.forge.tasks.Count!=0)) continue;
+                var spec=recipe==0 ? null : LDB.recipes.Select(recipe);
+                if(recipe!=0 && (spec==null || !spec.Handcraft || !history.RecipeUnlocked(recipe) || actor.mecha.forge.tasks.Count!=0)) continue;
                 int yield=item==Green ? 8 : 1;
                 var boxes=MallStock.Reserves(f).Where(b=>b.Item==item && !b.FeedsAnotherLine(f) &&
                     !SurfaceWalk.UnreachableDepot(f,b.Entity) && b.PickupCount(f)>0).ToArray();

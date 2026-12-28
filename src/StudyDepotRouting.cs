@@ -63,6 +63,15 @@ namespace DspLayoutPlanner
                 chain.HasCommittedConstruction || !chain.CanPauseForDelivery || active==null ||
                 !active.IsLabTech || active.ID!=history.currentTech || active.Items==null ||
                 !active.Items.Contains(lineItem) || !history.ItemUnlocked(2101)) return false;
+            // A belt line makes this colour already. A second one without a site has
+            // to become smaller: a workshop filled by hand takes the very walks that
+            // every other line is built with.
+            if (lineItem<=6002 && lineRate>1 && !chain.IsCarriedStudyLot && MatrixSupply(lineItem,KnownSources())>=5)
+            {
+                UnityEngine.Debug.Log("DSP Layout Planner site search: no hand lot product="+lineItem+" rate="+lineRate.ToString("0.##")+
+                    " belt="+MatrixSupply(lineItem,KnownSources()).ToString("0.#")+" tick="+GameMain.gameTick);
+                return false;
+            }
             if (chain.RecurringMatrix && error.Diagnostic!=null && error.Diagnostic.Connected>0) return false;
             if (chain.RecurringMatrix && lineItem==6005 && CommissioningGravity()) return false;
             var failure=error.UnroutedInputs!=null && error.UnroutedInputs.Length>0 ? error : chain.BlockedStudyInput;

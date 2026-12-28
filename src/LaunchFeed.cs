@@ -76,7 +76,7 @@ namespace DspLayoutPlanner
         internal static bool GroundFits(PlanetData planet, PrefabDesc desc, Vector3 position, Quaternion rotation)
         {
             if (planet==null || !MuzzleClearance.Fits(planet.factory,desc,position,rotation)) return false;
-            if (!ConstructionClearance.FacilityFits(planet.factory,desc,position,rotation)) return false;
+            if (!LandingGround.FacilityFits(planet.factory,desc,position,rotation)) return false;
             var collider=desc.buildCollider;
             return !ConstructionClearance.CheckBox(position+rotation*collider.pos,collider.ext,rotation*collider.q,Occupied,QueryTriggerInteraction.Collide) &&
                 SurfaceGround.SupportsFacility(planet,desc,position,rotation);
@@ -558,7 +558,7 @@ namespace DspLayoutPlanner
                 var first=SurfaceSupply.MakeBelt(lane,null,new[]{port.Tile},grid);
                 var export=BoxFeedPort.Export(0,port.Slot,port.Socket,port.Span,arms[arms.Length-1],ammo,first[0]);
                 export.input=chest;
-                if (!ConstructionClearance.Fits(planet.factory,workshop.Concat(first).Concat(new[]{export}).ToArray())) continue;
+                if (!LandingGround.Fits(planet.factory,workshop.Concat(first).Concat(new[]{export}).ToArray())) continue;
                 for (int way=0;way<11;way++)
                 {
                     int after=way==0 ? 0 : new[]{4,8,12,16,24}[(way-1)/2], turn=way==0 ? 0 : way%2==1 ? 1 : 3;
@@ -584,7 +584,7 @@ namespace DspLayoutPlanner
                             var exit=BoxFeedPort.Export(0,port.Slot,port.Socket,port.Span,arms[arms.Length-1],ammo,row.First(p=>p.desc.isBelt));
                             exit.input=chest;
                             var parts=row.Concat(new[]{exit}).ToArray();
-                            if (ConstructionClearance.Fits(planet.factory,workshop.Concat(parts).ToArray())) return parts;
+                            if (LandingGround.Fits(planet.factory,workshop.Concat(parts).ToArray())) return parts;
                         }
                     }
                 }
@@ -684,7 +684,7 @@ namespace DspLayoutPlanner
                 if (infrastructure == null) continue;
                 powered++;
                 var all = infrastructure.Concat(layout).ToArray();
-                if (!ConstructionClearance.Fits(planet.factory,all)) continue;
+                if (!LandingGround.Fits(planet.factory,all)) continue;
                 clear++;
                 var bill = all.GroupBy(p => p.item.ID).ToDictionary(g => g.Key, g => g.Count());
                 if (ReadyKitsOnly && bill.Any(entry => entry.Value>ReadyCount(entry.Key))) continue;
@@ -835,7 +835,7 @@ namespace DspLayoutPlanner
                 new Block("Silos",2312,2),new Block("Ejectors",2311,9),
                 new Block("Silos2",2312,2),new Block("Ejectors2",2311,9),
                 new Block("Ejectors3",2311,9),new Block("Ejectors4",2311,9),
-                new Block("PadLens",101,1)
+                new Block("PadLens",101,1),new Block("Silos3",2312,2)
             };
             // One ledger covers both study and launch. Batch small repeats
             // only after Scale has selected their product and checked its inputs.
@@ -846,7 +846,7 @@ namespace DspLayoutPlanner
                 // Another opens them where the walk to the choke ends.
                 new Block("Component2",81,2,81,1),
                 new Block("Sail2",68,4,70,6,true),
-                new Block("Rocket2",83,1)
+                new Block("Rocket2",83,1),new Block("Component3",81,2,81,1)
             };
             private Block LaunchScale()
             {
@@ -914,18 +914,147 @@ namespace DspLayoutPlanner
                     return Math.Max(retry,GameMain.gameTick+36000);
                 return retry;
             }
-            // Net PLS traffic at six rockets and sixty free sails per minute.
+            private int rocketStage=8;
+            private long servedSince,stageTick,lastRodOutput;
+            private bool finishingRockets;
+            private readonly Rates rocketNeeds=new Rates();
+            private readonly Queue<KeyValuePair<long,long>> rocketSamples=new Queue<KeyValuePair<long,long>>();
+
+            private int RocketGoal()
+            {
+                return finishingRockets ? 0 : rocketStage;
+            }
+            private void SaveRocketStage(BlockRecord root)
+            {
+                if(rocketSamples.Count==0 && rocketStage==8 && !finishingRockets) return;
+                var r=root.Add("rocketStage",rocketStage,finishingRockets ? 1 : 0);
+                r.T=new[]{servedSince,stageTick,lastRodOutput};
+                foreach(var p in rocketSamples) r.Add("output").T=new[]{p.Key,p.Value};
+            }
+            private void LoadRocketStage(BlockRecord r)
+            {
+                if(r==null || r.I.Length!=2 || r.T.Length!=3 || !new[]{8,12,15,20}.Contains(r.I[0])) return;
+                long now=GameMain.gameTick,prior=-1;
+                rocketStage=r.I[0]; finishingRockets=r.I[1]==1;
+                servedSince=Math.Max(0,Math.Min(now,r.T[0]));
+                stageTick=Math.Max(0,Math.Min(now,r.T[1]));
+                lastRodOutput=Math.Max(0,Math.Min(now,r.T[2]));
+                foreach(var a in r.All("output").Take(61))
+                    if(a.T.Length==2 && a.T[0]>prior && a.T[0]<=now && now-a.T[0]<=216000 && a.T[1]>=0)
+                    {
+                        prior=a.T[0];
+                        rocketSamples.Enqueue(new KeyValuePair<long,long>(prior,a.T[1]));
+                    }
+            }
+            // Completed cycles include the extra products from spray. Only visit
+            // paid hardware of the rocket rows, even on a planet with 40k buildings.
+            private long RocketOutput()
+            {
+                long n=0;
+                var sys=f.factorySystem;
+                if(sys==null || sys.assemblerPool==null || f.entityPool==null) return -1;
+                foreach(var p in flows)
+                {
+                    List<int> ids;
+                    if(!p.Value.Out.Contains(1503) || !Standing(p.Key) || !hardware.TryGetValue(p.Key.id,out ids)) continue;
+                    foreach(int id in ids)
+                    {
+                        if(id<=0 || id>=f.entityCursor || id>=f.entityPool.Length) continue;
+                        int k=f.entityPool[id].assemblerId;
+                        if(k<=0 || k>=sys.assemblerCursor || k>=sys.assemblerPool.Length || !Marked(id)) continue;
+                        var a=sys.assemblerPool[k];
+                        if(a.id==k && a.entityId==id && a.recipeId==83) n+=(long)a.cycleCount+a.extraCycleCount;
+                    }
+                }
+                return n;
+            }
+            private void CheckRocketStage(long now)
+            {
+                long output=RocketOutput();
+                if(output<0) return;
+                if(rocketSamples.Count>0)
+                {
+                    var last=rocketSamples.Last();
+                    if(now==last.Key) return;
+                    if(now-last.Key!=3600 || output<last.Value) { rocketSamples.Clear(); servedSince=0; }
+                }
+                rocketSamples.Enqueue(new KeyValuePair<long,long>(now,output));
+                if(rocketSamples.Count>61) rocketSamples.Dequeue();
+                var first=rocketSamples.Peek();
+                var recent=rocketSamples.ElementAt(Math.Max(0,rocketSamples.Count-11));
+                double ten=(output-recent.Value)*3600d/Math.Max(3600,now-recent.Key);
+                double hour=(output-first.Value)*3600d/Math.Max(3600,now-first.Key);
+                long left=RocketsDue();
+                int before=RocketGoal();
+                if(left<=0 || now-recent.Key>=36000 && left<=90*ten) finishingRockets=true;
+                else if(left<long.MaxValue/4 && (left>1800 || now-recent.Key>=36000 && left>150*ten)) finishingRockets=false;
+                int staple=starved.Keys.FirstOrDefault(PlayerStock.IsStaple);
+                int limit=0;
+                long oldest=now-7200;
+                foreach(var row in flows.Values)
+                    if(row.Full==0 && row.Out.Any(i=>rocketNeeds.At(i)>0))
+                        foreach(var e in row.Empty)
+                            if(e.Value<=oldest) { oldest=e.Value; limit=e.Key; }
+                if(limit==0)
+                    foreach(var pair in launchInlets)
+                        if(rocketNeeds.At(pair.Value)>0 && Standing(pair.Key) &&
+                            pair.Key.storage.Any(s=>s.itemId==pair.Value && s.count==0 && s.localLogic==ELogisticStorage.None))
+                        { limit=pair.Value; break; }
+                bool hungryRow=limit!=0;
+                if(!hungryRow && now%36000==0)
+                    limit=rocketNeeds.Keys.Where(i=>rocketNeeds[i]>0 && Supply(i)+.01<rocketNeeds[i])
+                        .OrderBy(i=>Supply(i)/rocketNeeds[i]).FirstOrDefault();
+                bool shortPower=powerMain>0 && (margin<200000 || GridRatio(powerMain)<.99);
+                double fuel=FuelMinutes();
+                bool safe=powerMain>0 && !shortPower && staple==0 && fuel>=12 && !Ignition;
+                bool served=safe && fuel>=25 && !hungryRow && ten>0 && installed.Contains("Rocket") && Supply(1503)>=rocketStage;
+                if(!served) servedSince=0;
+                else if(servedSince==0) servedSince=now;
+                bool pace=now-recent.Key>=36000 && ten>=.85*rocketStage;
+                bool steady=served && now-servedSince>=72000;
+                bool raise=!finishingRockets && safe && rocketStage<20 && now-stageTick>=36000 && (pace || steady);
+                string why=finishingRockets ? "finish" : shortPower || powerMain<=0 ? "power" :
+                    staple!=0 ? "staple "+staple : !safe ? "fuel" : rocketStage==20 ? "maximum" :
+                    now-stageTick<36000 ? "settling" : pace ? "output" :
+                    steady ? "served" : hungryRow ? "dry" : fuel<25 ? "reserve" : "building";
+                if(!finishingRockets && (shortPower || staple!=0) && now-stageTick>=7200)
+                    rocketStage=rocketStage==20 ? 15 : rocketStage==15 ? 12 : 8;
+                else if(raise)
+                    rocketStage=rocketStage==8 ? 12 : rocketStage==12 ? 15 : 20;
+                if(before!=RocketGoal())
+                {
+                    servedSince=0; stageTick=now;
+                    Log("rocket stage "+before+" to "+RocketGoal()+" reason="+why+" left="+left);
+                }
+                if(now%36000==0) Log("rocket pace stage="+RocketGoal()+" rpm10="+ten.ToString("0.00")+
+                    " rpm60="+hour.ToString("0.00")+" minutes="+(now-first.Key)/3600+" limit="+limit+
+                    " reason="+(raise ? "settling" : why)+" left="+left+" fuelMin="+Math.Round(fuel)+" marginMW="+Math.Round(margin*.00006));
+            }
+            // Net PLS traffic including sixty free sails per minute.
             // Budget expands the actual recipes, including the private belts
             // inside each cascade, without ordering a PLS for that belt.
             private readonly Rates launchDuty=new Rates();
             private double launchOil,rocketDuty;
+            // Plan the shared ingredients for a running bank, including the
+            // second pair while its kit is collected. Budget credits spray.
+            private double BankRate(double opening)
+            {
+                if(!LaunchWanted || !installed.Contains("Silos") || !installed.Contains("Rocket") ||
+                    GameMain.history.dysonNodeLatitude<15 || RocketsDue()<=600) return opening;
+                return Math.Max(opening,Math.Min(18,Supply(1503)));
+            }
             private double RocketRods()
             {
-                // Cover the 7.5/min forecast even between two launch surveys.
+                if(PlayerStock.Grown(f) && LaunchWanted) return RocketsDue()>0 ? 4*RocketGoal() : 0;
+                // Cover the opening forecast even between two launch surveys.
                 return LaunchWanted && RocketsDue()<=0 ? 0 : Math.Max(24,rocketDuty);
             }
             private bool RodRoom()
             {
+                // Rods in a plant or a rocket buyer cannot feed another buyer.
+                if(LaunchWanted && (PlayerStock.Grown(f) ? RocketGoal()>0 : installed.Contains("Silos")) &&
+                    Supply(1802)<RocketRods()+FusionBurn())
+                    return LocalSupply(1802)<400;
                 return Stored(1802)<400 && Available(1802)<400;
             }
             private void LaunchRates()
@@ -934,7 +1063,14 @@ namespace DspLayoutPlanner
                 launchDuty.Clear();
                 if(GameMain.history.dysonNodeLatitude<FullSpherePlan.RequiredLatitude)
                     for(int cube=6001;cube<=6005;cube++) Budget(launchDuty,cube,20,0);
-                Budget(launchDuty,1503,6,0);
+                bool staged=PlayerStock.Grown(f) && LaunchWanted;
+                if(staged)
+                {
+                    rocketNeeds.Clear();
+                    Budget(rocketNeeds,1503,RocketGoal(),0);
+                    if(fusionRows.Count>0) Budget(rocketNeeds,1802,FusionBurn(),0);
+                }
+                Budget(launchDuty,1503,staged ? RocketGoal() : BankRate(6),0);
                 rocketDuty=launchDuty.At(1802);
                 if(feeds.Contains(6005) && fusionRows.Count>0) Budget(launchDuty,1802,FusionBurn(),0);
                 Budget(launchDuty,1501,60,0);
@@ -963,7 +1099,8 @@ namespace DspLayoutPlanner
                     " plasticOil="+Buffered(1115,1114)+" casimirH="+Buffered(1126,1120)+
                     " deuteriumH="+Buffered(1121,1120)+" componentCPU="+Buffered(1502,1303)+
                     " quantumCPU="+Buffered(1305,1303)+" rocketQ="+Buffered(1503,1305)+
-                    " greenQ="+Buffered(6005,1305)+" rooms="+(rooms==null ? -1 : rooms.Count));
+                    " greenQ="+Buffered(6005,1305)+" rooms="+(rooms==null ? -1 : rooms.Count)+
+                    " rocketRods="+Math.Round(rocketDuty)+" absorbTicks="+GameMain.history.dysonNodeAbsorbInterval);
                 Log("launch rate need/have/rows "+string.Join(" ",launchDuty.Keys.OrderBy(i=>i)
                     .Select(i=>i+"="+launchDuty[i].ToString("0.#")+"/"+Supply(i).ToString("0.#")+
                         "/"+flows.Values.Count(line=>line.Out.Contains(i)))));
@@ -1065,7 +1202,7 @@ namespace DspLayoutPlanner
                 }
                 double fly=HoursFor(rockets,1503),open=HoursFor(openLeft,1503);
                 double sails=HoursFor(sailsLeft+5*Math.Max(0,rockets)-3*Stored(1502),1501);
-                bool gate=study>0 && level>open;
+                bool gate=study>0 && (level>open || LatitudeTight);
                 var order=new[]{ new KeyValuePair<int,double>(1503,fly),new KeyValuePair<int,double>(cube,gate ? 1e6 : study),
                     new KeyValuePair<int,double>(1501,sails) }.OrderByDescending(p=>p.Value).Select(p=>p.Key).ToArray();
                 if(GameMain.gameTick>=nextGoalNote)
@@ -1102,11 +1239,36 @@ namespace DspLayoutPlanner
                     var source=Choke(wait.Item,seen,path+">"+wait.Item);
                     if(source!=null) return source;
                 }
-                if(waits.Length>0 || Resting(rows,id)) return null;
+                if((waits.Length>0 || Resting(rows,id)) && !(id==1802 && Uncarried("Rod",1121,960))) return null;
                 var order=Another(id,0);
                 if(order!=null) Log("choke "+path+" rows="+rows.Length+" order="+order.Key+
                     " have="+Math.Round(Supply(id))+" need="+Math.Round(Required(totalNeed,id)));
                 return order;
+            }
+            // A full slot can mask a short producer. Check the combined draw
+            // when quoting the named copies, including idle standing buyers.
+            private bool CopyShort(string key,int item,double amount)
+            {
+                if(key!="Rocket2" && key!="Component2" && key!="Component3" || !LaunchWanted || RocketGoal()==0) return false;
+                double draw=used.At(item);
+                if(item==1501) draw=Math.Max(0,draw-20*Pads(2311));
+                return Supply(item)+.01<draw+amount && !Enough(item,draw+amount);
+            }
+            private bool ThirdComponentDue()
+            {
+                if(!PlayerStock.Grown(f) || !LaunchWanted || !installed.Contains("Component2") || RocketGoal()==0) return false;
+                // Two normal component rows cover 20/min. A second rocket row
+                // may nevertheless require more at its full input rating.
+                double need=2*RocketGoal();
+                if(!installed.Contains("Rocket2") && Supply(1503)+.01<RocketGoal())
+                    need=Math.Max(need,used.At(1502)+Buyers(LaunchCopies.First(b=>b.Key=="Rocket2")).At(1502));
+                return Supply(1502)+.01<need;
+            }
+            private Block LaunchCopy(Block b)
+            {
+                if(b.Key=="Rocket" && PlayerStock.Grown(f) && Supply(1503)+.01>=RocketGoal()) return null;
+                string key=b.Key=="Component" && ThirdComponentDue() ? "Component3" : b.Key+"2";
+                return installed.Contains(key) ? null : LaunchCopies.FirstOrDefault(x=>x.Key==key);
             }
             private Block Another(int id,int depth)
             {
@@ -1129,15 +1291,14 @@ namespace DspLayoutPlanner
                 if(id==1802 && feeds.Contains(6005))
                 {
                     if(!RodRoom() || !OrderAllowed("Rod") || !feeds.Contains(1121) ||
-                        !GameMain.history.RecipeUnlocked(41) || hungry.ContainsKey("Rod")) return null;
+                        !GameMain.history.RecipeUnlocked(41) || hungry.ContainsKey("Rod") && !Uncarried("Rod",1121,960)) return null;
                     return Supply(id)<RocketRods()+FusionBurn() || DryFor(id,36000) && Available(1121)>=240 ? b : null;
                 }
                 bool twin=LaunchSchedule.Contains(b);
                 if(twin)
                 {
-                    string second=b.Key+"2";
-                    b=LaunchCopies.FirstOrDefault(x=>x.Key==second);
-                    if(b==null || installed.Contains(second) || !installed.Contains("Silos") || !installed.Contains("Ejectors")) return null;
+                    b=LaunchCopy(b);
+                    if(b==null || !installed.Contains("Silos") || !installed.Contains("Ejectors")) return null;
                 }
                 if(id==1124 || id==1125)
                 {
@@ -1174,7 +1335,7 @@ namespace DspLayoutPlanner
 
             private Block QuantumOrder()
             {
-                if(!feeds.Contains(6005) || !LaunchStock() || RocketsDue()<=0) return null;
+                if(!feeds.Contains(6005) || !LaunchStock() || RocketsDue()<=0 || PlayerStock.Grown(f) && finishingRockets) return null;
                 var history=GameMain.history;
                 if(!history.RecipeUnlocked(83))
                 {
@@ -1200,7 +1361,8 @@ namespace DspLayoutPlanner
                         spareGas=gasSampleAt==0 ? 0 : (held-gasSampleCount)*3600d/(now-gasSampleAt);
                         gasSampleAt=now; gasSampleCount=held;
                     }
-                    if(spareGas>=360 && !DryInput(1303) && Available(1303)>=200) tier=3;
+                    if((spareGas>=360 || !PlayerStock.Grown(f) && need.At(1305)>35 &&
+                        Available(1120)>=1800 && DryFor(1305,7200)) && !DryInput(1303) && Available(1303)>=200) tier=3;
                 }
                 double target=tier==2 ? 35 : 52;
                 Budget(need,1305,Math.Max(0,target-need.At(1305)),0);
@@ -1221,7 +1383,7 @@ namespace DspLayoutPlanner
             private Block FirstLaunch(List<Block> options)
             {
                 if(!Purple || GameMain.gameTick<nextLaunchLot) return null;
-                var order=options.FirstOrDefault(b=>b.Key=="Silos" || b.Key=="Silos2" || b.East==2311 || b.Key=="PadLens") ??
+                var order=options.FirstOrDefault(b=>PadRecipe(b.East) || b.Key=="PadLens") ??
                     options.FirstOrDefault(b=>LaunchSchedule.Contains(b));
                 if(order!=null) nextLaunchLot=GameMain.gameTick+(feeds.Contains(6005) ? 7200 : 18000);
                 return order;
@@ -1235,17 +1397,402 @@ namespace DspLayoutPlanner
             // moment it is made. The worker then stands beside the best maker.
             private readonly Dictionary<int,long> siloPause=new Dictionary<int,long>();
             private long siloGain,siloStop;
+            // One owner per item. A second row can use free stock but cannot
+            // claim these same pieces, even during its own kit quote.
+            private sealed class HeldPart
+            {
+                internal string Row;
+                internal int Count;
+                internal long Until;
+                internal int Reserve(string buyer,long now)
+                {
+                    return PartOwner(buyer)==PartOwner(Row) || now>=Until ? 0 : Count;
+                }
+            }
+            private readonly Dictionary<int,HeldPart> heldParts=new Dictionary<int,HeldPart>();
+            private string collectFor,quoteRow;
+            private bool blockTurn;
+            private int collectNeed;
+            private long standAt,nextPart,nextPartNews;
+            private readonly Queue<KeyValuePair<long,long>> stands=new Queue<KeyValuePair<long,long>>();
+
+            private static string PartOwner(string key)
+            {
+                return key=="Landing" || key=="ImportShips" ? "MineFleet" : key;
+            }
+            private int HeldFor(string key,int item)
+            {
+                HeldPart p;
+                return heldParts.TryGetValue(item,out p) && PartOwner(p.Row)==PartOwner(key) && GameMain.gameTick<p.Until ? p.Count : 0;
+            }
+            internal int PartReserve(int item)
+            {
+                HeldPart p;
+                int cargo=blockTurn && phase=="relief" ? 0 : ReliefReserve(item);
+                if(!heldParts.TryGetValue(item,out p)) return cargo;
+                // Explicit planner quotes also run from PowerAnswer outside the builder's turn.
+                string buyer=quoteRow ?? (blockTurn && !Repairing ? name : null);
+                long now=GameMain.gameTick;
+                int reserve=p.Reserve(buyer,now);
+                if(quoteRow!=null && reserve==0 && now<p.Until && p.Count>0 &&
+                    BalanceNote("kit quote/"+buyer+"/"+blockTurn,item+"/"+p.Until))
+                    Log("kit quote row="+buyer+" heldFor="+p.Row+" item="+item+" count="+p.Count+" turn="+blockTurn);
+                return reserve+cargo;
+            }
+            private void HoldPart(int n,long now)
+            {
+                KeepKitPart(collectFor,siloItem,HeldFor(collectFor,siloItem)+n,now);
+            }
+            private void KeepKitPart(string key,int item,int count,long now)
+            {
+                HeldPart p;
+                if(heldParts.TryGetValue(item,out p) && p.Count>0 && p.Until>now)
+                {
+                    if(PartOwner(p.Row)==PartOwner(key)) p.Count=count;
+                    return;
+                }
+                if(count<=0) return;
+                var prior=heldParts.Values.FirstOrDefault(x=>x.Count>0 && x.Until>now && PartOwner(x.Row)==PartOwner(key));
+                heldParts[item]=new HeldPart { Row=key, Count=count, Until=prior==null ? now+108000 : prior.Until };
+            }
+            private static bool ChainKit(string key)
+            {
+                return key!=null &&
+                    (key=="Deuterium" || key=="Strange" || key=="Frame" || key=="Nanotube" || key=="QChip" || LaunchCrew(key));
+            }
+            // The fabrication plan combines all branches of this bill. A later
+            // smaller quote must also shrink an earlier hold.
+            private void CommitParts(FabricationPlan.Work[] work,bool waiting)
+            {
+                if(!ChainKit(name) || !PlayerStock.Grown(f) || !LaunchWanted) return;
+                foreach(int id in new[]{1125,1107,1205,1123,1303})
+                {
+                    var part=work.FirstOrDefault(w=>w.Item==id && w.Recipe==null);
+                    int limit=part==null ? 0 : part.Units;
+                    int held=HeldFor(name,id);
+                    int n=Math.Min(limit,waiting ? RemoteIndustry.Spendable(actor,id) : held);
+                    if(n!=held) KeepKitPart(name,id,n,GameMain.gameTick);
+                }
+            }
+            private void ReleaseParts(string key,string cause)
+            {
+                if(key==null || heldParts.Count==0) return;
+                // A ship order must not free what is held for a mine. Used pieces are trimmed before.
+                var ids=heldParts.Where(x=>x.Value.Row==key).Select(x=>x.Key).ToArray();
+                if(ids.Length==0) return;
+                foreach(int id in ids) heldParts.Remove(id);
+                Log("kit hold end row="+key+" cause="+cause);
+            }
+            private void TrimHeldParts()
+            {
+                if(heldParts.Count==0) return;
+                var bag=actor==null ? null : actor.package;
+                int slots=bag==null || bag.grids==null ? 0 : Math.Min(bag.size,bag.grids.Length);
+                foreach(var pair in heldParts.ToArray())
+                {
+                    var p=pair.Value;
+                    long count=0;
+                    for(int i=0;i<slots && count<p.Count;i++)
+                        if(bag.grids[i].itemId==pair.Key && bag.grids[i].count>0) count+=bag.grids[i].count;
+                    if(count>=p.Count) continue;
+                    Log("kit hold trim row="+p.Row+" item="+pair.Key+" from="+p.Count+" bag="+count);
+                    p.Count=(int)count;
+                    if(count==0) heldParts.Remove(pair.Key);
+                }
+            }
+            private void ExpireParts(long now)
+            {
+                if(heldParts.Count==0) return;
+                bool grown=PlayerStock.Grown(f);
+                while(heldParts.Count!=0)
+                {
+                    HeldPart expired=null;
+                    foreach(var p in heldParts.Values) if(!grown || now>=p.Until) { expired=p; break; }
+                    if(expired==null) break;
+                    ReleaseParts(expired.Row,grown ? "timeout" : "home");
+                }
+            }
+            // Charge each finished visit until its last tick leaves the hour.
+            private static long StandRoom(Queue<KeyValuePair<long,long>> stands,long now)
+            {
+                while(stands.Count>0 && now-stands.Peek().Key>=216000) stands.Dequeue();
+                long room=72000;
+                foreach(var visit in stands) room-=visit.Value;
+                return Math.Max(0,Math.Min(18000,room));
+            }
+            private void SaveParts(BlockRecord root)
+            {
+                long now=GameMain.gameTick;
+                if(heldParts.Count==0 && stands.Count==0 && nextPartNews<=now && collectFor==null && siloPause.Count==0) return;
+                var r=root.Add("collection");
+                r.T=new[]{nextPartNews};
+                foreach(var pair in heldParts)
+                {
+                    var p=pair.Value;
+                    var a=r.Add("part",pair.Key,p.Count);
+                    a.S=new[]{p.Row}; a.T=new[]{p.Until};
+                }
+                foreach(var v in stands)
+                    if(now-v.Key<216000) r.Add("stand").T=new[]{v.Key,v.Value};
+                if(standAt>0) r.Add("stand").T=new[]{now,Math.Min(now,siloStop)-standAt};
+                r.Times("pause",siloPause);
+                if(collectFor!=null && loadBuyer==null) r.Add("interrupted",siloItem).T=new[]{now+36000};
+            }
+            private void LoadParts(BlockRecord r)
+            {
+                if(r==null) return;
+                long now=GameMain.gameTick;
+                if(r.T.Length>0) nextPartNews=Math.Min(now+216000,r.T[0]);
+                foreach(var a in r.All("part"))
+                    if(a.I.Length==2 && a.I[0]>0 && a.I[1]>0 && a.S.Length==1 && !string.IsNullOrEmpty(a.S[0]) &&
+                        a.T.Length==1 && a.T[0]>now && a.T[0]-now<=108000)
+                        heldParts[a.I[0]]=new HeldPart { Row=a.S[0],Count=a.I[1],Until=a.T[0] };
+                foreach(var a in r.All("stand"))
+                    if(a.T.Length==2 && now>=a.T[0] && now-a.T[0]<216000 && a.T[1]>0 && a.T[1]<=18000)
+                        stands.Enqueue(new KeyValuePair<long,long>(a.T[0],a.T[1]));
+                foreach(var a in r.Children)
+                    if(a.Key=="pause" || a.Key=="interrupted")
+                        for(int i=0;i<a.I.Length && i<a.T.Length;i++)
+                            if(a.T[i]>now) siloPause[a.I[i]]=Math.Min(now+36000,a.T[i]);
+            }
+
+            private static int PartPriority(string key)
+            {
+                if(key=="Rod") return 2;
+                if(LaunchCrew(key) || PartPad(key)) return 0;
+                if(key=="Fusion") return 1;
+                if(key=="Deuterium") return 3;
+                if(key.StartsWith("Import",StringComparison.Ordinal)) return 4;
+                if(key.StartsWith("Smelt",StringComparison.Ordinal)) return 5;
+                return key=="Landing" ? 6 : 7;
+            }
+            private static bool PartPad(string key)
+            {
+                return key.StartsWith("Silos",StringComparison.Ordinal) || key.StartsWith("Ejectors",StringComparison.Ordinal);
+            }
+            private bool CollectionBusy()
+            {
+                var owner=parent.owner;
+                return Walking || parent.Busy || owner.PendingRemote || owner.CollectorParked || imports.CollectionBlocked ||
+                    owner.CollectionInterrupted!=null && owner.CollectionInterrupted() || watchOrder || actor.sailing ||
+                    (collectFor==null || GameMain.gameTick%600==0) && ColdRelief() ||
+                    actor.package==null || actor.package.grids==null;
+            }
+            // A new wait window is not evidence of a finished kit. Count even interrupted walks.
+            private readonly Dictionary<string,int> fleetPartTries=new Dictionary<string,int>();
+            private static bool FleetKit(string key)
+            {
+                return key=="Wish" || key=="GasFleet" || key=="MineFleet" || key=="ImportShips";
+            }
+            private int FleetPartTries(string key)
+            {
+                int tries;
+                return fleetPartTries.TryGetValue(key,out tries) ? tries : 0;
+            }
+            private bool KitLot()
+            {
+                long now=GameMain.gameTick;
+                if(now<nextPart || kitNeeds.Count==0 || postponed.Count==0 || CollectionBusy() || StandRoom(stands,now)==0) return false;
+                nextPart=now+600;
+                foreach(string key in kitNeeds.Keys.Where(postponed.ContainsKey).OrderBy(PartPriority)
+                    .ThenBy(k=>postponed[k]).ThenBy(k=>k,StringComparer.Ordinal))
+                {
+                    long refused;
+                    // A kit refused at its start gate never reaches Postpone. It gets a new period here.
+                    if(FleetKit(key) && now-postponed[key]>=216000) { postponed[key]=now; fleetPartTries.Remove(key); }
+                    if(now-postponed[key]>=72000 || FleetPartTries(key)>=2 || PausedJob(key) || LostRow(key) ||
+                        refusedKit.TryGetValue(key,out refused) && now-refused<36000 ||
+                        PartPad(key) && (!LaunchWanted || !parent.owner.Launch.AtHome(actor))) continue;
+                    foreach(var part in kitNeeds[key])
+                    {
+                        int id=part.Key;
+                        if((PartReserve(id)>0 && HeldFor(key,id)==0) || !NetworkPart(id)) continue;
+                        // Cover the balance missing from the bag. Price the row's banks and its hold once.
+                        int need;
+                        StationComponent maker;
+                        string prior=name;
+                        name=key;
+                        try
+                        {
+                            need=part.Value-RemoteIndustry.Spendable(actor,id);
+                            if(need<=0 || key=="Wish" && (wish==null || WishRoom(id)<need)) continue;
+                            maker=SiloMaker(id,need);
+                            if(maker==null || ReactorFuel.Room(actor.package,LDB.items.Select(id))<need) continue;
+                            // Never start a synchronous workshop scan from the order loop.
+                            long stock=Array.IndexOf(WorkshopParts,id)>=0 ? Available(id) : KitStock(id);
+                            // A drone may commit the entire supply between the quote and
+                            // the builder's visit. Collect a contested lot while the kit waits.
+                            if(stock>=part.Value && !(ChainKit(key) && LaunchWanted &&
+                                (id==1125 || id==1107 || id==1205 || id==1123 || id==1303) &&
+                                flows.Values.Count(x=>x.In.Contains(id))>=2 &&
+                                maker.storage.Any(s=>s.itemId==id && RemoteOreStation.Unreserved(s)>=need)))
+                            {
+                                if(RowBanks(id) && BalanceNote("kit stock/"+key,id.ToString()))
+                                    Log("kit stand skipped row="+key+" item="+id+" stock="+stock+" need="+part.Value);
+                                continue;
+                            }
+                        }
+                        finally { name=prior; }
+                        if(FleetKit(key)) fleetPartTries[key]=FleetPartTries(key)+1;
+                        return StartPart(key,id,need,maker,false);
+                    }
+                }
+                return false;
+            }
+            // The game's drone cursor rotates across pairs, irrespective of
+            // waiting time. Carry one free lot without changing anybody's orders.
+            private StationComponent loadBuyer;
+            private long nextRowLoad;
+            private int EmptyBuyer(StationComponent h,int item)
+            {
+                if(!Standing(h) || !owned.Contains(h) || f.transport.GetStationComponent(h.id)!=h ||
+                    removalStores.ContainsKey(h.entityId) || PrivateItem(h,item) || FactoryStock.Foreign(f,h.entityId) ||
+                    !PlayerStock.Allowed(f,h.entityId,item)) return -1;
+                int i=Array.FindIndex(h.storage,x=>x.itemId==item);
+                if(i<0 || PrivateSlot(h,i)) return -1;
+                var s=h.storage[i];
+                return s.localLogic==ELogisticStorage.Demand && s.remoteLogic==ELogisticStorage.None &&
+                    s.count==0 && s.localOrder==0 && s.remoteOrder==0 && s.max>0 ? i : -1;
+            }
+            private bool RowLoad()
+            {
+                long now=GameMain.gameTick,oldest=now-7200;
+                if(now<nextRowLoad || !LaunchWanted || finishingRockets || CollectionBusy() || StandRoom(stands,now)==0) return false;
+                nextRowLoad=now+1800;
+                int item=0;
+                StationComponent buyer=null;
+                foreach(var p in flows)
+                {
+                    var line=p.Value;
+                    Copies group;
+                    if(line.Full!=0 || line.Empty.Count!=1 || !copies.TryGetValue(RowKind(line.Key),out group) ||
+                        group.Count<2 || now<line.LoadRetry || line.Seen<now-7200) continue;
+                    var e=line.Empty.First();
+                    if(e.Value>oldest || e.Key<1100 || e.Key==1802 || e.Key==1120 || rocketNeeds.At(e.Key)<=0 ||
+                        !line.Out.Any(i=>rocketNeeds.At(i)>0) || PartReserve(e.Key)>0 || EmptyBuyer(p.Key,e.Key)<0) continue;
+                    int waiting;
+                    if(group.Waiting.TryGetValue(e.Key,out waiting) && waiting>=group.Count) continue;
+                    buyer=p.Key; item=e.Key; oldest=e.Value;
+                }
+                if(buyer==null) return false;
+                flows[buyer].LoadRetry=now+18000;
+                int load=Math.Min(GameMain.history.logisticDroneCarries,ReactorFuel.Room(actor.package,LDB.items.Select(item)));
+                var source=load>0 ? SiloMaker(item,load) : null;
+                if(source==null || source==buyer) return false;
+                loadBuyer=buyer; nextRowLoad=now+7200;
+                Log("row load item="+item+" from="+source.id+" to="+buyer.id+" dry="+(now-oldest));
+                return StartPart("RowLoad",item,load,source,false);
+            }
+            private bool CarryRowLoad()
+            {
+                int slot=EmptyBuyer(loadBuyer,siloItem);
+                if(slot<0) { End("row supplied"); return true; }
+                if(dock!=loadBuyer)
+                {
+                    if(!Near(dock)) return true;
+                    long now=GameMain.gameTick;
+                    if(standAt==0) { standAt=siloGain=now; siloStop=now+Math.Min(1800,StandRoom(stands,now)); }
+                    int n=RemoteOreStation.TakeAvailable(dock,actor,siloItem,siloBatch,MakerSlot(dock,siloItem));
+                    if(n>0) { FactoryStock.Changed(f); siloBatch-=n; }
+                    int minimum=LogisticsSimulation.LoadMinimum(GameMain.history.logisticDroneCarries,EqualLoad);
+                    if(siloBatch==collectNeed || siloBatch>0 && collectNeed-siloBatch<minimum && now-standAt<600 && now+60<siloStop) return true;
+                    stands.Enqueue(new KeyValuePair<long,long>(now,now-standAt));
+                    standAt=0; dock=loadBuyer;
+                }
+                if(!Near(dock)) return true;
+                int count=Math.Min(collectNeed-siloBatch,RemoteIndustry.Spendable(actor,siloItem));
+                int inc,put=0;
+                lock(dock.storage)
+                {
+                    if(EmptyBuyer(dock,siloItem)==slot && count>0)
+                    {
+                        int n=actor.package.TakeItem(siloItem,Math.Min(count,dock.storage[slot].max),out inc);
+                        if(n>0)
+                        {
+                            put=dock.AddItem(siloItem,n,inc);
+                            if(put<n) actor.package.AddItemStacked(siloItem,n-put,(int)((long)inc*(n-put)/n),out inc);
+                        }
+                    }
+                }
+                if(put>0) FactoryStock.Changed(f);
+                Log("row delivered item="+siloItem+" count="+put+" id="+dock.id);
+                End("row load");
+                return true;
+            }
+            private bool StartPart(string key,int item,int need,StationComponent maker,bool silo)
+            {
+                if(key=="Wish") Log("wish collect item="+item+" need="+need);
+                collectFor=key; collectNeed=need; dock=maker; siloItem=item; siloBatch=need;
+                standAt=siloGain=siloStop=0;
+                name=silo ? "SiloStock" : "KitStock"; phase="collect"; start=GameMain.gameTick;
+                Log("kit part item="+item+" need="+need+" id="+maker.id+" row="+flows[maker].Key+" for="+key);
+                return true;
+            }
+            private void FinishPart(long now)
+            {
+                long ticks=standAt==0 ? 0 : Math.Max(0,Math.Min(now,siloStop)-standAt);
+                if(ticks>0) stands.Enqueue(new KeyValuePair<long,long>(now,ticks));
+                if(loadBuyer!=null)
+                {
+                    Flow line;
+                    if(collectNeed==siloBatch && flows.TryGetValue(loadBuyer,out line)) line.LoadRetry=now+36000;
+                    loadBuyer=null;
+                }
+                else if(siloBatch>0) siloPause[siloItem]=now+36000;
+                // Only stands without success count against a fleet kit.
+                if(siloBatch==0) fleetPartTries.Remove(collectFor);
+                if(name=="SiloStock") nextSiloLot=siloBatch>0 ? now+3600 : now;
+                else if(PartPad(collectFor)) nextGunLot=siloBatch>0 ? now+3600 : now;
+                if(collectFor=="Wish" && wish!=null && collectNeed>siloBatch)
+                {
+                    wish.Retry=now;
+                    if(siloItem==wish.Item) ReserveWish();
+                }
+                Log("kit part done item="+siloItem+" got="+(collectNeed-siloBatch)+" left="+siloBatch+" ticks="+ticks);
+                if(collectNeed>siloBatch && HeldFor(collectFor,siloItem)>0) Log("kit hold row="+collectFor+" items="+string.Join(",",
+                    heldParts.Where(p=>PartOwner(p.Value.Row)==PartOwner(collectFor)).Select(p=>p.Key+"x"+p.Value.Count)));
+                collectFor=null; standAt=siloGain=siloStop=0;
+                next=now+1;
+            }
+            private int MakerSlot(StationComponent h,int item)
+            {
+                if(!Standing(h) || !owned.Contains(h) || h.id<=0 || h.id>=f.transport.stationCursor ||
+                    h.id>=f.transport.stationPool.Length || f.transport.stationPool[h.id]!=h ||
+                    removalStores.ContainsKey(h.entityId) || FactoryStock.Foreign(f,h.entityId) ||
+                    !PlayerStock.Allowed(f,h.entityId,item) || PrivateItem(h,item)) return -1;
+                for(int i=0;i<h.storage.Length;i++)
+                    if(h.storage[i].itemId==item)
+                        return !PrivateSlot(h,i) && h.storage[i].localLogic==ELogisticStorage.Supply ? i : -1;
+                return -1;
+            }
+            private static double PartRate(double rated,double hunger,double idle)
+            {
+                return rated*Math.Max(0,1-hunger-idle);
+            }
             private StationComponent SiloMaker(int item,int need)
             {
                 long until;
                 if(siloPause.TryGetValue(item,out until) && GameMain.gameTick<until) return null;
-                var makers=owned.Where(h=>h.storage!=null && f.transport.GetStationComponent(h.id)==h && !PrivateItem(h,item) &&
-                    h.storage.Any(s=>s.itemId==item && s.localLogic==ELogisticStorage.Supply))
-                    .OrderBy(h=>(f.entityPool[h.entityId].pos-actor.position).sqrMagnitude).ToArray();
-                return makers.FirstOrDefault(h=>h.storage.Any(s=>s.itemId==item && s.localLogic==ELogisticStorage.Supply &&
-                    RemoteOreStation.Unreserved(s)>=need)) ??
-                    makers.Where(h=>flows.ContainsKey(h) && flows[h].Out.Contains(item))
-                        .OrderBy(h=>flows[h].In.Length==0 ? 0 : flows[h].In.Max(id=>flows[h].Hunger.At(id))).FirstOrDefault();
+                StationComponent best=null;
+                double seconds=double.MaxValue;
+                foreach(var pair in flows)
+                {
+                    var line=pair.Value;
+                    if(!line.Out.Contains(item)) continue;
+                    var h=pair.Key;
+                    int slot=MakerSlot(h,item);
+                    if(slot<0) continue;
+                    int ready=RemoteOreStation.Unreserved(h.storage[slot]);
+                    // A full coproduct stops the machines. Only the stock counts then.
+                    bool stopped=line.Seen<=0 || GameMain.gameTick-line.Seen>7200 || line.Full!=0 && line.Full!=item;
+                    double rate=stopped ? 0 : Math.Max(line.Rated.At(item)*.1,
+                        PartRate(line.Rated.At(item),line.Hunger.Count==0 ? 0 : line.Hunger.Values.Max(),line.Idle.At(item)));
+                    if(ready<need && !(rate>0)) continue;
+                    double cost=(ready>=need ? 0 : (need-ready)*60/rate)+
+                        (f.entityPool[h.entityId].pos-actor.position).magnitude/Math.Max(.1f,actor.mecha.walkSpeed);
+                    if(cost<seconds) { best=h; seconds=cost; }
+                }
+                return best;
             }
             // Launch pads stand idle until the first silo builds a node. In a grown
             // home its parts come before the needs of the other rows.
@@ -1255,7 +1802,8 @@ namespace DspLayoutPlanner
                 if(!Purple || !feeds.Contains(6005) || launch==null || !launch.Pinned || launch.Parked || !launch.AtHome(actor)) return false;
                 foreach(var b in LaunchSchedule)
                 {
-                    if(b.East!=2312 || installed.Contains(b.Key) || b.Key=="Silos2" && !SecondPairDue()) continue;
+                    if(b.East!=2312 || installed.Contains(b.Key) || b.Key=="Silos2" && !SecondPairDue() ||
+                        b.Key=="Silos3" && !ThirdPairDue()) continue;
                     if(!OrderAllowed(b.Key)) return false;
                     if(!CanPlanPad(b))
                     {
@@ -1293,16 +1841,15 @@ namespace DspLayoutPlanner
             }
             // The sphere is laid out with the first nine ejectors. Rows downstream
             // take every processor of a grown home, so the worker collects what is short.
-            private string gunRow;
             private long nextGunLot;
             private bool GunsDue(string key)
             {
                 if(key=="Ejectors") return true;
-                if(!installed.Contains("Ejectors") || Stored(1501)<1800) return false;
-                // Guns that rest for want of open cells need no company.
-                if(parent.owner.Launch.SurveyDemand(GameMain.history.dysonNodeAbsorbInterval,GameMain.history.solarSailLife).OpenCP<=0) return false;
-                if(key=="Ejectors2") return installed.Contains("Ejectors") && Stored(1501)>=1800 &&
-                    (SparePadRoom() || extraPlots>=8 || launchLand.ContainsKey(key));
+                if(!installed.Contains("Ejectors")) return false;
+                // Guns that rest for want of sails or open cells need no company. A kit that was begun is finished.
+                if(!heldParts.Values.Any(p=>p.Row==key && p.Count>0) && (Stored(1501)<1800 ||
+                    parent.owner.Launch.SurveyDemand(GameMain.history.dysonNodeAbsorbInterval,GameMain.history.solarSailLife).OpenCP<=0)) return false;
+                if(key=="Ejectors2") return SparePadRoom() || extraPlots>=8 || launchLand.ContainsKey(key);
                 if(key=="Ejectors3") return ThirdPadDue();
                 return installed.Contains("Ejectors3") && Pads(2311)<18 && ThirdPadDue();
             }
@@ -1312,7 +1859,6 @@ namespace DspLayoutPlanner
                 if(!Purple || !feeds.Contains(6005) || !feeds.Contains(1305) || !feeds.Contains(1501) ||
                     launch==null || !launch.Pinned || launch.Parked || !launch.AtHome(actor)) return false;
                 var row=LaunchSchedule.FirstOrDefault(b=>b.East==2311 && !installed.Contains(b.Key) && GunsDue(b.Key));
-                gunRow=row==null ? null : row.Key;
                 if(row==null || !OrderAllowed(row.Key)) return false;
                 if(CanPlanPad(row))
                 {
@@ -1320,57 +1866,51 @@ namespace DspLayoutPlanner
                     Refused(row);
                     return false;
                 }
-                return !PausedJob("GunStock") && GunLot(row);
+                return !PausedJob("KitStock") && QuoteParts(row.Key,()=>GunLot(row));
+            }
+            private int TowerParts(int item)
+            {
+                int parts=item==1103 || item==1106 || item==1303 ? 40 : item==1206 ? 20 : 0;
+                return parts>0 && PlayerStock.Grown(f) && ImportAvailable(Planetary)<=0 ? parts : 0;
             }
             private bool GunLot(Block row)
             {
                 long now=GameMain.gameTick;
-                if(now<nextGunLot || !Fed(1501) || !ReadyTower(Planetary) || !GameMain.history.RecipeUnlocked(71)) return false;
+                if(now<nextGunLot || CollectionBusy() || StandRoom(stands,now)==0 ||
+                    !Fed(1501) || !GameMain.history.RecipeUnlocked(71)) return false;
                 nextGunLot=now+3600;
+                if(Available(Drone)<2)
+                {
+                    if(BalanceNote("gun wait","drones")) Log("guns wait key="+row.Key+" for=drones");
+                    return false;
+                }
                 int missing=(int)Math.Max(0,LaunchCount(row)-Available(2311));
-                if(missing==0) return false;
+                if(missing==0 && TowerParts(1303)==0) return false;
                 var recipe=LDB.recipes.Select(71);
-                // Processors last. Every other kit in between would take them from the bag.
-                foreach(int item in new[]{1205,1201,1103,1303})
+                // The parts of a new tower come in the same order as those of the silos.
+                // Two launch pads that hold them in opposite orders wait for each other.
+                foreach(int item in new[]{1205,1201,1303,1103,1106,1206})
                 {
                     int i=Array.IndexOf(recipe.Items,item);
-                    if(i<0) continue;
-                    int all=missing*recipe.ItemCounts[i];
-                    if(Available(item)+(item==1201 ? Available(1101) : 0)>=all) continue;
+                    int all=(i<0 ? 0 : missing*recipe.ItemCounts[i])+TowerParts(item);
+                    if(all==0 || Available(item)+(item==1201 ? Available(1101) : 0)>=all) continue;
                     int need=all-RemoteIndustry.Spendable(actor,item);
-                    var source=need<=0 || ReactorFuel.Room(actor.package,LDB.items.Select(item))<need ? null : SiloMaker(item,need);
+                    var source=need<=0 || PartReserve(item)>0 || ReactorFuel.Room(actor.package,LDB.items.Select(item))<need ? null : SiloMaker(item,need);
                     if(BalanceNote("gun wait",item+"x"+all+(source==null ? "" : " id="+source.id)))
-                        Log("guns wait key="+row.Key+" for="+item+"x"+all+" bag="+(all-need)+" id="+(source==null ? 0 : source.id));
+                        Log("guns wait key="+row.Key+" for="+item+"x"+all+" bag="+(all-need)+" held="+PartReserve(item)+
+                            " id="+(source==null ? 0 : source.id));
                     // What cannot be had now makes the parts behind it useless.
-                    if(source==null) return false;
-                    dock=source; siloItem=item; siloBatch=need; siloGain=siloStop=0;
-                    siloPause[item]=now+36000;
-                    Log("gun part item="+item+" need="+need+" id="+source.id+" row="+(flows.ContainsKey(source) ? flows[source].Key : ""));
-                    name="GunStock"; start=now; phase="collect";
-                    return true;
+                    return source!=null && StartPart(row.Key,item,need,source,false);
                 }
                 return false;
             }
-            // Parts collected one by one stay in the bag until the row is paid.
-            private int GunReserve(int item)
-            {
-                // Not saved. Until the first look after a load only the first row can be due.
-                if(gunRow==null && nextGunLot==0 && Purple && feeds.Contains(6005) && feeds.Contains(1305) && feeds.Contains(1501) &&
-                    !installed.Contains("Ejectors")) gunRow="Ejectors";
-                if(gunRow==null || installed.Contains(gunRow) || parent.owner.Launch==null) return 0;
-                var recipe=LDB.recipes.Select(71);
-                int i=Array.IndexOf(recipe.Items,item);
-                return i<0 ? 0 : (int)Math.Max(0,9-Available(2311))*recipe.ItemCounts[i];
-            }
             // Parts collected one by one stay in the bag until the pair is paid.
-            internal int PartsDue(int item) { return SiloReserve(item); }
+            internal int PartsDue(int item) { return Math.Max(PartReserve(item),SiloReserve(item)); }
             private int SiloReserve(int item)
             {
-                if(!PlayerStock.Grown(f)) return 0;
-                if(item==1103 || item==1201 || item==1205 || item==1303) return GunReserve(item);
-                if(item!=1107 && item!=1125 && item!=1209 && item!=1305) return 0;
+                if(!PlayerStock.Grown(f) || item!=1107 && item!=1125 && item!=1209 && item!=1305) return 0;
                 if(!Purple || !feeds.Contains(1503) || !feeds.Contains(6005) || parent.owner.Launch==null ||
-                    installed.Contains("Silos2") || installed.Contains("Silos") && !SecondPairDue()) return 0;
+                    installed.Contains("Silos2") && !ThirdPairDue() || installed.Contains("Silos") && !SecondPairDue()) return 0;
                 var recipe=LDB.recipes.Select(82);
                 int i=Array.IndexOf(recipe.Items,item);
                 return i<0 ? 0 : (int)Math.Max(0,2-Available(2312))*recipe.ItemCounts[i];
@@ -1380,20 +1920,27 @@ namespace DspLayoutPlanner
                 long now=GameMain.gameTick;
                 var order=parent.owner.Launch;
                 if(now<nextSiloLot || !feeds.Contains(6005) || !feeds.Contains(1503) ||
-                    installed.Contains("Silos2") || order==null || !order.Pinned || order.Parked ||
+                    installed.Contains("Silos2") && !ThirdPairDue() || order==null || !order.Pinned || order.Parked ||
                     !order.AtHome(actor) || !GameMain.history.RecipeUnlocked(82)) return false;
                 nextSiloLot=now+3600;
-                int missing=(int)Math.Max(0,2-Available(2312));
-                if(missing==0 || installed.Contains("Silos") && !SecondPairDue()) return false;
+                int wanted=installed.Contains("Silos2") && !PlayerStock.Grown(f) && Pads(2312)==3 ? 1 : 2;
+                int missing=(int)Math.Max(0,wanted-Available(2312));
+                if(missing==0 && TowerParts(1303)==0 || installed.Contains("Silos") && !SecondPairDue()) return false;
                 var recipe=LDB.recipes.Select(82);
                 bool grown=PlayerStock.Grown(f);
-                // Other kits may use frames and alloy from the bag, but no chips. Those come first.
-                // A grown home plans its collector flights apart from this order.
-                foreach(int item in grown ? new[]{1305,1125,1107} : new[]{1125,1107,1305})
+                if(grown && (CollectionBusy() || StandRoom(stands,now)==0)) return false;
+                string key=installed.Contains("Silos2") ? "Silos3" : installed.Contains("Silos") ? "Silos2" : "Silos";
+                // Chips are the scarcest part. A grown home plans its collector
+                // flights apart from this order. Another pad that holds one part of
+                // a tower gets the rest of it first.
+                bool claimed=false;
+                foreach(int item in grown ? new[]{1305,1303,1125,1107,1103,1106,1206} : new[]{1125,1107,1305})
                 {
-                    int i=Array.IndexOf(recipe.Items,item);
-                    if(i<0 || item==1107 && imports.FlightDue && !grown) continue;
-                    int need=missing*recipe.ItemCounts[i]-RemoteIndustry.Spendable(actor,item);
+                    int i=Array.IndexOf(recipe.Items,item),tower=TowerParts(item);
+                    if(i<0 && (tower==0 || Available(item)+HeldFor(key,item)>=tower) || item==1107 && imports.FlightDue && !grown) continue;
+                    if(claimed && tower>0) continue;
+                    if(grown && PartReserve(item)>0 && HeldFor(key,item)==0) { claimed|=tower>0; continue; }
+                    int need=(i<0 ? 0 : missing*recipe.ItemCounts[i])+tower-RemoteIndustry.Spendable(actor,item)-(grown ? HeldFor(key,item) : 0);
                     if(need<=0 || ReactorFuel.Room(actor.package,LDB.items.Select(item))<need) continue;
                     int lot=Math.Min(need,item==1107 ? 30 : 8);
                     var source=grown ? SiloMaker(item,need) : owned.Where(h=>f.transport.GetStationComponent(h.id)==h && !PrivateItem(h,item) &&
@@ -1401,38 +1948,59 @@ namespace DspLayoutPlanner
                             RemoteOreStation.Unreserved(s)>=lot))
                         .OrderBy(h=>(f.entityPool[h.entityId].pos-actor.position).sqrMagnitude).FirstOrDefault();
                     if(source==null) continue;
+                    if(grown) return StartPart(key,item,need,source,true);
                     dock=source; siloItem=item; siloBatch=need; siloGain=siloStop=0;
-                    // Holds unless the whole lot arrives. A way that is blocked must not be tried without end.
-                    if(grown) siloPause[item]=now+36000;
-                    if(grown) Log("silo part item="+item+" need="+need+" id="+source.id+" row="+(flows.ContainsKey(source) ? flows[source].Key : ""));
                     name="SiloStock"; start=now; phase="collect";
+                    return true;
+                }
+                return false;
+            }
+            private bool StopPart(long now)
+            {
+                // Old saves contain the silo walk but no maker or hold validation.
+                if(collectFor==null)
+                {
+                    if(phase!="collect" || !PlayerStock.Grown(f)) return false;
+                    End("silo replan");
+                    return true;
+                }
+                if(!PlayerStock.Grown(f) || CollectionBusy() || now-jobStamp>=36000 ||
+                    standAt>0 && (now>=siloStop || now-siloGain>=5400) ||
+                    PartPad(collectFor) && (!LaunchWanted || route==null && !parent.owner.Launch.AtHome(actor)) ||
+                    loadBuyer!=null && EmptyBuyer(loadBuyer,siloItem)<0 ||
+                    (loadBuyer==null || dock!=loadBuyer) && (MakerSlot(dock,siloItem)<0 || !flows.ContainsKey(dock) || !flows[dock].Out.Contains(siloItem)))
+                {
+                    End("pickup stopped");
                     return true;
                 }
                 return false;
             }
             private bool CollectSiloLot()
             {
+                if(loadBuyer!=null) return CarryRowLoad();
                 var order=parent.owner.Launch;
-                if(order==null || order.Parked || !order.AtHome(actor) || !owned.Contains(dock) || PrivateItem(dock,siloItem) ||
-                    f.transport.GetStationComponent(dock.id)!=dock) { End("unavailable"); return true; }
+                if(collectFor==null && (order==null || order.Parked || !order.AtHome(actor) || !owned.Contains(dock) ||
+                    dock==null || dock.storage==null || PrivateItem(dock,siloItem) ||
+                    f.transport.GetStationComponent(dock.id)!=dock)) { End("unavailable"); return true; }
                 if(!Near(dock)) return true;
                 int slot=Array.FindIndex(dock.storage,s=>s.itemId==siloItem && s.localLogic==ELogisticStorage.Supply);
                 int n=RemoteOreStation.TakeAvailable(dock,actor,siloItem,siloBatch,slot);
                 if(n>0) FactoryStock.Changed(f);
-                if(PlayerStock.Grown(f))
+                if(collectFor!=null)
                 {
                     long now=GameMain.gameTick;
-                    if(siloStop==0) { siloStop=now+18000; siloGain=now; }
-                    if(n>0) { siloGain=now; siloBatch-=n; }
-                    if(siloBatch>0)
+                    if(standAt==0) { standAt=siloGain=now; siloStop=now+StandRoom(stands,now); }
+                    if(n>0)
                     {
-                        // A minute and a half without a piece means the row starves. Other rows get their turn.
-                        if(now<siloStop && now-siloGain<5400) return true;
-                        siloPause[siloItem]=now+36000;
-                        nextSiloLot=now+3600;
+                        siloGain=now; siloBatch-=n;
+                        HoldPart(n,now);
+                        if(now>=nextPartNews)
+                        {
+                            nextPartNews=now+216000;
+                            CompanionNews.Tell("kit.collect",siloItem);
+                        }
                     }
-                    else { siloPause.Remove(siloItem); nextSiloLot=now; }
-                    if(name=="GunStock") nextGunLot=nextSiloLot;
+                    if(siloBatch>0) return true;
                     End("pickup "+siloItem+" left="+siloBatch);
                     return true;
                 }
@@ -1742,7 +2310,7 @@ namespace DspLayoutPlanner
                         }
                         if(blocked) continue;
                         if(b.East==2311) yield return 1;
-                        if(!ConstructionClearance.Fits(f,layout)) continue;
+                        if(!LandingGround.Fits(f,layout)) continue;
                         Vector3 approach;
                         if(!StationPlacement.TryApproach(world,actor.position,pos,r.Tower.desc,out approach)) continue;
                         if(b.East==2311 && !PadReach(layout,approach)) continue;
@@ -1821,6 +2389,27 @@ namespace DspLayoutPlanner
                     }
                 }
             }
+            // The next latitude is of no use while the open one lasts for hours. A drone that
+            // carries twice as much feeds every row: without it the towers wait for each other.
+            internal bool LoadsFirst
+            {
+                get { return feeds.Contains(6005) && LaunchWanted && GameMain.history.dysonNodeLatitude>=15 &&
+                    RocketsDue()>0 && openLeft>=900 && !LatitudeTight; }
+            }
+            // 30 and 60 degrees open no additional nodes on the polar
+            // design. Allow time for both levels, plus a quarter hour for
+            // deliveries, before diverting the reader to larger drones.
+            internal bool LatitudeTight
+            {
+                get
+                {
+                    float lat=GameMain.history.dysonNodeLatitude;
+                    if(lat<15 || lat>=FullSpherePlan.RequiredLatitude || !installed.Contains("Silos") ||
+                        !LaunchWanted || RocketsDue()<=0) return false;
+                    long cubes=CubesLeft(6005,lat==15 || lat==45 ? 2 : 1);
+                    return openLeft<=Math.Min(20,Supply(1503))*(15+cubes/45d);
+                }
+            }
             private long RocketsDue()
             {
                 var order=parent.owner.Launch;
@@ -1832,7 +2421,8 @@ namespace DspLayoutPlanner
                     var need=order.SurveyDemand(GameMain.history.dysonNodeAbsorbInterval,GameMain.history.solarSailLife);
                     PlayerLoads(order,ref need.LoadedR,ref need.LoadedE);
                     // Before the first shell is laid out the order knows no size.
-                    rocketsLeft=need.PlanSP<=0 && need.PlanCP<=0 ? long.MaxValue/4 : need.PlanSP-need.LoadedR-Stored(1503);
+                    rocketsLeft=need.PlanSP<=0 && need.PlanCP<=0 && order.Layer==null ? long.MaxValue/4 :
+                        need.PlanSP-need.LoadedR-Stored(1503);
                     sailsLeft=need.PlanCP-need.Free-need.LoadedE-Stored(1501);
                     openLeft=need.OpenSP-need.LoadedR-Stored(1503);
                 }
@@ -1902,7 +2492,7 @@ namespace DspLayoutPlanner
                 if(holdUntil==0) return;
                 holdUntil=0; holdAgain=GameMain.gameTick+36000; nextInletCheck=0;
                 foreach(var pair in launchInlets)
-                    if(pair.Value==1802 || cause=="commissioned" && (pair.Value==1124 || pair.Value==1107 || pair.Value==1205))
+                    if(pair.Value==1802 && !(PlayerStock.Grown(f) && LaunchWanted) || cause=="commissioned" && (pair.Value==1124 || pair.Value==1107 || pair.Value==1205))
                         inletLocks.Remove(pair);
                 Log("fusion reserve released cause="+cause+" rods="+Available(1802)+" rows="+fusionRows.Count);
             }
@@ -1921,9 +2511,51 @@ namespace DspLayoutPlanner
                 return launchInlets.Any(p=>p.Value==1802 && Standing(p.Key) &&
                     p.Key.storage.Any(s=>s.itemId==1802 && s.localLogic==ELogisticStorage.Demand));
             }
+            // Use the last actual generator load, with a quarter-load floor for
+            // quiet ticks. Shared rods count once. A stranded district wins even
+            // if another tower is full.
+            private double FuelMinutes()
+            {
+                if(fusionRows.Count==0) return 999;
+                var ps=f==null ? null : f.powerSystem;
+                if(ps==null || ps.genPool==null || f.entityPool==null || f.transport==null) return 0;
+                double heat=LDB.items.Select(1802).HeatValue,held=0,burn=0;
+                foreach(var h in fusionRows)
+                {
+                    List<int> ids;
+                    if(!Standing(h) || !hardware.TryGetValue(h.id,out ids)) continue;
+                    double local=SlotCount(h,1802),rate=0;
+                    foreach(int id in ids)
+                    {
+                        if(id<=0 || id>=f.entityCursor || id>=f.entityPool.Length || f.entityPool[id].protoId!=2211 || !Marked(id)) continue;
+                        int k=f.entityPool[id].powerGenId;
+                        if(k<=0 || k>=ps.genCursor || k>=ps.genPool.Length) continue;
+                        var g=ps.genPool[k];
+                        if(g.id!=k || g.entityId!=id || g.genEnergyPerTick<=0) continue;
+                        if(g.fuelEnergy<=0 && g.fuelCount<=0) return 0;
+                        local+=(g.fuelId==1802 ? g.fuelCount : 0)+g.fuelEnergy/heat;
+                        rate+=3600d*g.useFuelPerTick/heat*Math.Max(.25,(double)g.generateCurrentTick/g.genEnergyPerTick);
+                    }
+                    if(local<4*rate) return 0;
+                    held+=local; burn+=rate;
+                }
+                return burn>0 ? (held+LocalSupply(1802))/burn : 0;
+            }
+            private bool RodEmergency()
+            {
+                return Ignition || fusionRows.Count>0 && FuelMinutes()<4;
+            }
             private bool PlantsServed()
             {
                 if(Ignition || name=="Fusion") return false;
+                if(PlayerStock.Grown(f) && LaunchWanted)
+                {
+                    if(fusionRows.Count==0) return true;
+                    double minutes=FuelMinutes();
+                    plantsFirst=minutes<25 || !(lastRodOutput>0 && GameMain.gameTick-lastRodOutput<=7200 ||
+                        LocalSupply(1802)>=300);
+                    return !plantsFirst;
+                }
                 bool low=false,ready=true;
                 foreach(var h in fusionRows)
                     if(h!=null && h.storage!=null && f.transport.GetStationComponent(h.id)==h)
@@ -1997,7 +2629,7 @@ namespace DspLayoutPlanner
                 if(!buys) return ELogisticStorage.Supply;
                 if(feeds.Contains(6005) && id==1120 && (name=="Heat" || name=="Heat2") ||
                     (name=="Rocket" || name=="Rocket2") && (id==1305 || id==1802) || name=="Rod" && id==1121 ||
-                    (name=="Component" || name=="Component2") && id==1501)
+                    (name=="Component" || name=="Component2" || name=="Component3") && id==1501)
                 {
                     if(!launchInlets.Any(p=>p.Key==dock && p.Value==id))
                         launchInlets.Add(new KeyValuePair<StationComponent,int>(dock,id));
@@ -2035,6 +2667,9 @@ namespace DspLayoutPlanner
                 new Dictionary<KeyValuePair<StationComponent,int>,long>();
             private bool DrawInlet(StationComponent h,int item)
             {
+                if(item==1802 && PlayerStock.Grown(f) && LaunchWanted &&
+                    h.storage.Any(s=>s.itemId==1802 && s.localLogic==ELogisticStorage.Demand))
+                    return !Ignition && FuelMinutes()>=12;
                 Flow line;
                 return CanDraw(item) || (item==1107 || item==1205) && flows.TryGetValue(h,out line) &&
                     line.Key=="Rod" && Available(1802)<32;
@@ -2048,7 +2683,9 @@ namespace DspLayoutPlanner
                 if(!free && !LaunchWanted || !LaunchWanted && !feeds.Contains(6005) && holdAgain==0 ||
                     GameMain.gameTick<nextInletCheck || launchInlets.Count==0) return false;
                 nextInletCheck=GameMain.gameTick+1800;
-                foreach(var pair in launchInlets)
+                IEnumerable<KeyValuePair<StationComponent,int>> review=launchInlets;
+                if(PlayerStock.Grown(f) && LaunchWanted) review=review.OrderByDescending(p=>p.Value==1802);
+                foreach(var pair in review)
                 {
                     var h=pair.Key;
                     if(!LaunchWanted && (pair.Value==1305 || pair.Value==1501 || pair.Value==1121 && holdAgain==0)) continue;
@@ -2056,17 +2693,25 @@ namespace DspLayoutPlanner
                     int slot=Array.FindIndex(h.storage,s=>s.itemId==pair.Value);
                     if(!MaySetInlet(pair,slot)) continue;
                     var logic=h.storage[slot].localLogic;
-                    if(!free && (pair.Value==1120 || logic!=ELogisticStorage.None &&
+                    bool rods=pair.Value==1802 && PlayerStock.Grown(f) && LaunchWanted;
+                    if(!free && !rods && (pair.Value==1120 || logic!=ELogisticStorage.None &&
                         (paused || pair.Value!=1802 || !Ignition))) continue;
                     if((logic==ELogisticStorage.Demand || logic==ELogisticStorage.None) &&
                         (logic==ELogisticStorage.Demand)!=DrawInlet(h,pair.Value))
                     {
-                        // Only a cold district may interrupt an open rocket
-                        // inlet. Closing it starts a full new hold.
                         long locked;
-                        // A full rod stock ends the hold: the makers would stop.
-                        if(feeds.Contains(6005) && inletLocks.TryGetValue(pair,out locked) && GameMain.gameTick<locked &&
-                            !(pair.Value==1802 && (logic==ELogisticStorage.Demand ? ColdFusion() : Available(1802)>=300))) continue;
+                        if((rods || feeds.Contains(6005)) && inletLocks.TryGetValue(pair,out locked) && GameMain.gameTick<locked)
+                        {
+                            if(rods)
+                            {
+                                // Old saves also carry the original 5/20 minute locks.
+                                bool open=logic==ELogisticStorage.Demand;
+                                long changed=locked-(open ? 18000 : 72000);
+                                if(!(open && RodEmergency()) && (GameMain.gameTick-changed<7200 ||
+                                    !open && h.storage[slot].count>0 && LocalSupply(1802)<300)) continue;
+                            }
+                            else if(!(pair.Value==1802 && (logic==ELogisticStorage.Demand ? ColdFusion() : Available(1802)>=300))) continue;
+                        }
                         // A temporary kit hold only merits a special trip
                         // when the buyer is about to take another load.
                         if(Ignition && logic==ELogisticStorage.Demand &&
@@ -2099,7 +2744,7 @@ namespace DspLayoutPlanner
                     if((before==ELogisticStorage.Demand || before==ELogisticStorage.None) &&
                         s.remoteLogic==ELogisticStorage.None && before!=after)
                     {
-                        f.transport.SetStationStorage(dock.id,slot,id,s.max,after,ELogisticStorage.None,actor);
+                        f.transport.SetStationStorage(dock.id,slot,id,ImportStationPower.SlotLimit(s.max),after,ELogisticStorage.None,actor);
                         inletModes[pair]=(int)after;
                         RememberSettings(dock);
                         FactoryStock.Changed(f);
@@ -2110,10 +2755,13 @@ namespace DspLayoutPlanner
                             if(dock==heater && !installed.Contains("Heat2")) cooldown["Heat2"]=GameMain.gameTick+7200;
                         }
                         long locked=0;
-                        if(feeds.Contains(6005))
+                        bool rods=id==1802 && PlayerStock.Grown(f) && LaunchWanted;
+                        if(rods || feeds.Contains(6005))
                         {
                             inletLocks.TryGetValue(pair,out locked);
-                            if(GameMain.gameTick<locked) Log("cold fusion emergency inlet="+dock.id+" rods="+s.count+" lock="+locked);
+                            if(GameMain.gameTick<locked && rods)
+                                Log("rod inlet early station="+dock.id+" mode="+after+" held="+s.count+" fuelMin="+Math.Round(FuelMinutes())+" lock="+locked);
+                            else if(GameMain.gameTick<locked) Log("cold fusion emergency inlet="+dock.id+" rods="+s.count+" lock="+locked);
                             // An opened rod inlet may close again for the next reserve.
                             inletLocks[pair]=locked=GameMain.gameTick+(id==1802 && after==ELogisticStorage.Demand ? 18000 : 72000);
                         }
@@ -2145,6 +2793,7 @@ namespace DspLayoutPlanner
                 if(GameMain.history.dysonNodeLatitude<15 || plots==null) return false;
                 if(GameMain.gameTick>=nextExtraSurvey)
                 {
+                    if(MuzzleClearance.WaitForGround(f)) return extraRoom;
                     nextExtraSurvey=GameMain.gameTick+36000;
                     var power=QuotedGrid();
                     var desc=LDB.items.Select(Planetary).prefabDesc;
@@ -2178,7 +2827,7 @@ namespace DspLayoutPlanner
                             GameMain.history.RecipeUnlocked(57) && GameMain.history.RecipeUnlocked(11)) yield return b;
                         continue;
                     }
-                    if(b.Key=="Silos2" && !SecondPairDue()) continue;
+                    if(b.Key=="Silos2" && !SecondPairDue() || b.Key=="Silos3" && !ThirdPairDue()) continue;
                     if(b.Key=="Ejectors2" && (!installed.Contains("Ejectors") || Stored(1501)<1800 ||
                         !SparePadRoom() && extraPlots<8 && !launchLand.ContainsKey(b.Key))) continue;
                     if(b.Key=="Ejectors3" && !ThirdPadDue()) continue;
@@ -2189,6 +2838,13 @@ namespace DspLayoutPlanner
             }
             private static bool PadRecipe(int id) { return id==2311 || id==2312; }
             private bool CanPlanPad(Block b)
+            {
+                string prior=quoteRow;
+                quoteRow=b.Key;
+                try { return CheckPadStock(b); }
+                finally { quoteRow=prior; }
+            }
+            private bool CheckPadStock(Block b)
             {
                 int type=b.East;
                 var order=parent.owner.Launch;
@@ -2201,8 +2857,8 @@ namespace DspLayoutPlanner
                 if(missing>0 && (!GameMain.history.RecipeUnlocked(recipe.ID) ||
                     // The replicator turns plates into gears on the way. A busy
                     // turbine row leaves none in the slots for hours.
-                    recipe.Items.Where((id,i)=>Available(id)+(id==1201 ? Available(1101) : 0)<missing*recipe.ItemCounts[i]).Any())) return false;
-                return true;
+                    recipe.Items.Where((id,i)=>Available(id)+(id==1201 ? Available(1101) : 0)<missing*recipe.ItemCounts[i]+TowerParts(id)).Any())) return false;
+                return new[]{1103,1106,1206,1303}.All(id=>{ int n=TowerParts(id); return n==0 || Array.IndexOf(recipe.Items,id)>=0 && missing>0 || Available(id)>=n; });
             }
 
             // A tower and its two narrow outlet lanes do not require the
@@ -2231,15 +2887,27 @@ namespace DspLayoutPlanner
             private int LaunchCount(Block b)
             {
                 int tries;
-                if(b.East==2312 && attempts.TryGetValue(b.Key,out tries) && tries>0) return 1;
+                if(b.East==2312 && (attempts.TryGetValue(b.Key,out tries) && tries>0 ||
+                    b.Key=="Silos3" && !PlayerStock.Grown(f) && Pads(2312)==3)) return 1;
                 return b.Count;
             }
             // Two silos need more than twelve hours for the whole sphere.
             // Once rockets wait for them the second pair outranks every row,
             // however little ground is left for others.
+            private bool ThirdPairDue()
+            {
+                // A site retry can legally commission only half of a pair.
+                if(!PlayerStock.Grown(f))
+                    return LaunchWanted && installed.Contains("Silos2") && !installed.Contains("Silos3") &&
+                        Pads(2312)<4 && Stored(1503)>=120 && RocketsDue()>900;
+                if(!LaunchWanted || !installed.Contains("Silos2") || installed.Contains("Silos3") ||
+                    RocketGoal()<=10 || GameMain.history.dysonNodeLatitude<15 || RocketsDue()<=600) return false;
+                int pads=Pads(2312);
+                return pads*5<RocketGoal() && Stored(1503)>=60;
+            }
             private bool SecondPairDue()
             {
-                if(!installed.Contains("Silos")) return false;
+                if(!installed.Contains("Silos") || finishingRockets && PlayerStock.Grown(f)) return false;
                 if(!FirstPairFull()) return true;
                 long stock=Stored(1503);
                 return GameMain.history.dysonNodeLatitude>=15 && (stock>=60 || installed.Contains("Rocket2")) &&
@@ -2324,7 +2992,7 @@ namespace DspLayoutPlanner
                 order.VerifyFeeds();
                 if(order.Installed(2311)+order.ColdPads.Count(x=>x.Type==2311)>=9)
                     order.PrepareSky(GameMain.data.dysonSpheres[f.planet.star.index]);
-                Log(name+" registered silos="+order.Installed(2312)+" ejectors="+order.Installed(2311)+" cold="+order.ColdPads.Count());
+                Log(name+" registered silos="+order.Installed(2312)+" ejectors="+order.Installed(2311)+" cold="+order.ColdPads.Count()+" droneMin="+dock.deliveryDrones);
             }
             private int LaunchLimit(int item,bool buys,int cap)
             {
@@ -2439,7 +3107,7 @@ namespace DspLayoutPlanner
                     var cell=PadTile(lane,end);
                     if(!grid.Contains(cell)) { rays[lane]=null; continue; }
                     var point=grid.World(cell);
-                    if(!ConstructionClearance.BeltFits(planet.factory,point+point.normalized*.4f,0) &&
+                    if(!LandingGround.BeltFits(planet.factory,point+point.normalized*.4f,0) &&
                         (recovery==null || !recovery.Fits(new[]{Unit(LDB.items.Select(2001),point,Maths.SphericalRotation(point,0))})))
                     { rays[lane]=null; continue; }
                     cells.Add(cell);

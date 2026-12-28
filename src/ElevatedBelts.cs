@@ -65,20 +65,66 @@ namespace DspLayoutPlanner
             return rise == 0 ? ground : ground + ground.normalized * (rise * BeltFloor / LearnedPatterns.RampSteps);
         }
 
+        // A research tower grows upwards. A belt led across its first floor
+        // would take the room of every further one.
+        private struct TowerRoom
+        {
+            internal Vector3 At;
+            internal Quaternion Inside;
+            internal float X, Z;
+        }
+        private List<TowerRoom> towerRooms;
+        private long towerRoomsAt;
+        private bool OverTower(Vector3 point)
+        {
+            if(!AutomationActor.IsCompanion || planet.factory==null) return false;
+            if(towerRooms==null || GameMain.gameTick-towerRoomsAt>=300)
+            {
+                towerRooms=new List<TowerRoom>();
+                towerRoomsAt=GameMain.gameTick;
+                var f=planet.factory;
+                var sys=f.factorySystem;
+                for(int i=1;sys!=null && sys.labPool!=null && i<sys.labCursor;i++)
+                {
+                    var lab=sys.labPool[i];
+                    if(lab.id!=i || !lab.researchMode) continue;
+                    var e=f.entityPool[lab.entityId];
+                    var item=LDB.items.Select(e.protoId);
+                    if(e.id!=lab.entityId || item==null || item.prefabDesc==null || !item.prefabDesc.multiLevel) continue;
+                    var inside=Quaternion.Inverse(e.rot);
+                    if(towerRooms.Any(t=>{ var d=t.Inside*(e.pos-t.At); return d.x*d.x+d.z*d.z<.25f; })) continue;
+                    var box=item.prefabDesc.buildCollider;
+                    towerRooms.Add(new TowerRoom { At=e.pos, Inside=inside,
+                        X=Math.Max(2.8f,box.ext.x)+.6f, Z=Math.Max(2.8f,box.ext.z)+.6f });
+                }
+            }
+            foreach(var t in towerRooms)
+            {
+                var d=point-t.At;
+                if(d.sqrMagnitude>1600f) continue;
+                d=t.Inside*d;
+                if(d.y>1f && Mathf.Abs(d.x)<t.X && Mathf.Abs(d.z)<t.Z) return true;
+            }
+            return false;
+        }
+
         private Func<Cell, int, bool> FreeAtHeight(Grid grid, Func<Cell,bool> ground,
             List<BuildPreview> occupied, int levels)
         {
             var cache = new Dictionary<Cell,bool>[1 + levels * LearnedPatterns.RampSteps];
             var area=new PlanArea(occupied);
+            var refused=refusedOn==grid ? refusedRise : null;
+            var slopes=refusedOn==grid ? refusedSlope : null;
             return (cell, rise) =>
             {
                 if (rise == 0) return ground(cell);
-                if (rise >= cache.Length || !grid.Contains(cell)) return false;
+                if (rise >= cache.Length || !grid.Contains(cell) || refused!=null && refused.Contains(cell) ||
+                    slopes!=null && rise%LearnedPatterns.RampSteps!=0 && slopes.Contains(cell)) return false;
                 var layer = cache[rise] ?? (cache[rise] = new Dictionary<Cell,bool>());
                 bool clear;
                 if (layer.TryGetValue(cell, out clear)) return clear;
                 var point = Above(grid.World(cell), rise);
-                clear = area.Clear(point) && BeltCellClear(point + 0.4f * point.normalized, 0);
+                clear = area.Clear(point) && !OverTower(point) && BeltCellClear(point + 0.4f * point.normalized, 0);
                 layer.Add(cell, clear);
                 return clear;
             };
@@ -87,6 +133,15 @@ namespace DspLayoutPlanner
         private static BuildPreview[] MakeProfile(ItemProto item, BuildPreview output, Grid grid, BeltRouting.HeightRoute route)
         {
             if (route.Cells == null || route.Cells.Length == 0) return null;
+            int refused;
+            var belt=RaiseBelt(item,output,grid,route,out refused);
+            return refused<0 ? belt : null;
+        }
+
+        // The belt at its real heights and the first step that the game would refuse, or -1.
+        private static BuildPreview[] RaiseBelt(ItemProto item, BuildPreview output, Grid grid, BeltRouting.HeightRoute route, out int refused)
+        {
+            refused=-1;
             var belt = MakeBelt(item, output, route.Cells, grid);
             for (int i = 0; i < belt.Length; i++)
                 belt[i].lpos2 = belt[i].lpos = Above(belt[i].lpos, route.Rise[i]);
@@ -96,7 +151,8 @@ namespace DspLayoutPlanner
                 if(!route.Cells[i-1].Equals(route.Cells[i])) continue;
                 int from=i-2;
                 while(i<belt.Length && route.Cells[i-1].Equals(route.Cells[i]))i++;
-                if(!vertical || from<0 || i>=belt.Length || !SnapLift(grid.Aux,belt,from,i))return null;
+                if(!vertical || from<0 || i>=belt.Length || !SnapLift(grid.Aux,belt,from,i))
+                { refused=Math.Min(i,belt.Length-1); return belt; }
             }
             // Check real metres on the sphere. Equal grid steps at different
             // latitudes do not necessarily have equal horizontal lengths.
@@ -107,14 +163,68 @@ namespace DspLayoutPlanner
                 {
                     if (!vertical || i<2 || i+1>=belt.Length ||
                         Maths.SphericalAngleAOBInRAD(belt[i-1].lpos,belt[i-2].lpos,belt[i].lpos)<2.5f ||
-                        Maths.SphericalAngleAOBInRAD(belt[i].lpos,belt[i-1].lpos,belt[i+1].lpos)<2.5f) return null;
+                        Maths.SphericalAngleAOBInRAD(belt[i].lpos,belt[i-1].lpos,belt[i+1].lpos)<2.5f) { refused=i; return belt; }
                     continue;
                 }
-                if (!vertical && Math.Abs(Maths.SphericalSlopeRatio(belt[i-1].lpos, belt[i].lpos)) > 0.8f) return null;
+                if (!vertical && Math.Abs(Maths.SphericalSlopeRatio(belt[i-1].lpos, belt[i].lpos)) > 0.8f) { refused=i; return belt; }
                 if (i < 2 || i + 1 >= belt.Length || !Straight(belt[i-2], belt[i-1], belt[i]) ||
-                    !Straight(belt[i-1], belt[i], belt[i+1])) return null;
+                    !Straight(belt[i-1], belt[i], belt[i+1])) { refused=i; return belt; }
             }
             return belt;
+        }
+
+        // The ground grid shifts sideways where the number of tiles around the
+        // planet changes. A ramp across such a seam passes the grid search and
+        // fails on the real positions. Name its raised cells, so that the next
+        // search of the same grid stays away from them.
+        private HashSet<Cell> refusedRise;
+        private HashSet<Cell> refusedSlope;
+        private Grid refusedOn;
+        private void ForgetRefusals(Grid grid)
+        {
+            refusedOn=grid;
+            refusedRise=new HashSet<Cell>();
+            refusedSlope=new HashSet<Cell>();
+        }
+        // A flat bridge over the shift is legal. Close only the sloping cells first, and every
+        // raised belt there only when that was not the cause.
+        private bool AvoidRamp(ItemProto item, Grid grid, BeltRouting.HeightRoute route)
+        {
+            var cells=RefusedRamp(item,grid,route);
+            return cells.Count(c=>refusedSlope.Add(c))>0 || cells.Count(c=>refusedRise.Add(c))>0;
+        }
+        // The rules of RaiseBelt for one ramp, asked while the search still can turn aside.
+        private static Func<Cell,Cell,int,int,bool> RealRamp(Grid grid)
+        {
+            bool vertical=CanLift;
+            return (start,forward,from,to)=>
+            {
+                int steps=LearnedPatterns.RampSteps, slope=Math.Max(from,to)*steps;
+                Vector3 a=Vector3.zero, b=Vector3.zero;
+                for (int k=-1;k<=slope+1;k++)
+                {
+                    int rise=k<=0 ? from*steps : to>0 ? Math.Min(k,slope) : Math.Max(0,slope-k);
+                    var point=Above(grid.World(new Cell(start.X+forward.X*k,start.Y+forward.Y*k)),rise);
+                    if (k>=1 && (!InLine(a,b,point) ||
+                        !vertical && k<=slope && Math.Abs(Maths.SphericalSlopeRatio(b,point))>0.8f)) return false;
+                    a=b; b=point;
+                }
+                return true;
+            };
+        }
+        private static bool InLine(Vector3 a, Vector3 b, Vector3 c)
+        {
+            var up=b.normalized;
+            return Vector3.Dot(Vector3.ProjectOnPlane(b-a,up).normalized,Vector3.ProjectOnPlane(c-b,up).normalized)>0.94f;
+        }
+        private static Cell[] RefusedRamp(ItemProto item, Grid grid, BeltRouting.HeightRoute route)
+        {
+            if (route.Cells == null || route.Cells.Length == 0) return new Cell[0];
+            int refused;
+            var belt = RaiseBelt(item, null, grid, route, out refused);
+            if (refused < 0) return new Cell[0];
+            int low = Math.Max(0, refused-2), high = Math.Min(belt.Length-1, refused+1);
+            return Enumerable.Range(low, high-low+1).Where(k => route.Rise[k] > 0).Select(k => route.Cells[k]).ToArray();
         }
 
         // Match the game's slight tangential displacement on a vertical
@@ -269,7 +379,7 @@ namespace DspLayoutPlanner
             if (JointRouting)
             {
                 int levels=BeltLevels();
-                foreach (var slice in BeltRouting.Bridge(ports.Keys,goals,
+                foreach (var slice in new BeltRouting.BridgeSearch { Ramp=RealRamp(grid) }.Steps(ports.Keys,goals,
                     FreeAtHeight(grid,open,occupied,levels),grid.Neighbors,levels,
                     LearnedPatterns.RampSteps,ExtendedRouting && DistantAttempts<=24 ? 24000 : 3200,profile)) yield return slice;
                 if (levels!=BeltLevels()) profile.Cells=null;
@@ -290,7 +400,7 @@ namespace DspLayoutPlanner
                 Func<BuildPreview[],BuildPreview[]> attach;
                 var joined=parts!=null && ports.TryGetValue(key,out attach) ? attach(parts) : null;
                 if (joined!=null && (!GravityRouting ||
-                    ConstructionClearance.Fits(planet.factory,joined.Concat(occupied).ToArray())))
+                    LandingGround.Fits(planet.factory,joined.Concat(occupied).ToArray())))
                 {
                     if (attempt>0) reroutedSpans++;
                     result.Parts=joined;

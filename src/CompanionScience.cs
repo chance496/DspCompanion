@@ -140,7 +140,7 @@ namespace DspLayoutPlanner
                     !StationPlacement.TryApproach(site,origin,pos,receiver.prefabDesc,out worksite)) continue;
                 if (!supply.AddReceiverBelt(part,belt,new BeltSurfaceGrid(site,pos),worksite,reach,parts)) continue;
                 var proposed = parts.ToArray();
-                if (!ConstructionClearance.Fits(site.factory,proposed) ||
+                if (!LandingGround.Fits(site.factory,proposed) ||
                     !ConstructionWorksite.CanBuild(worksite,proposed,reach)) continue;
                 stand=worksite;
                 generation=forecast.Profile.Mean;

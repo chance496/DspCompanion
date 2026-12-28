@@ -26,7 +26,7 @@ namespace DspLayoutPlanner
         }
         internal bool HelpBoundary()
         {
-            return currentBatch==null && !fetchingResearchStock && expedition==null && labBuilder==null &&
+            return (bench==null || !bench.FinishingKit) && currentBatch==null && !fetchingResearchStock && expedition==null && labBuilder==null &&
                 (chain==null || chain.CanPauseForDelivery && !chain.HasCommittedConstruction) &&
                 (research==null || research.CanPauseForDelivery && !research.HasCommittedConstruction && !research.CarryingLabCargo) &&
                 (expansion.Job==null || expansion.CanYieldToStudy);

@@ -31,6 +31,51 @@ namespace DspLayoutPlanner
         // every paid drone has landed, the native grid can charge unattended.
         internal int CollectorCells;
         internal bool Gathering { get; private set; }
+
+        // A standing collector rack is finished, paid equipment. Only its
+        // owner may redeem it. Generations are local to this load.
+        private long[] rackOwners;
+        internal bool StandingRack { get { return rackOwners!=null && rack!=null; } }
+        internal int RackCount { get { return rack.Parts.Where((p,i)=>rack.Owners[i]>0 && p.item.ID==battery.ID).Count(); } }
+
+        private void ReserveRack(bool hold)
+        {
+            for(int i=0;i<rack.Owners.Length;i++)
+                if(rackOwners[i]>0) FactoryStock.HoldCell(factory,rack.Owners[i],rackOwners[i],hold);
+        }
+
+        private void SignRack()
+        {
+            rackOwners=rack.Owners.Select(id=>id>0 ? FactoryStock.Generation(factory,id) : 0).ToArray();
+        }
+
+        // -1 means changed. Zero means the grid still has work to do.
+        internal int RackState()
+        {
+            if(factory==null) return -1;
+            var ps=factory.powerSystem;
+            if(!StandingRack || !rack.ByCompanion || rack.Invalidated || rack.Retiring || rack.PaidOnly || factory.planet==null ||
+                rack.Planet!=factory.planet.id || ps==null || ps.accPool==null || factory.entityPool==null) return -1;
+            bool ready=true;
+            for(int i=0;i<rack.Owners.Length;i++)
+            {
+                int id=rack.Owners[i];
+                if(id==0 && rackOwners[i]==0) continue; // Already returned by this job.
+                var p=rack.Parts[i];
+                if(id<=0 || !rack.Issued[i] || !ConstructionRecovery.Matches(factory,id,p) ||
+                    FactoryStock.Foreign(factory,id) || rackOwners[i]<=0 ||
+                    FactoryStock.Generation(factory,id)!=rackOwners[i]) return -1;
+                if(p.item.ID!=battery.ID) continue;
+                int a=factory.entityPool[id].powerAccId;
+                if(a<=0 || a>=ps.accCursor || a>=ps.accPool.Length) return -1;
+                var cell=ps.accPool[a];
+                if(cell.id!=a || cell.entityId!=id || cell.maxEnergy!=battery.prefabDesc.maxAcuEnergy) return -1;
+                if(!LogisticsSimulation.BatteryReady(cell.curEnergy,cell.maxEnergy) || cell.networkId<=0 ||
+                    ps.netPool==null || cell.networkId>=ps.netCursor || cell.networkId>=ps.netPool.Length ||
+                    ps.netPool[cell.networkId]==null) ready=false;
+            }
+            return ready ? 1 : 0;
+        }
         private int Batch(int missing)
         {
             int cap=CollectorCells>0 && GameMain.history.TechUnlocked(1606) ?
@@ -64,6 +109,12 @@ namespace DspLayoutPlanner
         {
             r.I=new[]{fullItem,goal,CollectorCells,Gathering ? 1 : 0};
             r.T=new[]{lastEnergy,networkHighWater,timeout,nextTick,recoveryAt};
+            if(StandingRack)
+            {
+                bool intact=RackState()>=0;
+                r.Add("standing",intact ? 1 : 0);
+                if(!intact) return;
+            }
             SaveRack(r,rack,"live");
             SaveRack(r,priorRack ?? (builder==null ? null : builder.PreviousChargingWork),"prior");
             if(builder!=null) builder.SaveBlockJob(r.Add("builder"));
@@ -87,7 +138,23 @@ namespace DspLayoutPlanner
         {
             var c=new BatteryCharge(r.I[0],1,FactoryStock.In(f)) { goal=r.I[1],CollectorCells=r.I[2],Gathering=r.I[3]!=0,
                 lastEnergy=r.T[0],networkHighWater=r.T[1],timeout=r.T[2],nextTick=r.T[3],recoveryAt=r.T[4],
-                rack=LoadRack(f,r.Get("live")),priorRack=LoadRack(f,r.Get("prior")) };
+                priorRack=LoadRack(f,r.Get("prior")) };
+            var standing=r.Get("standing");
+            var live=r.Get("live");
+            if(standing==null) c.rack=LoadRack(f,live);
+            else
+            {
+                if(standing.I.Length!=1 || standing.I[0]!=1 || c.CollectorCells<=0 || c.fullItem!=2207 ||
+                    live==null || r.Get("builder")!=null || c.priorRack!=null || !FactoryStock.ValidProof(f,live))
+                    throw new System.IO.InvalidDataException("changed collector rack");
+                c.rack=ConstructionLedger.Read(live.Get("plan").Bytes).Single();
+                if(c.rack.ChargeItem!=c.fullItem || !c.rack.Owners.Where(i=>i>0).SequenceEqual(live.I))
+                    throw new System.IO.InvalidDataException("collector receipt");
+                c.SignRack();
+                if(c.RackState()<0) throw new System.IO.InvalidDataException("collector ownership");
+                c.ReserveRack(true);
+                c.Status="궤도 채집기용 축전지 충전 중";
+            }
             if(r.Get("builder")!=null)
             {
                 BuildPreview[] parts;
@@ -151,6 +218,28 @@ namespace DspLayoutPlanner
             return empty;
         }
 
+        internal void PauseReturn()
+        {
+            if(walk!=null) { walk.Dispose(); walk=null; }
+            Gathering=false;
+            Status="궤도 채집기용 축전지 충전 중";
+        }
+
+        private void FinishCollectorRack()
+        {
+            if(!rack.ByCompanion || rack.Owners.Any(i=>i<0)) return;
+            // Never let generic recovery compete with the orbit record,
+            // even if saved in the middle of a withdrawal.
+            bool changed=rack.Owners.Any(i=>i==0) || ConstructionRecovery.Edits(rack)!=null;
+            if(!changed && rack.Owners.Any(id=>FactoryStock.Generation(factory,id)<=0))
+                FactoryStock.RecordStanding(factory,rack,false,true);
+            ConstructionRecovery.Finished(game,rack);
+            if(changed) throw new ProductionSiteUnavailable("축전지 랙 변경 · 남은 설비 보존");
+            SignRack();
+            ReserveRack(true);
+            Status="궤도 채집기용 축전지 충전 중";
+        }
+
         public void Tick()
         {
             if (Complete || GameMain.isPaused)
@@ -177,6 +266,7 @@ namespace DspLayoutPlanner
                 walk.Dispose(); walk = null;
                 timeout = tick + 7200;
             }
+            if((generatorSites!=null || builder==null && tick>=nextTick) && MuzzleClearance.WaitForGround(factory)) return;
             if(generatorSites!=null) { ExtendRack(); return; }
             if (builder != null)
             {
@@ -213,6 +303,8 @@ namespace DspLayoutPlanner
                     throw new InvalidOperationException("이 작업이 지불한 축전지 랙의 건설 기록을 찾지 못했습니다.");
                 builder.Dispose();
                 builder = null;
+                if(CollectorCells>0 && AutomationActor.IsCompanion && PlayerStock.Grown(factory))
+                    FinishCollectorRack();
                 lastEnergy = networkHighWater = 0;
                 timeout = tick + 7200;
                 return;
@@ -232,6 +324,19 @@ namespace DspLayoutPlanner
                 StartRack(Batch(remaining));
                 return;
             }
+            // A rack that already gives its cells back in a young home finishes that way.
+            if(!StandingRack && CollectorCells>0 && AutomationActor.IsCompanion && PlayerStock.Grown(factory) && rack.ByCompanion &&
+                !rack.Owners.Any(i=>i==0))
+            {
+                FinishCollectorRack();
+                if(StandingRack) return;
+                if(tick>=timeout) throw new ProductionSiteUnavailable("축전지 랙 건설 드론 대기 시간 초과");
+                // Drones only reach a part near the worker.
+                for(int i=0;i<rack.Owners.Length;i++)
+                    if(rack.Owners[i]<0 && !InReach(rack.Parts[i].lpos)) return;
+                return;
+            }
+            if(StandingRack && RackState()!=1) return;
             long energy = 0, capacity = 0, stored = 0, withdrawn = 0;
             rackNetworks.Clear();
             bool waitingDrone = false;
@@ -273,7 +378,7 @@ namespace DspLayoutPlanner
                 int held = player.package.GetItemCount(fullItem);
                 if(AutomationActor.IsCompanion && RemoteIndustry.Current!=null)
                 {
-                    Status="궤도 채집기 제작용 축전지 · 충전 완료 설비 회수 중";
+                    Status=StandingRack ? "궤도 채집기용 축전지 회수 중" : "궤도 채집기 제작용 축전지 · 충전 완료 설비 회수 중";
                     RemoteIndustry.Current.Workshops.RecoveryNotice(Status);
                     if(recoveryAt==0) recoveryAt=tick+90;
                     if(tick<recoveryAt) return;
@@ -303,6 +408,7 @@ namespace DspLayoutPlanner
                 if (player.package.GetItemCount(fullItem) != held + 1)
                     throw new InvalidOperationException("게임이 충전된 축전지를 반환하지 않았습니다.");
                 rack.Owners[i] = 0;
+                if(StandingRack) rackOwners[i]=0;
                 withdrawn += state.curEnergy;
                 timeout = tick + 7200;
             }
@@ -315,7 +421,8 @@ namespace DspLayoutPlanner
             if (capacity == 0)
             {
                 int remaining = goal - player.package.GetItemCount(fullItem);
-                if (remaining > 0)
+                // Orbit reprices the balance before opening a second rack.
+                if (remaining > 0 && !StandingRack)
                 {
                     StartRack(Batch(remaining));
                     // Keep the last paid receipt across saves until a successor actually spends a kit.
@@ -437,7 +544,9 @@ namespace DspLayoutPlanner
             var owner=RemoteIndustry.Current;
             bool kit=owner!=null && owner.Scaling && GameMain.history.TechUnlocked(1606) &&
                 owner.OreDock(factory.planet,1004) && owner.Campaign.Local(factory);
-            builder = new AutoBuilder(pendingRack.ToArray(), player.position, "축전지 충전 설비", sources, 0.12)
+            string title=CollectorCells>0 && AutomationActor.IsCompanion && PlayerStock.Grown(factory) ?
+                "궤도 채집기용 축전지 충전 설비" : "축전지 충전 설비";
+            builder = new AutoBuilder(pendingRack.ToArray(), player.position, title, sources, 0.12)
                 { ChargeItem = fullItem, ChargeGoal = goal, PreviousChargingWork=priorRack,
                     Phase=kit ? owner.Campaign : null, ExpeditionEquipment=kit, CommissioningPower=kit };
             pendingRack=null;
@@ -498,7 +607,7 @@ namespace DspLayoutPlanner
                 long spare=grid.energyCapacity-grid.energyRequired;
                 if(spare<=0) continue;
                 var parts=pair.Value.Select(p=>Preview(battery,p)).ToArray();
-                if(!ConstructionClearance.Fits(factory,parts)) continue;
+                if(!LandingGround.Fits(factory,parts)) continue;
                 // ChargeTicks has an eight-slot limit for small racks.
                 // ChargeMinutes uses the same serial allocation for any size.
                 double time=3600d*ChargeMinutes(count,parts.Length,desc,spare);
@@ -697,6 +806,7 @@ namespace DspLayoutPlanner
 
         public void Dispose()
         {
+            if(StandingRack) ReserveRack(false);
             if(generatorSites!=null) generatorSites.Dispose();
             if (walk != null) walk.Dispose();
             if (builder != null)

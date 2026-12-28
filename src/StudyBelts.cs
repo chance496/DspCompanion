@@ -15,6 +15,32 @@ namespace DspLayoutPlanner
         internal string PickupKind { get { return tail>0 ? "belt" : "machine"; } }
         private CargoPath reservedPath;
 
+        // The chests whose belt already ends at this inlet with this item.
+        internal static HashSet<int> LinkedBoxes(PlanetFactory f,int target,int item)
+        {
+            var found=new HashSet<int>();
+            if(f==null || f.factorySystem==null || f.factorySystem.inserterPool==null || target<=0) return found;
+            var arms=f.factorySystem.inserterPool;
+            int count=Math.Min(f.factorySystem.inserterCursor,arms.Length);
+            var paths=new HashSet<int>();
+            for(int i=1;i<count;i++)
+            {
+                if(arms[i].id!=i || arms[i].insertTarget!=target || arms[i].filter!=item && arms[i].filter!=0) continue;
+                int path=PathId(f,arms[i].pickTarget);
+                if(path>0) paths.Add(path);
+            }
+            if(paths.Count==0) return found;
+            for(int i=1;i<count;i++)
+            {
+                int box=arms[i].pickTarget;
+                if(arms[i].id!=i || box<=0 || box>=f.entityCursor || f.entityPool[box].id!=box || f.entityPool[box].storageId<=0 ||
+                    arms[i].filter!=item && arms[i].filter!=0) continue;
+                int path=PathId(f,arms[i].insertTarget);
+                if(path>0 && paths.Contains(path)) found.Add(box);
+            }
+            return found;
+        }
+
         internal static int PathId(PlanetFactory f,int entity)
         {
             if(entity<=0 || entity>=f.entityCursor) return 0;

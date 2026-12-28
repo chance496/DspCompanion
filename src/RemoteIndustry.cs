@@ -96,40 +96,72 @@ namespace DspLayoutPlanner
             return true;
         }
         internal readonly OreBalance Balance=new OreBalance();
+        internal readonly WarpPlan Stars=new WarpPlan();
+        internal bool WarpStarted;
         private Claim iceMine=new Claim();
+        private readonly Dictionary<int,Claim> rareMines=new Dictionary<int,Claim>();
         internal void SaveClaims(BlockRecord root)
         {
             Balance.Save(root);
             PruneClaims();
             foreach(var entry in hubs)
+            root.Section("hub "+entry.Key,part=>
             {
                 var c=entry.Value;
-                var h=root.Add("hub",c.Station);
+                var planet=game.galaxy.PlanetById(c.Planet);
+                if(planet==null || planet.factory==null) { BlockRecord.Drop("hub factory "+entry.Key); return; }
+                var h=part.Add("hub",c.Station);
                 h.T=new long[]{entry.Key};
-                h.Bytes=FactoryStock.Proof(game.galaxy.PlanetById(c.Planet).factory,h.I);
-            }
-            foreach(var c in AllClaims.Where(x=>x.Miner>0))
+                h.Bytes=FactoryStock.Proof(planet.factory,h.I);
+            });
+            var recorded=new HashSet<int>();
+            foreach(var c in AllClaims.Where(x=>x!=null && x.Miner>0))
+            root.Section("claim "+c.Planet+"/"+c.Miner,part=>
             {
-                var f=game.galaxy.PlanetById(c.Planet).factory;
-                var r=root.Add("claim",c.Planet,c.Miner,c.Gid,c.SurveyedShaft ? 1 : 0,c.RepairSent ? 1 : 0);
+                var planet=game.galaxy.PlanetById(c.Planet);
+                var f=planet==null ? null : planet.factory;
+                if(f==null) { BlockRecord.Drop("claim factory "+c.Planet+"/"+c.Miner); return; }
+                var r=part.Add("claim",c.Planet,c.Miner,c.Gid,c.SurveyedShaft ? 1 : 0,c.RepairSent ? 1 : 0);
+                if(recorded.Add(c.Planet)) FactoryStock.SaveRemoteParts(f,r);
                 if(c.Fuel!=null) c.Fuel.Save(r);
                 if(c.WindOnly) r.Add("mineWind");
+                if(c.WindMisses>0) r.Add("windRetry",c.WindMisses).T=new[]{c.WindRetry};
+                if(c.Shared) r.Add("shared");
+                if(c.Ring!=null) c.Ring.SaveRing(f,r.Add("ring"));
+                if(c.WarpLane!=null) c.WarpLane.SaveLane(r.Add("warpLane"));
                 if(c.Crowded) r.Add("windBlocked",c.WindAnchor,c.WindCount);
                 if(c.WindReturn) r.Add("windReturn",c.WindAnchor,c.WindCount);
+                int rare=rareMines.FirstOrDefault(x=>x.Value==c).Key;
+                if(rare>0)
+                {
+                    var site=part.Add("warpMine",rare,c.Planet,c.Miner,c.Station,c.Gid);
+                    site.Point("mine",c.MineAt); site.Point("port",c.PortAt);
+                }
                 if(c==iceMine)
                 {
-                    var ice=root.Add("fireMine",c.Planet,c.Miner,c.Station,c.Gid);
+                    var ice=part.Add("fireMine",c.Planet,c.Miner,c.Station,c.Gid);
                     ice.Point("mine",c.MineAt); ice.Point("port",c.PortAt);
                 }
                 var signed=r.Add("signed",new[]{c.Miner,c.Station}.Where(i=>i>0).ToArray());
                 signed.Bytes=FactoryStock.Proof(f,signed.I);
                 foreach(var s in c.Shafts) s.SaveShaft(r.Add("shaft"));
                 foreach(var l in c.Lanes) l.SaveLane(r.Add("lane"));
+            });
+            // Collectors and unfinished stations can precede the first claim.
+            for(int i=0;i<game.factoryCount;i++)
+            {
+                var f=game.factories[i];
+                if(f!=null && f.planet!=null && !recorded.Contains(f.planet.id)) FactoryStock.SaveRemoteParts(f,root);
             }
         }
         internal void LoadClaims(BlockRecord root)
         {
             Balance.Load(root);
+            foreach(var r in root.All("outpostParts").Concat(root.All("claim").SelectMany(c=>c.All("outpostParts"))))
+            {
+                var planet=r.I.Length==1 ? game.galaxy.PlanetById(r.I[0]) : null;
+                if(planet!=null) FactoryStock.LoadRemoteParts(planet.factory,r);
+            }
             foreach(var h in root.All("hub"))
             {
                 Claim c;
@@ -148,6 +180,18 @@ namespace DspLayoutPlanner
                 root.All("claim").Any(r=>r.I.Length>=4 && r.I[0]==ice.I[0] && r.I[1]==ice.I[1]))
                 iceMine=new Claim { Planet=ice.I[0],Miner=ice.I[1],Station=ice.I[2],Gid=ice.I[3],
                     MineAt=ice.Get("mine").Point(),PortAt=ice.Get("port").Point() };
+            foreach(var v in root.All("warpMine"))
+            {
+                if(v.I.Length!=5 || !WarpPlan.Rare(v.I[0]) || v.I[1]<=0 || v.I[2]<=0 ||
+                    v.Get("mine")==null || v.Get("mine").D.Length!=3 || v.Get("port")==null ||
+                    v.Get("port").D.Length!=3) continue;
+                var p=game.galaxy.PlanetById(v.I[1]);
+                var receipt=root.All("claim").FirstOrDefault(r=>r.I.Length>=4 && r.I[0]==v.I[1] && r.I[1]==v.I[2]);
+                if(p==null || p.factory==null || receipt==null || receipt.Get("signed")==null ||
+                    !FactoryStock.ValidProof(p.factory,receipt.Get("signed"))) continue;
+                rareMines[v.I[0]]=new Claim {Planet=v.I[1],Miner=v.I[2],Station=v.I[3],Gid=v.I[4],
+                    MineAt=v.Get("mine").Point(),PortAt=v.Get("port").Point()};
+            }
             foreach(var r in root.All("claim"))
             {
                 if(r.I.Length<4) { BlockRecord.Drop("claim"); continue; }
@@ -166,6 +210,10 @@ namespace DspLayoutPlanner
                 c.SurveyedShaft=r.I[3]!=0;
                 c.RepairSent=r.I.Length>4 && r.I[4]!=0;
                 c.WindOnly=r.Get("mineWind")!=null;
+                var retry=r.Get("windRetry");
+                c.WindMisses=retry!=null && retry.I.Length==1 ? Math.Max(0,Math.Min(4,retry.I[0])) : 0;
+                c.WindRetry=c.WindMisses>0 && retry.T.Length==1 ? Math.Min(GameMain.gameTick+2160000L,retry.T[0]) : 0;
+                c.Shared=r.Get("shared")!=null;
                 var blocked=r.Get("windBlocked");
                 c.Crowded=blocked!=null;
                 if(c.Crowded && blocked.I.Length>=2 && blocked.I[1]>0 && blocked.I[1]<=48)
@@ -176,6 +224,7 @@ namespace DspLayoutPlanner
                 c.Fuel=MineFuel.Read(r.Get("mineFuel"),f);
                 if(r.Get("mineFuel")!=null && c.Fuel==null) c.ForgetFuel();
                 bool changed=!FactoryStock.ValidProof(f,r.Get("signed"));
+                if(!changed && r.Get("signed").I.FirstOrDefault()==c.Miner) FactoryStock.NoteBuilt(f,c.Miner);
                 if(changed) Debug.Log("Remote mine retained planet="+c.Planet+" miner="+c.Miner);
                 if(c.Station==0) continue;
                 // Legacy primaries stored no gid. Only a complete proof can bind those.
@@ -183,6 +232,12 @@ namespace DspLayoutPlanner
                 var station=c.Port(f,gid);
                 if(station==null || gid==0 && changed) { ForgetPort(key,c); continue; }
                 c.Gid=station.gid;
+                if(!changed && r.Get("warpLane")!=null)
+                try { c.WarpLane=ImportLane.LoadLane(f,station,r.Get("warpLane")); }
+                catch(Exception ex) { BlockRecord.Drop("warp lane "+ex.Message); }
+                if(r.Get("ring")!=null)
+                try { c.Ring=RemoteProject.RingPlan.ReadRing(f,station,r.Get("ring")); }
+                catch(Exception ex) { BlockRecord.Drop("ring "+ex.Message); }
                 foreach(var a in r.All("shaft"))
                 try
                 {
@@ -197,6 +252,24 @@ namespace DspLayoutPlanner
                     if(lane!=null) c.Lanes.Add(lane); else BlockRecord.Drop("lane "+c.Gid);
                 }
                 catch(Exception ex) { BlockRecord.Drop("lane "+ex.Message); }
+                if(c.Ring==null && r.Get("ring")!=null)
+                try
+                {
+                    var prefix=r.Get("ring").Get("prefix");
+                    if(station.storage!=null && station.storage.Length>0 && FactoryStock.ValidProof(f,prefix))
+                    {
+                        var cleanup=new RemoteProject.RingPlan {Started=true};
+                        foreach(int id in prefix.I)
+                        {
+                            if(FactoryStock.Foreign(f,id)) continue;
+                            if(f.entityPool[id].protoId==2001) cleanup.Belts.Add(id);
+                            if(f.entityPool[id].protoId==2301) cleanup.Miners.Add(id);
+                        }
+                        cleanup.Clean(f,station,c,station.storage[0].itemId);
+                        if(cleanup.Belts.Count+cleanup.Miners.Count>0) c.Ring=cleanup;
+                    }
+                }
+                catch(Exception ex) { BlockRecord.Drop("dense prefix "+ex.Message); }
             }
         }
 
@@ -405,6 +478,26 @@ namespace DspLayoutPlanner
         // Goods of the own paused work while the companion helps with somebody's plans.
         internal Dictionary<int,int> VisitFloor;
 
+        // A visitor has no bound industry. Keep the inventory guard separate
+        // from Current so that the host factory never becomes the campaign.
+        internal static Companion Visitor;
+        internal static void ForgetIndustry()
+        {
+            PlanetFactory.beforeFactoryKillEntity-=LostWarpTile;
+            active=null;
+            Visitor=null;
+            ReactorFuel.HasRocketOrder=null;
+            ReactorFuel.ProductionClaim=null;
+        }
+        internal static bool Visiting(Player actor)
+        {
+            return Visitor!=null && Visitor.Visiting && actor!=null && actor==Visitor.Body && Visitor.World==GameMain.data;
+        }
+        internal static int Parked(Player actor,int item)
+        {
+            return Visiting(actor) ? Visitor.ParkedCount(item) : Companion.PendingGoods(actor,item);
+        }
+
         internal static int KitHold(int item,int held,int thrusters)
         {
             int limit=item==1205 ? 50 : item==1406 || item==2207 ? 20 :
@@ -416,10 +509,16 @@ namespace DspLayoutPlanner
         {
             int all=actor.package.GetItemCount(item),held=all,floor;
             var industry=Current;
-            if(industry==null || industry.worker!=actor) return held;
+            if(industry==null || industry.worker!=actor) return Math.Max(0,held-Parked(actor,item));
             if(industry.parkedKit!=null && industry.kitFloor.TryGetValue(item,out floor)) held=Math.Max(0,held-floor);
             var blocks=industry.LocalRoutes.Blocks;
-            if(blocks!=null) held-=blocks.ExpeditionReserve(item,held);
+            if(blocks!=null)
+            {
+                held-=blocks.ExpeditionReserve(item,held);
+                int goods=industry.LocalRoutes.PendingRecord==null ? blocks.WishReserve(item) : Companion.PendingGoods(actor,item);
+                held=Math.Max(0,held-blocks.PartReserve(item)-goods);
+            }
+            else if(industry.LocalRoutes.PendingRecord!=null) held=Math.Max(0,held-Companion.PendingGoods(actor,item));
             // BuildVisit took its snapshot after both reservations.
             if(industry.VisitFloor!=null && industry.VisitFloor.TryGetValue(item,out floor))
                 held=Math.Min(held,Math.Max(0,all-floor));
@@ -478,6 +577,17 @@ namespace DspLayoutPlanner
                 catch(Exception ex) { Debug.LogWarning("Remote removal "+id+" "+ex.Message); }
             }
         }
+        // A deliberate dismantle does not open a repair order.
+        private static void LostWarpTile(PlanetFactory f,int id)
+        {
+            try
+            {
+                if(active==null || f==null || f.planet==null || f.gameData!=active.game || id<=0) return;
+                foreach(var c in active.AllClaims)
+                    if(c.Planet==f.planet.id && c.WarpLane!=null) c.WarpLane.LostBelt(id);
+            }
+            catch(Exception ex) { Debug.LogWarning("DSP Layout Planner site search: warp damage "+ex.Message); }
+        }
         private void ForgetRemote(PlanetFactory f,int id)
         {
             int planet=f.planet.id;
@@ -514,7 +624,7 @@ namespace DspLayoutPlanner
         {
             Debug.Log("Remote station removed gid="+c.Gid+" mine="+c.Miner);
             c.Station=c.Gid=0; c.PortAt=Vector3.zero;
-            c.Shafts.Clear(); c.Lanes.Clear(); c.SurveyedShaft=false;
+            c.Shafts.Clear(); c.Lanes.Clear(); c.SurveyedShaft=false; c.Ring=null; c.WarpLane=null;
             c.Mills.Clear(); c.Assembly=null;
             if(LocalRoutes.Blocks!=null) LocalRoutes.Blocks.ForgetImport(key,c);
         }
@@ -523,7 +633,8 @@ namespace DspLayoutPlanner
         {
             int branch=BranchNumber(c);
             Claim first;
-            if(c==iceMine) iceMine=new Claim();
+            if(rareMines.TryGetValue(key,out first) && first==c) rareMines.Remove(key);
+            else if(c==iceMine) iceMine=new Claim();
             else if(branch>0) branches.Remove(branch);
             else if(sites.TryGetValue(key,out first) && first==c)
             {
@@ -577,12 +688,15 @@ namespace DspLayoutPlanner
             internal string Terrain;
             internal int Openings,Unlocks,Slots,Ports,Inventories;
             internal long[] Kit;
+            internal long FogReview;
         }
         private static readonly int[] equipment={2001,2011,2201,2203,2205,2301,2302,2303,2104,5002,1405,1107,1303,1206,2206,2209};
         private Retry Observe(int item)
         {
             var f=worker.factory;
             return new Retry {
+                FogReview=EnemyGround.Active && Scaling ? SitesFor(item).Where(c=>c.FogUntil>GameMain.gameTick)
+                    .Select(c=>c.FogUntil).DefaultIfEmpty().Min() : 0,
                 Terrain=Scaling && (item==1003 || item==1004) ? OreExpedition.ScanEvidence(worker,item) : null,
                 Openings=ConstructionClearance.Reopened(f),Unlocks=game.history.recipeUnlocked.Count,
                 Slots=RemoteProcurement.CargoRoom(worker,item),Ports=game.galacticTransport.stationCursor,
@@ -600,6 +714,7 @@ namespace DspLayoutPlanner
         }
         private static bool StillDeferred(Retry last, Retry now)
         {
+            if(EnemyGround.Active && last.FogReview>0 && GameMain.gameTick>=last.FogReview) return false;
             return now.Terrain==last.Terrain && now.Openings==last.Openings && now.Unlocks==last.Unlocks && now.Ports==last.Ports &&
                 now.Inventories==last.Inventories && now.Slots<=last.Slots &&
                 !now.Kit.Where((count,i)=>count>last.Kit[i]).Any();
@@ -761,13 +876,19 @@ namespace DspLayoutPlanner
         internal sealed class Claim
         {
             internal int Planet, Miner, Station, Gid;
+            internal long FogUntil;
             internal Vector3 MineAt, PortAt;
             internal readonly List<Mill> Mills=new List<Mill>();
             internal Mill Assembly;
             internal readonly List<RemoteMineSite.Shaft> Shafts=new List<RemoteMineSite.Shaft>();
             internal readonly List<ImportLane> Lanes=new List<ImportLane>();
             internal bool SurveyedShaft,RepairSent,WindOnly,Crowded,WindReturn;
+            internal bool Shared;
+            internal RemoteProject.RingPlan Ring;
+            internal ImportLane WarpLane;
             internal int WindAnchor,WindCount;
+            internal int WindMisses;
+            internal long WindRetry;
             internal MineFuel Fuel;
             internal void ForgetFuel()
             {
@@ -810,6 +931,10 @@ namespace DspLayoutPlanner
                 if(!station)
                 {
                     var sys=f.factorySystem;
+                    if(e.id==id && e.protoId==2306 && f.planet.waterItemId==1116 && (e.pos-MineAt).sqrMagnitude<.01f)
+                        return sys!=null && sys.minerPool!=null && e.minerId>0 && e.minerId<sys.minerCursor &&
+                            e.minerId<sys.minerPool.Length && sys.minerPool[e.minerId].id==e.minerId &&
+                            sys.minerPool[e.minerId].entityId==id && sys.minerPool[e.minerId].type==EMinerType.Water;
                     if(sys==null || sys.minerPool==null || e.minerId<=0 || e.minerId>=sys.minerCursor ||
                         e.minerId>=sys.minerPool.Length || sys.minerPool[e.minerId].id!=e.minerId ||
                         sys.minerPool[e.minerId].entityId!=id || sys.minerPool[e.minerId].type!=EMinerType.Vein) return false;
@@ -829,6 +954,11 @@ namespace DspLayoutPlanner
         {
             Claim site;
             if(item==1011) return iceMine;
+            if(WarpPlan.Rare(item))
+            {
+                if(!rareMines.TryGetValue(item,out site)) rareMines.Add(item,site=new Claim());
+                return site;
+            }
             if (!sites.TryGetValue(item,out site)) sites.Add(item,site=new Claim());
             return site;
         }
@@ -1027,7 +1157,7 @@ namespace DspLayoutPlanner
         {
             get
             {
-                var all=sites.Concat(branches.Values);
+                var all=sites.Concat(branches.Values).Concat(rareMines.Where(x=>x.Value.Miner>0));
                 return iceMine.Miner==0 ? all : all.Concat(new[]{new KeyValuePair<int,Claim>(1011,iceMine)});
             }
         }
@@ -1101,7 +1231,7 @@ namespace DspLayoutPlanner
             int product=hub.storage[1].itemId;
             // Additional raw lanes use only the input mask. They grant
             // no output rights, smelter slots, reservations or production.
-            if (product==0 && !outlets && ore>=1001 && ore<=1004)
+            if (product==0 && !outlets && (ore>=1001 && ore<=1004 || ore==1011))
             {
                 var raw=FindStation(ImportOrder.ClaimKey(ore),hub);
                 if (raw!=null && raw.Mills.Count==0 && raw.Assembly==null)
@@ -1125,7 +1255,8 @@ namespace DspLayoutPlanner
                site.Station!=hub.entityId || site.Mills.Count==0 || hub.slots==null) return 0;
             var world=game.galaxy.PlanetById(site.Planet);
             if(world==null || !site.Matches(world.factory,true)) return 0;
-            int mask=0;
+            int mask=outlets ? 0 : site.Shafts.Aggregate(0,(bits,line)=>bits|line.Mask(hub,ore)) |
+                site.Lanes.Aggregate(0,(bits,line)=>bits|line.Mask(hub,ore));
             foreach(var line in site.Mills)
             {
                 if(line.Inlet>=hub.slots.Length || !line.Processes(world.factory,product)) continue;
@@ -1329,6 +1460,14 @@ namespace DspLayoutPlanner
                 int id=lane.PaidMiner(s,ore);
                 if(id>0) yield return id;
             }
+        }
+        internal static IEnumerable<int> MineConsumers(PlanetFactory f,Claim c,StationComponent dock,int ore)
+        {
+            foreach(int id in PaidMiners(f,c,dock,ore)) yield return id;
+            if((ore!=1003 && ore!=1004) || dock.storage.Length<2 || dock.storage[1].itemId!=ore+102 ||
+                dock.storage[1].remoteLogic!=ELogisticStorage.Supply || c.Assembly!=null) yield break;
+            foreach(var m in c.Mills)
+                if(m.Processes(f,ore+102) && !FactoryStock.Foreign(f,m.Entity)) yield return m.Entity;
         }
         internal static bool Supplying(PlanetFactory f,Claim c,int ore)
         {
@@ -1661,6 +1800,8 @@ namespace DspLayoutPlanner
             return site;
         }
 
+        internal readonly FlightReturn Turnback=new FlightReturn();
+
         internal static RemoteIndustry Current
         {
             get
@@ -1677,6 +1818,7 @@ namespace DspLayoutPlanner
             game = world;
             claimWorld=new WeakReference(world);
             worker = body;
+            if(active==null) PlanetFactory.beforeFactoryKillEntity+=LostWarpTile;
             active = this;
             if(LocalRoutes.PendingRecord!=null) Balance.Load(LocalRoutes.PendingRecord);
             Balance.Bind(body.planetData);
@@ -1696,7 +1838,12 @@ namespace DspLayoutPlanner
             ReactorFuel.ProductionClaim=(who,id)=>{
                 var buyer=LocalRoutes.Blocks==null ? null : LocalRoutes.Blocks.Buyer;
                 int due=Math.Max(MatrixBuffers.FuelReserve(who,id),buyer==null ? 0 : buyer.CraftFuel(id));
-                return id==1802 && who==worker && LocalRoutes.Blocks!=null ? Math.Max(due,LocalRoutes.Blocks.TripRods) : due;
+                if(who==worker && LocalRoutes.Blocks!=null)
+                {
+                    if(id==1802) due=Math.Max(due,LocalRoutes.Blocks.TripRods);
+                    due+=LocalRoutes.Blocks.WishReserve(id);
+                }
+                return due;
             };
         }
 
@@ -1726,7 +1873,11 @@ namespace DspLayoutPlanner
         internal static void Process(Player body)
         {
             var owner=active;
-            if(owner!=null && owner.worker==body && !GameMain.isPaused) owner.Balance.Poll(owner.game);
+            if(owner!=null && owner.worker==body && !GameMain.isPaused)
+            {
+                owner.Balance.Poll(owner.game);
+                owner.Stars.Poll(owner,body);
+            }
             if (owner==null || owner.request==null || body==null || body!=owner.worker || !body.isAlive ||
                 owner.game!=GameMain.data || owner.game.mainPlayer==body || GameMain.isPaused) return;
             var project=owner.request;
@@ -1761,6 +1912,7 @@ namespace DspLayoutPlanner
                     throw new ProductionSiteUnavailable("물류 기지 부지를 다시 확인합니다.");
                 if(job==null)
                 {
+                    if(MuzzleClearance.WaitForGround(f)) return;
                     long allowed=SearchBudget.Ticks(2),start=System.Diagnostics.Stopwatch.GetTimestamp();
                     if(allowed<=0) return;
                     for(int i=0;survey.MoveNext();i++)
@@ -2463,6 +2615,7 @@ namespace DspLayoutPlanner
             int key=RemoteSmelter.SiteKey(primary!=0?primary:item);
             Claim first;
             if(key==1011 && iceMine.Miner>0) yield return iceMine;
+            if(rareMines.TryGetValue(key,out first) && first.Miner>0) yield return first;
             if(sites.TryGetValue(key,out first) && first.Miner>0) yield return first;
             foreach(var pair in branches.Values) if(pair.Key==key) yield return pair.Value;
         }
@@ -2512,7 +2665,7 @@ namespace DspLayoutPlanner
                     var basic=new Claim {Planet=c.Planet,Miner=c.Miner,MineAt=c.MineAt,
                         Station=c.Station,Gid=c.Gid,PortAt=c.PortAt};
                     int branch=BranchNumber(c);
-                    if(c==iceMine) continue;
+                    if(c==iceMine || WarpPlan.Rare(pair.Key)) continue;
                     if(branch==0) clean.sites[pair.Key]=basic;
                     else clean.branches[branch]=new KeyValuePair<int,Claim>(pair.Key,basic);
                 }
@@ -2656,7 +2809,7 @@ namespace DspLayoutPlanner
                 if(tubeBank!=null || !GameMain.history.TechUnlocked(1416)) return;
                 int slot=Array.FindIndex(dock.storage,s=>s.itemId==0 && s.count==0 && s.localOrder==0 && s.remoteOrder==0);
                 if(slot<0) return;
-                f.transport.SetStationStorage(dock.id,slot,1124,64,ELogisticStorage.Demand,ELogisticStorage.None,actor);
+                f.transport.SetStationStorage(dock.id,slot,1124,100,ELogisticStorage.Demand,ELogisticStorage.None,actor);
                 tubeBank=dock; RememberSettings(dock);
             }
             private int TubeStock()
@@ -2667,7 +2820,8 @@ namespace DspLayoutPlanner
             }
             private double FusionBurn()
             {
-                if(!PlayerStock.Grown(f)) return fusionRows.Count*RowBurn();
+                // B409: the last three orders fitted 6, 4 and 4 plants.
+                // Bill only signed plants, as in the mature grid.
                 return fusionRows.Sum(h=>hardware.ContainsKey(h.id) ? hardware[h.id].Count(id=>id>0 && id<f.entityCursor &&
                     f.entityPool[id].protoId==2211 && Marked(id)) : 0)*RowBurn()/8;
             }
@@ -2682,6 +2836,7 @@ namespace DspLayoutPlanner
                 SurfacePower.BindFusion(f,dock,fusionEntities);
                 fusionRows.Add(dock);
                 lastFusion=GameMain.gameTick;
+                marginAt=0;
                 ReleaseRods("commissioned");
                 // With this many rods both the new plants and the rockets are served.
                 plantsFirst=Available(1802)<32+(int)Math.Ceiling(2*FusionBurn())+RocketAppetite();
@@ -2817,6 +2972,14 @@ namespace DspLayoutPlanner
                 string choice=project;
                 project=null;
                 rodInput=0;
+                if(EnemyGround.FogReason(reason))
+                {
+                    retryStation[choice]=GameMain.gameTick+10800;
+                    heldStation.Remove(choice);
+                    stationKind=null;
+                    Log("fog power deferred key="+choice+" until="+retryStation[choice]);
+                    return;
+                }
                 if(reason!=null && (reason=="controller closed" || reason=="bag" || reason=="already supplied" ||
                     reason=="slot changed" || reason=="tower removed" || reason=="crewed" ||
                     reason=="replan stalled link" || reason=="waiting for parts" || SurveyReplan(reason) ||
@@ -2906,7 +3069,19 @@ namespace DspLayoutPlanner
                 warming=null; warmingIds=null;
                 return false;
             }
+            private T QuoteParts<T>(string key,Func<T> quote)
+            {
+                string prior=quoteRow;
+                quoteRow=key;
+                try { return quote(); }
+                finally { quoteRow=prior; }
+            }
             private bool PlantKit(int id)
+            {
+                if(heldParts.Count==0) return CheckPlantKit(id);
+                return QuoteParts(id==2211 ? "Fusion" : HeatKey(),()=>CheckPlantKit(id));
+            }
+            private bool CheckPlantKit(int id)
             {
                 var h=GameMain.history;
                 if(!h.ItemUnlocked(id)) return false;
@@ -3283,7 +3458,7 @@ namespace DspLayoutPlanner
                     if(cold) return SupplyFusion(need,true,stock);
                     bool kit=PlantKit(2211);
                     if(kit && plantRounds>0) { plantRounds=0; rodUntil=0; }
-                    var missing=kit || plantRounds>=6 ? null : PlantParts(2211);
+                    var missing=kit || plantRounds>=6 ? null : QuoteParts("Fusion",()=>PlantParts(2211));
                     if(!kit && (missing==null || missing.Count==0))
                     {
                         plantRounds=0;
@@ -3367,9 +3542,30 @@ namespace DspLayoutPlanner
                 }
                 return false;
             }
+            // Quote the same district in the rod and collider plans. Leave
+            // time for its fuel lines before the next 48 MW launch order.
+            private bool ExpandFusion(long spare,double burn)
+            {
+                if(fusionRows.Count==0) return true;
+                if(GameMain.gameTick-lastFusion<10800) return false;
+                if(PlayerStock.SharedHome(f)) return spare<900000L && burn<(GasIdle ? 5 : 3)*RowBurn();
+                if(spare>=1800000L || !feeds.Contains(6005) || burn>=9*RowBurn()) return false;
+                if(burn<3*RowBurn()) return true;
+                return FuelMinutes()>=8 && !IceDeficit &&
+                    Gas>=20*(burn+RowBurn())+130*(installed.Contains("Rocket") ? 6 : 3);
+            }
+            private double DistrictRods()
+            {
+                if(!feeds.Contains(6005) && !PlayerStock.SharedHome(f)) return 0;
+                return !PlayerStock.SharedHome(f) && installed.Contains("Rocket") && fusionRows.Count>=3 &&
+                    RocketsDue()>0 ? Math.Max(48,RocketRods()) : RocketRods();
+            }
             private bool PlanFusion()
             {
-                if(!feeds.Contains(6005) && !ColdFusion()) return false;
+                bool early=!feeds.Contains(6005);
+                if(early && !ColdFusion() && (fusionRows.Count>0 || PlayerStock.SharedHome(f) ||
+                    !GameMain.history.TechUnlocked(1416) || !feeds.Contains(1121) ||
+                    !Produced("Frame") || !Produced("Ring") || imports.GasSupply<=0)) return false;
                 long now=GameMain.gameTick;
                 long spare=LaunchMargin(now);
                 if(holdUntil>0 && !Ignition)
@@ -3388,9 +3584,18 @@ namespace DspLayoutPlanner
                             .Sum(t=>(long)RemoteOreStation.Unreserved(t)));
                     bool fuel=feeds.Contains(1802);
                     double burn=FusionBurn();
-                    bool expand=first || urgent && now-lastFusion>=10800 && burn<(GasIdle ? 5 : 3)*RowBurn();
+                    bool expand=ExpandFusion(spare,burn);
                     double after=burn+(expand ? RowBurn() : 0);
-                    double need=after+RocketRods(),rate=Supply(1802);
+                    double need=after+DistrictRods(),rate=Supply(1802);
+                    if(expand && !first && !PlayerStock.SharedHome(f))
+                    {
+                        // Recipe 41 yields two rods per ring and alloy. Keep
+                        // a second outlet ready before station kits compete.
+                        if(Supply(1205)+.01<need/2+20 && !hungry.ContainsKey("Ring") && OrderAllowed("Ring"))
+                            return PowerRow("Ring",103,2);
+                        if(Supply(1107)+.01<need/2+24 && !hungry.ContainsKey("Alloy") && OrderAllowed("Alloy"))
+                            return PowerRow("Alloy",66,3);
+                    }
                     bool shortRods=!fuel || rate+.01<need;
                     bool addRod=shortRods && OrderAllowed("Rod") && (!fuel ||
                         (expand && !first || RodRoom()) &&
@@ -3399,19 +3604,19 @@ namespace DspLayoutPlanner
                     double liveD=Supply(1121)-blockedRates.At(1121);
                     bool convert=addRod && feeds.Contains(1121) && (d>=240 || liveD>used.At(1121) ||
                         liveD>0 && (!fuel || d>=60 || PowerBlocked("Deuterium")));
-                    // Grow conversion first when D is on hand, even with
-                    // ample power. Book its 450/min before adding a district.
+                    // Start making rods on buffered D, then check conversion
+                    // at the planned burn before adding another district.
                     if(convert)
                     {
                         Log("fusion rod request rows="+fusionRows.Count+" rods="+rods+" D="+d+" Dpm="+liveD+
-                            "/"+(used.At(1121)+450)+" supply="+rate+"/"+need+" spareMW="+spare*.00006);
+                            "/"+(used.At(1121)+(early && first && !fuel ? 225 : 450))+" supply="+rate+"/"+need+" spareMW="+spare*.00006);
                         // The next district burns more than the rows make now.
                         // A full rod box says nothing about that.
                         growRods=expand && !first;
-                        try { return PowerRow("Rod",41,2,41,2); }
+                        try { return early && first && !fuel ? PowerRow("Rod",41,2) : PowerRow("Rod",41,2,41,2); }
                         finally { growRods=false; }
                     }
-                    if((!first || !fuel || rods<32 && d<240) && (addRod || fuel && (urgent || fusionRows.Count>0)) &&
+                    if((!first || !fuel || rods<32 && d<240) && (addRod || fuel && (urgent || expand || fusionRows.Count>0)) &&
                         FusionDeuteriumDue()) return PowerRow("Deuterium",40,2);
                     // Independent of the buffered rods, the next district
                     // must have a sustainable D route after strange matter.
@@ -3420,7 +3625,7 @@ namespace DspLayoutPlanner
                     {
                         long alloy=KitStock(1107)+imports.AlloyReserve(),rings=KitStock(1205),tubes=KitStock(1124)+TubeStock();
                         bool kit=alloy>=116 && rings>=100 && tubes>=64 && KitStock(1303)>=52 && KitStock(Planetary)>=1;
-                        int ignition=first ? 32 : 32+(int)Math.Ceiling(2*burn);
+                        int ignition=(PlayerStock.SharedHome(f) ? 32 : 80)+(int)Math.Ceiling(2*burn);
                         bool ready=kit && rods>=ignition && rate-blockedRates.At(1802)+.01>=need &&
                             OrderAllowed("Fusion");
                         // With this many rods the new plants light up while the rockets go on drawing.
@@ -3429,6 +3634,10 @@ namespace DspLayoutPlanner
                         bool gather=now>=holdAgain && feeds.Contains(1124) && feeds.Contains(1303) &&
                             (kits!=null || Available(Planetary)>0) &&
                             (first || rods<ignition && alloy>=116 && rings>=100 && tubes>=64);
+                        // HoldIgnition can close the rod line at 32. Let the
+                        // first line fill before reserving the rest of the kit.
+                        if(first && rods>=32 && rods<ignition && Ignition) ReleaseRods("priming");
+                        if(first && rods>=32 && rods<ignition) gather=false;
                         if(plenty) ReleaseRods("stock");
                         else if((SwitchAllowed("Launch inlet") || ready && !PausedJob("Launch inlet")) &&
                             (ready || Ignition || gather))
@@ -3441,11 +3650,12 @@ namespace DspLayoutPlanner
                             Log("fusion request spareMW="+(spare*.00006).ToString("0.0")+" rods="+rods+
                                 " rows="+fusionRows.Count+" tubes="+tubes+" alloy="+alloy+" rings="+rings+
                                 " need="+need+" supply="+rate+" burnAfter="+after+" ignition="+ignition+
-                                " Dpm="+liveD+"/"+dNeed);
+                                " Dpm="+liveD+"/"+dNeed+" early="+early+" gasPM="+Math.Round(Gas));
                             return PowerRow("Fusion",0,8);
                         }
                     }
                 }
+                if(!first && now-lastFusion<7200 && !PlayerStock.SharedHome(f) && GridRatio(powerMain)>=.9999) return false;
                 if((spare<300000L || spare<500000L && powerWait.Contains("Deuterium") || ColdRelief()) && (WindSpent || ColdFusion()) &&
                     h.ItemUnlocked(2204) && Available(1120)>=3500 &&
                     (!DryInput(1120) || imports.LandingStock>=3500))
@@ -3483,7 +3693,24 @@ namespace DspLayoutPlanner
             // This is part of the block queue. Only Turn can start work, so
             // home construction and paid remote work are mutually exclusive.
             internal int ExpeditionReserve(int item,int held) { return imports.Kept(item,held); }
+            internal bool DiamondBerth(StationComponent h) { return imports.DiamondBerth(h); }
+            internal void RecordDiamond(int planet,RemoteSmelter.DiamondRow row) { imports.RecordDiamond(planet,row); }
+            internal void RefuseDiamond(int planet,string reason) { imports.RefuseDiamond(planet,reason); }
+            internal void DelayMill(int gid) { imports.DelayMill(gid); }
+            internal void LandDiamond(StationComponent h,StationComponent remote,RemoteSmelter.DiamondRow row)
+            {
+                imports.LandDiamond(h,remote,row);
+            }
+            internal bool BarBuyer(int item,StationComponent remote)
+            {
+                return imports.CanReceiveBars(item,remote);
+            }
+            internal void OpenBarBuyer(int item) { imports.OpenBarSlot(item); }
             internal bool IndependentMine { get { return imports.Independent; } }
+            internal double SharedMineNeed(int ore) { return imports.SharedNeed(ore); }
+            internal bool ScarceMine(int ore) { return imports.FiniteBank(ore); }
+            internal double RingNeed(int ore) { return imports.DenseNeed(ore); }
+            internal void RingMiss(ImportOrder order,string reason) { imports.DenseMiss(order,reason); }
             internal bool LandingKit { get { return name=="Landing" && imports.YoungLanding; } }
             private sealed class ImportScale
             {
@@ -3517,6 +3744,7 @@ namespace DspLayoutPlanner
                     internal bool LimitTold;
                     internal readonly Queue<KeyValuePair<long,long>> Past=new Queue<KeyValuePair<long,long>>();
                     internal string Reason;
+                    internal Dictionary<int,int> MineKit;
                     internal Shortage(int item) { Item=item; }
                 }
                 private readonly Shortage[] shortages={new Shortage(1004),new Shortage(1003),new Shortage(1120)};
@@ -4128,7 +4356,7 @@ namespace DspLayoutPlanner
                 private int LandingSize(int item)
                 {
                     return (item>=1001 && item<=1004 || item==1120) && PlayerStock.Grown(b.f) ?
-                        Math.Min(10000,Math.Max(5000,15*GameMain.history.logisticShipCarries)) : 5000;
+                        ImportStationPower.SlotLimit(Math.Min(10000,Math.Max(5000,15*GameMain.history.logisticShipCarries))) : 5000;
                 }
                 private bool sizedLandings;
                 private void SizeLandings()
@@ -4231,7 +4459,7 @@ namespace DspLayoutPlanner
                         {
                             if(s.localLogic!=ELogisticStorage.Supply)
                             {
-                                b.f.transport.SetStationStorage(h.id,i,targetItem,s.max,ELogisticStorage.Supply,s.remoteLogic,b.actor);
+                                b.f.transport.SetStationStorage(h.id,i,targetItem,ImportStationPower.SlotLimit(s.max),ELogisticStorage.Supply,s.remoteLogic,b.actor);
                                 b.RememberSettings(h); FactoryStock.Changed(b.f);
                             }
                             q.Gid=h.gid; q.Slot=i; q.Old=targetItem; q.Drain=now;
@@ -4271,7 +4499,7 @@ namespace DspLayoutPlanner
                         {
                             if(RespectSlot(q) || Ports().Any(x=>DemandSlot(x,q.Item)>=0)) continue;
                             ResetQuote(q); quotingLanding=q;
-                            try { if(AnotherAttempt(q) && Replace(q)) return true; }
+                            try { if(AnotherAttempt(q) && b.QuoteParts("Landing",()=>Replace(q))) return true; }
                             finally { quotingLanding=null; ResetQuote(q); }
                         }
                         else if(q.Moved && Ours(q.Port) && Ships(q.Port)==0 && DemandSlot(q.Port,q.Item)>=0)
@@ -4283,7 +4511,7 @@ namespace DspLayoutPlanner
                             if(!Serviced(b.f,q.Port) || !b.OrderAllowed("ImportShips"))
                             { Delay(q,"화물선 또는 기지 전력 대기"); continue; }
                             if(q.Item!=1120 && PlayerStock.Grown(b.f)) active=q;
-                            if(!ExpeditionBill(1,0,true))
+                            if(!b.QuoteParts("ImportShips",()=>ExpeditionBill(1,0,true)))
                             {
                                 active=null;
                                 Delay(q,PlayerStock.Grown(b.f) && q.Reason!=null ? q.Reason : "화물선 또는 기지 전력 대기"); continue;
@@ -4306,7 +4534,7 @@ namespace DspLayoutPlanner
                     {
                         active=shortages[0];
                         ResetQuote(active);
-                        try { ExpeditionBill(quoteShips,quoteTowers,true); }
+                        try { b.QuoteParts("MineFleet",()=>ExpeditionBill(quoteShips,quoteTowers,true)); }
                         finally { ResetQuote(active); active=null; }
                         if(expeditionOre==0)
                         {
@@ -4314,6 +4542,12 @@ namespace DspLayoutPlanner
                             Log("lifeline reprice cancelled reason="+(shortages[0].Reason ?? "stock"));
                             return false;
                         }
+                    }
+                    if(EnemyGround.Active && CompanionConstruction.Recent(b.f))
+                    {
+                        fetchAfter=now+600;
+                        Log("fog courier held tries="+fetchTries+" until="+fetchAfter);
+                        return false;
                     }
                     int n=Math.Min(expeditionOre>0 ? expeditionOre : 800,RemoteProcurement.CargoRoom(b.actor,1004,2));
                     fetchAfter=now+(36000L<<Math.Min(3,fetchTries));
@@ -4347,6 +4581,16 @@ namespace DspLayoutPlanner
                         throw new ProductionSiteUnavailable("titanium courier timeout");
                     try { courier.Tick(); }
                     catch(LocalSupplyNeeded e) { throw new ProductionSiteUnavailable(e.Message); }
+                    catch(ProductionSiteUnavailable e)
+                    {
+                        if(!EnemyGround.FogReason(e.Message) || courier.Departed) throw;
+                        fetchTries=Math.Max(0,fetchTries-1);
+                        fetchAfter=GameMain.gameTick+10800;
+                        courier.Dispose(); courier=null;
+                        Log("fog courier deferred tries="+fetchTries+" until="+fetchAfter);
+                        b.End("fog site paused");
+                        return true;
+                    }
                     if(!fetchTold && courier.Departed)
                     {
                         Log("lifeline trip start item=1004 n="+courier.LoadTarget);
@@ -4505,7 +4749,8 @@ namespace DspLayoutPlanner
                         if(carrier!=null) TrackCollector(q,GameMain.gameTick);
                         else { q.OreSamples=null; q.Retry=GameMain.gameTick+(PlayerStock.Grown(b.f) ? 3600 : 36000); }
                     }
-                    else if((trip!=null && trip.Left>0 || carrier!=null && carrier.Left>0) && ++q.Failures>=3)
+                    else if((trip!=null && trip.Left>0 || carrier!=null && carrier.Left>0 ||
+                        q.Item==1120 && b.name=="GasFleet" && gasTarget>0 && PlayerStock.Grown(b.f)) && ++q.Failures>=3)
                     {
                         q.Stopped=GameMain.gameTick+1296000;
                         WaitFor(q,"원정 중단 · 공급 변화 대기");
@@ -4514,8 +4759,12 @@ namespace DspLayoutPlanner
                     else
                     {
                         Dictionary<int,int> missing;
-                        if(q.Reason==null && b.name=="MineFleet" && b.kitNeeds.TryGetValue(b.name,out missing) && missing.Count>0)
-                            q.Reason="원정 자재 · "+LayoutPlanner.ItemName(missing.Keys.First())+" 부족";
+                        if(b.name=="MineFleet" && b.kitNeeds.TryGetValue(b.name,out missing) && missing.Count>0 &&
+                            missing!=shortages[0].MineKit && missing!=shortages[1].MineKit)
+                        {
+                            if(q.Reason==null) q.Reason="원정 자재 · "+LayoutPlanner.ItemName(missing.Keys.First())+" 부족";
+                            if(q.Item!=1120 && KitReason(q)) MineRequest(q,missing);
+                        }
                         WaitFor(q,q.Reason ?? "원정 준비 재시도 대기");
                     }
                 }
@@ -4554,7 +4803,7 @@ namespace DspLayoutPlanner
                         int i=OreSlot(id);
                         if(i<0) i=FreeSlot(h);
                         if(i<0) continue;
-                        b.f.transport.SetStationStorage(h.id,i,id,Math.Max(LandingSize(id),h.storage[i].max),
+                        b.f.transport.SetStationStorage(h.id,i,id,ImportStationPower.SlotLimit(Math.Max(LandingSize(id),h.storage[i].max)),
                             ELogisticStorage.Supply,ELogisticStorage.Demand,b.actor);
                         b.RememberSettings(h);
                         var q=shortages.First(x=>x.Item==id);
@@ -4570,6 +4819,12 @@ namespace DspLayoutPlanner
                     if(q!=null && q.Item!=1120 && q.Moved && Ours(q.Port) && DemandSlot(q.Port,q.Item)>=0)
                         return q.Port;
                     return b.hub;
+                }
+                // A dense plan may leave without a shortage. Its ships belong to the tower that takes the ore.
+                private StationComponent TripPort(IList<ImportOrder> jobs)
+                {
+                    if(jobs[0].World.star!=b.f.planet.star) return WarpPort(jobs[0].Ore);
+                    return OrePort(active ?? (jobs[0].Dense>0 ? shortages.FirstOrDefault(q=>q.Item==jobs[0].Ore) : null));
                 }
                 private bool Inlet(int item)
                 {
@@ -4640,11 +4895,15 @@ namespace DspLayoutPlanner
                             b.made[q.Item]=0;
                     }
                 }
+                internal bool OreReceived(int bar)
+                {
+                    return bar==1105 ? shortages[1].Received : bar==1106 && shortages[0].Received;
+                }
                 private int SmeltingNeed(Need walk,Shortage q)
                 {
                     int ore=q.Item,bar=ore+102;
                     if(!q.Received || !Inlet(ore) || q.Last<=0 && Landed(ore)<=0 ||
-                        q.Early==0 && (!walk.Seen.Contains(bar) || b.Served(bar,1)) ||
+                        q.Early==0 && walk.Force!=bar && (!walk.Seen.Contains(bar) || b.Served(bar,1)) ||
                         !GameMain.history.RecipeUnlocked(ore==1003 ? 59 : 65)) return 0;
                     // RegisterProducer charges the actual layout before another walk can start.
                     double drawn=b.used.At(ore),spare=Landed(ore)-drawn;
@@ -4681,6 +4940,16 @@ namespace DspLayoutPlanner
                     try { return RowReady(key); }
                     finally { quotingSmelter=false; stockQuote.Clear(); }
                 }
+                private bool RequestedBar(Need walk,Block row)
+                {
+                    return walk.Force==1105 && row.East==59 || walk.Force==1106 && (row.East==65 || row.West==65);
+                }
+                private bool SmeltingInputs(Need walk,Block row)
+                {
+                    if(!RequestedBar(walk,row)) return b.RowReady(row);
+                    foreach(var p in b.Buyers(row)) if(!b.Served(p.Key,p.Value)) return false;
+                    return true;
+                }
                 internal void LandedSmelter(Need walk)
                 {
                     if(walk.Pending || b.f==null || b.f.transport==null || GameMain.history==null || !b.Standing(b.hub)) return;
@@ -4701,7 +4970,7 @@ namespace DspLayoutPlanner
                     {
                         key=NextSmelter();
                         // The ingot that is worse covered goes first, not the ore that lies in a bigger heap.
-                        if(key!=null && pair) { if(Share(1105)<=Share(1106)) ti=0; else si=0; }
+                        if(key!=null && pair) { if(walk.Force==1105 || walk.Force!=1106 && Share(1105)<=Share(1106)) ti=0; else si=0; }
                     }
                     if(key==null && MoreSmelters.All(k=>b.installed.Contains(k)))
                     {
@@ -4713,19 +4982,20 @@ namespace DspLayoutPlanner
                     }
                     if(key==null) return;
                     var row=si==0 ? new Block(key,65,ti) : new Block(key,59,si,ti==0 ? 0 : 65,ti);
-                    if(!b.RowReady(row))
+                    if(!SmeltingInputs(walk,row))
                     {
                         // One ore may be short or still settling. The other one need not wait for
                         // it, and the order that the walk found stays when neither is ready.
                         key=pair ? NextSmelter() : null;
                         if(key==null) return;
                         var bars=new[]{new Block(key,59,silicon),new Block(key,65,titanium)};
-                        row=(Share(1105)<=Share(1106) ? bars : bars.Reverse()).FirstOrDefault(r=>b.RowReady(r));
+                        row=(walk.Force==1105 || walk.Force!=1106 && Share(1105)<=Share(1106) ? bars : bars.Reverse()).FirstOrDefault(r=>SmeltingInputs(walk,r));
                         if(row==null) return;
                         si=row.East==59 ? silicon : 0; ti=row.East==65 ? titanium : 0;
                     }
                     walk.Ends=null;
                     walk.Order=row;
+                    if(RequestedBar(walk,row)) walk.Direct=row;
                     Note("landed smelter key="+key+" silicon="+si+" titanium="+ti+
                         " landedPM="+Landed(1003)+"/"+Landed(1004)+" usedPM="+b.used.At(1003)+"/"+b.used.At(1004));
                 }
@@ -4763,6 +5033,7 @@ namespace DspLayoutPlanner
                     long now=GameMain.gameTick;
                     if(active!=null) FinishShortage(); // A saved order may have been discarded on load.
                     if(RepairDue()) return true;
+                    if(b.ImportStands && (ResumeRing(1003) || ResumeRing(1004) || ResumeRing(1001) || ResumeRing(1002) || EarlyRing())) return true;
                     LandedSupply();
                     int first=b.installed.Contains("Rocket") ? 2 : 0;
                     for(int i=0;i<shortages.Length;i++)
@@ -4770,14 +5041,17 @@ namespace DspLayoutPlanner
                         var q=shortages[(first+i)%shortages.Length];
                         if(q.Item==1120)
                         {
+                            if(RackWaiting) continue;
                             long since;
                             q.Since=b.DryInput(1120) && b.lowSince.TryGetValue(1120,out since) ? since : 0;
                         }
                         else if(q.Since>0 && !b.DryInput(q.Item) && b.Served(q.Item,1)) q.Since=0;
                         long start=Since(q);
-                        if(start==0)
+                        bool forecast=q.Item==1120 && (start==0 || now-start<36000) && GasForecast()>0;
+                        if(start==0 && !forecast)
                         {
                             if(q.Item==1004 && q.Lost==0) ReleaseOre(now);
+                            if(q.MineKit!=null) MineRequest(q,null);
                             ClearShortage(q,now); continue;
                         }
                         q.ClearSince=0;
@@ -4785,7 +5059,7 @@ namespace DspLayoutPlanner
                         if(q.Reason!=null && q.Retry>now+36000) q.Retry=now+36000;
                         // The player's own line may only be slow. It gets half an hour, not for ever.
                         bool steady=q.Item!=1120 && q.Supplied && q.Early==0;
-                        if(now-start<(steady ? 108000 : 36000) || now<q.Retry) continue;
+                        if(now<q.Retry || !forecast && now-start<(steady ? 108000 : 36000)) continue;
                         if(q.Failures>=3)
                         {
                             if(q.Stopped==0) q.Stopped=now+1296000;
@@ -4807,14 +5081,17 @@ namespace DspLayoutPlanner
                         if(q.Item==1120 ? DryGas(q) : DryOre(q))
                         {
                             q.Reason=null;
-                            if(q.Item!=1120 && q.Early!=0) Note(StockLog(q)+" order="+b.name);
+                            if(forecast) Note("gas forecast order="+b.name+" dryTicks="+(start==0 ? 0 : now-start)+
+                                " rowsPM="+b.used.At(1120)+" launchPM="+b.launchDuty.At(1120)+" landedPM="+landedHydrogen);
+                            else if(q.Item!=1120 && q.Early!=0) Note(StockLog(q)+" order="+b.name);
                             else Note("shortage item="+q.Item+" dryTicks="+(now-start)+" order="+b.name);
                             return true;
                         }
                         active=null;
                         ResetQuote(q);
                     }
-                    if(!shortages.Any(q=>q.Reason=="화물선 재료 대기")) b.kitNeeds.Remove("ImportShips");
+                    if(!shortages.Any(q=>Since(q)!=0 && (q.Reason=="화물선 재료 대기" || KitReason(q))) && b.kitNeeds.Remove("ImportShips"))
+                        Note("fleet kit cleared no open ship shortage");
                     return false;
                 }
                 private bool ModeChanged(int ore)
@@ -4918,6 +5195,10 @@ namespace DspLayoutPlanner
                 }
                 private bool SecondOre(Shortage q,StationComponent h)
                 {
+                    return b.QuoteParts("Landing",()=>CheckSecondOre(q,h));
+                }
+                private bool CheckSecondOre(Shortage q,StationComponent h)
+                {
                     string hold=LandingHold();
                     if(hold!=null) return WaitFor(q,hold);
                     if(ChangedLanding(q.Item)) return WaitFor(q,q.Item==1120 ? "수소 수입 칸 설정 변경" : SlotChanged);
@@ -4951,6 +5232,30 @@ namespace DspLayoutPlanner
                 {
                     get { return moving!=null && moving==active ? Math.Max(1,Math.Min(10,RowShips)) : 1; }
                 }
+                private static bool KitReason(Shortage q)
+                {
+                    return q.Reason!=null && q.Reason.StartsWith("원정 자재",StringComparison.Ordinal);
+                }
+                private void MineRequest(Shortage q,Dictionary<int,int> parts)
+                {
+                    var other=q==shortages[0] ? shortages[1] : shortages[0];
+                    var keep=Since(other)==0 ? null : other.MineKit;
+                    q.MineKit=parts;
+                    if(parts==null && keep==null) b.kitNeeds.Remove("MineFleet");
+                    else if(parts==null || keep==null) b.kitNeeds["MineFleet"]=parts ?? keep;
+                    else
+                    {
+                        // These are stock targets for alternative trips, not two purchases.
+                        var both=new Dictionary<int,int>(keep);
+                        foreach(var p in parts)
+                        {
+                            int held;
+                            if(!both.TryGetValue(p.Key,out held) || held<p.Value) both[p.Key]=p.Value;
+                        }
+                        b.kitNeeds["MineFleet"]=both;
+                        if(GameMain.gameTick>=q.Report) Note("mine kits ore="+q.Item+" kept="+other.Item+" parts="+both.Count);
+                    }
+                }
                 private bool DryOre(Shortage q)
                 {
                     int ore=q.Item;
@@ -4967,11 +5272,12 @@ namespace DspLayoutPlanner
                         b.name="MineInlet"; b.start=GameMain.gameTick; b.phase="gas inlet";
                         return true;
                     }
-                    b.kitNeeds.Remove("MineFleet");
+                    MineRequest(q,null);
                     var h=OrePort(q);
                     if(!Ours(h) || !Serviced(b.f,h)) return WaitFor(q,"광석 수입 기지 전력 대기");
                     if(!GameMain.history.ItemUnlocked(Stellar) || !GameMain.history.ItemUnlocked(2301))
                         return WaitFor(q,"광산 연구 대기");
+                    if(ResumeRing(ore)) return true;
                     int living=Living(ore);
                     if(living>0)
                     {
@@ -4988,7 +5294,7 @@ namespace DspLayoutPlanner
                         double duty=Math.Max(b.used.At(ore),b.Required(b.totalNeed,ore));
                         double goal=duty>0 ? Math.Min(target,duty) : target;
                         // Existing smelters can be much smaller than the ingot load.
-                        if(q.Early!=0) goal=Math.Max(goal,2*b.used.At(ore+102));
+                        if(q.Early!=0) goal=Math.Max(goal,2*(b.used.At(ore+102)-ImportedBars(ore+102)));
                         int n=samples.Count;
                         if(GameMain.gameTick>=q.Report || q.Pauses==0 || n==3 || n==10 && backed>=5 && away>=7 && busy>=80 &&
                             b.BalanceNote("ore flow"+ore,h.gid+"/"+Ships(h)))
@@ -5067,7 +5373,7 @@ namespace DspLayoutPlanner
                 {
                     Dictionary<int,int> missing;
                     if(b.kitNeeds.TryGetValue("ImportShips",out missing) &&
-                        shortages.Any(q=>Since(q)!=0 && q.Reason=="화물선 재료 대기" && !Recovering(q)))
+                        shortages.Any(q=>Since(q)!=0 && (q.Reason=="화물선 재료 대기" || KitReason(q)) && !Recovering(q)))
                     {
                         b.Catalogue();
                         b.asking.Clear();
@@ -5082,6 +5388,10 @@ namespace DspLayoutPlanner
                     foreach(int step in b.NeedSteps(walk)) yield return step;
                 }
                 private bool GrowFleet(Shortage q)
+                {
+                    return b.QuoteParts("ImportShips",()=>CheckFleetGrowth(q));
+                }
+                private bool CheckFleetGrowth(Shortage q)
                 {
                     var h=q.Item==1120 ? (GasBusy(gasPort) && Ships(gasPort)<10 ? gasPort : secondGas) : OrePort(q);
                     if(!Ours(h) || !Serviced(b.f,h)) return WaitFor(q,q.Item==1120 ? "수소 수입 기지 전력 대기" : "광석 수입 기지 전력 대기");
@@ -5125,6 +5435,10 @@ namespace DspLayoutPlanner
                 }
                 private bool StaffPort(Shortage q,StationComponent h)
                 {
+                    return b.QuoteParts("ImportShips",()=>CheckStaffPort(q,h));
+                }
+                private bool CheckStaffPort(Shortage q,StationComponent h)
+                {
                     if(!b.OrderAllowed("ImportShips") || h.workShipDatas==null || h.workShipDatas.Length==0 ||
                         !ExpeditionBill(1,0,true)) return WaitFor(q,q.Reason ?? "화물선 재료 대기");
                     berth=h; b.fleetTarget=h.workShipDatas.Length>=2 && ExpeditionBill(2,0,false) ? 2 : 1;
@@ -5140,10 +5454,24 @@ namespace DspLayoutPlanner
                     get
                     {
                         var q=shortages[2];
-                        return q.Since>0 && (q.Retry>GameMain.gameTick && q.Reason==null ||
+                        return RackWaiting || q.Since>0 && (q.Retry>GameMain.gameTick && q.Reason==null ||
                             q.GasSince!=0 && !q.GasHeld && PlayerStock.Grown(b.f)) && Receiver();
                     }
                 }
+                private double GasForecast()
+                {
+                    if(!b.HasReader || !GameMain.history.RecipeUnlocked(83) || !GameMain.history.TechUnlocked(1606) ||
+                        !GameMain.history.RecipeUnlocked(111) || !(b.installed.Any(LaunchCrew) ||
+                        b.kitNeeds.Keys.Any(LaunchCrew) || b.LaunchWanted && b.feeds.Contains(6005)) || b.RocketsDue()<=0) return 0;
+                    // Forecast budgets 7.5 rockets/min. The row ledger also
+                    // includes buyers which are idle because an input ran out.
+                    double rockets=Math.Max(7.5,b.launchDuty.At(1503));
+                    double duty=Math.Max(130*rockets,Math.Max(b.used.At(1120),Math.Max(b.totalNeed.At(1120),b.launchDuty.At(1120))));
+                    double local=Math.Max(0,b.made.At(1120)-b.blockedRates.At(1120))+b.tappedRate.At(1120);
+                    double imports=Math.Max(b.Delivery(1120),Receiver() ? Math.Max(landedHydrogen,b.Gas) : 0);
+                    return duty-local-imports;
+                }
+
                 private bool DryGas(Shortage q)
                 {
                     b.kitNeeds.Remove("GasFleet");
@@ -5155,6 +5483,10 @@ namespace DspLayoutPlanner
                     if(!b.OrderAllowed("GasFleet") || !gas.Intact(home)) return WaitFor(q,"수소 수입 재시도 대기");
                     int installed;
                     double rated=RemoteGas.Hydrogen(home,out installed);
+                    double gap=GasForecast();
+                    bool early=q.Since==0 || GameMain.gameTick-q.Since<36000;
+                    if(early && (gap<=0 || b.parent.owner.CollectorParked || installed>=GasLimit && Receiver() ||
+                        !Receiver() && installed==0 && GasLot(1)==0)) return WaitFor(q,"궤도 채집기 재료 대기");
                     if(installed==0 && (!h.TechUnlocked(1606) || !h.RecipeUnlocked(111) || !h.ItemUnlocked(ItemProto.stationCollectorId)))
                         return WaitFor(q,"궤도 채집기 연구 대기");
                     if(!PickGasPort(true) || !b.Standing(gasPort) || gasSlot>=0 && b.PrivateSlot(gasPort,gasSlot))
@@ -5168,7 +5500,7 @@ namespace DspLayoutPlanner
                     }
                     else
                     {
-                        if(LandingStock>=DryLanding) return WaitFor(q,"수소 행성 내 운송 대기");
+                        if(gap<=0 && LandingStock>=DryLanding) return WaitFor(q,"수소 행성 내 운송 대기");
                         TrackCollector(q,GameMain.gameTick);
                         int collectors;
                         long waiting=WaitingGas(true,out collectors);
@@ -5191,10 +5523,16 @@ namespace DspLayoutPlanner
                         if(q.GasSince!=0) return WaitFor(q,"수소 화물 도착 대기");
                         if(!h.TechUnlocked(1606) || !h.RecipeUnlocked(111) || !h.ItemUnlocked(ItemProto.stationCollectorId) ||
                             b.parent.owner.CollectorParked || gas.Receipts.Count>=GasLimit ||
-                            !gas.Survey(home,Math.Min(10,GasLimit-gas.Receipts.Count)))
+                            !gas.Survey(home,GasLimit-Math.Max(installed,gas.Receipts.Count)))
                             return WaitFor(q,"궤도 채집기 설치 대기");
                         double local=Math.Max(0,b.RunningGas-b.Gas-b.Delivery(1120));
                         double shortage=Math.Max(b.used.At(1120),b.totalNeed.At(1120))-local-Math.Max(rated,b.Delivery(1120));
+                        // Do not multiply a transport deficit into another
+                        // flight when installed production covers the buyers.
+                        double landed=Math.Max(b.Delivery(1120),Math.Max(landedHydrogen,b.Gas));
+                        double growth=gap-Math.Max(0,rated-landed);
+                        if(early && growth<=0) return WaitFor(q,"수소 화물 도착 대기");
+                        shortage=early ? growth : Math.Max(shortage,growth);
                         int wanted=Math.Min(gas.Count,Math.Max(1,LogisticsSimulation.CollectorsNeeded(shortage,gas.PerMinute)));
                         gasTarget=GasLot(wanted);
                         if(gasTarget>0 && gasTarget<4 && wanted>gasTarget && committed==0 && PlayerStock.Grown(b.f))
@@ -5227,7 +5565,8 @@ namespace DspLayoutPlanner
                         }
                         if(gas.Count>gasTarget) gas.Sites.RemoveRange(gasTarget,gas.Count-gasTarget);
                         committed=gasTarget; preparation=0; smallGas=0;
-                        Note("gas order="+gasTarget+" installed="+installed+" port="+gasPort.gid+" dry10=True"+
+                        Note("gas order="+gasTarget+" installed="+installed+" port="+gasPort.gid+" dry10="+(!early)+
+                            " forecastGap="+gap.ToString("0.#")+" ratedPM="+rated.ToString("0.#")+
                             " shortagePM="+shortage.ToString("0.#")+" yield="+gas.PerMinute.ToString("0.#")+" wanted="+wanted+
                             " r111="+Ingredients(LDB.recipes.Select(111)));
                     }
@@ -5248,7 +5587,71 @@ namespace DspLayoutPlanner
                 private StationComponent gasPort,secondGas,pendingGas;
                 private int secondSlot=-1,lowSamples;
                 private double tripSeconds;
-                private BatteryCharge charge;
+                private BatteryCharge charge,chargingRack;
+                private long rackSince,rackCheck;
+
+                internal bool RackWaiting { get { return chargingRack!=null; } }
+                internal string ChargeStatus { get { return charge==null ? null : charge.Status; } }
+
+                private void StopRack(string reason)
+                {
+                    if(active==shortages[2]) active=null;
+                    if(chargingRack!=null) chargingRack.Dispose();
+                    chargingRack=null;
+                    rackSince=rackCheck=0;
+                    gasTarget=committed=0;
+                    var q=shortages[2];
+                    q.Retry=b.cooldown["GasFleet"]=GameMain.gameTick+36000;
+                    if(++q.Failures>=3) q.Stopped=GameMain.gameTick+1296000;
+                    q.Report=Math.Max(q.Report,q.Retry);
+                    Note("gas rack stopped reason="+reason+" retry="+q.Retry+" standing equipment retained");
+                }
+
+                private void LeaveRack(long now,long delay)
+                {
+                    if(rackSince==0) rackSince=now;
+                    rackCheck=now+delay;
+                    charge.PauseReturn();
+                    chargingRack=charge;
+                    charge=null;
+                    active=null;
+                    gasWork+=now-b.start;
+                    long booked;
+                    b.powerNeed.TryGetValue("GasFleet",out booked);
+                    Note("gas rack parked cells="+chargingRack.RackCount+" target="+gasTarget+
+                        " due="+rackCheck+" deadline="+(rackSince+108000)+" workTicks="+gasWork+" powerOrder="+booked);
+                    b.ClearBlockWork("rack parked");
+                }
+
+                // Check at the first free turn, before mall, repairs or another
+                // row. Only a real withdrawal may take the worker back.
+                internal bool ReturnRack(long now)
+                {
+                    if(chargingRack==null || now<rackCheck || b.actor.mecha==null || b.actor.controller==null ||
+                        !AutoBuilder.CanStartSurfaceOrder(b.actor)) return false;
+                    long due=rackCheck;
+                    rackCheck=now+300;
+                    int state=chargingRack.RackState();
+                    if(state<0 || gasTarget<=0 || !Receiver() || !b.Standing(gasPort) || Ships(gasPort)==0 ||
+                        b.PrivateSlot(gasPort,gasSlot) || b.parent.owner.CollectorParked)
+                    { StopRack(state<0 ? "changed" : "receiver"); return false; }
+                    int count=chargingRack.RackCount;
+                    bool room=b.actor.package!=null && b.actor.package.grids!=null &&
+                        StudyCargo.ParcelRoom(b.actor,LDB.items.Select(2207))>=count;
+                    if(state==0 || !room)
+                    {
+                        if(now-rackSince>=108000) StopRack(state==0 ? "grid timeout" : "bag timeout");
+                        else if(state>0) b.RequestRoom("kit",0);
+                        return false;
+                    }
+                    charge=chargingRack;
+                    chargingRack=null;
+                    active=shortages[2];
+                    b.name="GasFleet"; b.phase="orbit"; b.start=now;
+                    b.attempts.TryGetValue(b.name,out b.failures);
+                    Note("gas rack return full="+count+" target="+gasTarget+" due="+due+" parkedTicks="+(now-rackSince));
+                    return true;
+                }
                 private RemoteProject carrier;
                 private int gasSlot=-1, gasTarget, gasLast, gasFlow;
                 private long gasAbsent,gasWork;
@@ -5578,7 +5981,7 @@ namespace DspLayoutPlanner
                     if(now%36000!=0) return;
                     var h=GameMain.history;
                     double minutes=FlowMinutes(ref gasMark,now);
-                    if(IceGiant) landedHydrogen=gasFlow/minutes;
+                    if(IceGiant || PlayerStock.Grown(b.f)) landedHydrogen=gasFlow/minutes;
                     lowSamples=receivedGas && n<DryLanding ? lowSamples+1 : 0;
                     if(receivedGas && gas.World!=null)
                         tripSeconds=FreightNetwork.FlightSeconds(b.f.planet,gas.World,gasPort,1120,h);
@@ -5606,11 +6009,11 @@ namespace DspLayoutPlanner
                 {
                     int free=Array.FindIndex(station.storage,s=>s.itemId==0 && s.count==0 && s.localOrder==0 && s.remoteOrder==0);
                     if(free<0) return;
-                    b.f.transport.SetStationStorage(station.id,free,1206,40,ELogisticStorage.Demand,
+                    b.f.transport.SetStationStorage(station.id,free,1206,100,ELogisticStorage.Demand,
                         ELogisticStorage.None,b.actor);
                     crystal=station;
                     int alloy=Array.FindIndex(station.storage,s=>s.itemId==0 && s.count==0 && s.localOrder==0 && s.remoteOrder==0);
-                    if(alloy>=0) b.f.transport.SetStationStorage(station.id,alloy,1107,140,ELogisticStorage.Demand,
+                    if(alloy>=0) b.f.transport.SetStationStorage(station.id,alloy,1107,200,ELogisticStorage.Demand,
                         ELogisticStorage.None,b.actor);
                     b.RememberSettings(station);
                 }
@@ -5642,6 +6045,10 @@ namespace DspLayoutPlanner
                 // Quote the entire paid load once, including the raw inputs to craft missing parts.
                 private int GasLot(int wanted)
                 {
+                    return b.QuoteParts("GasFleet",()=>CheckGasLot(wanted));
+                }
+                private int CheckGasLot(int wanted)
+                {
                     var stock=new Dictionary<int,long>();
                     bool launch=KeepLaunch();
                     int collector=ItemProto.stationCollectorId;
@@ -5655,7 +6062,8 @@ namespace DspLayoutPlanner
                     for(int n=wanted;n>0;n--)
                     {
                         var bill=new Dictionary<int,int>{{collector,n},{1405,1}};
-                        int room=usable;
+                        int room=usable,cellRoom=usable;
+                        var raw=new Dictionary<int,int>();
                         bool fits=true;
                         foreach(int id in new[]{collector,2207,2206,1406,Stellar,Planetary,1405})
                         {
@@ -5674,8 +6082,10 @@ namespace DspLayoutPlanner
                             { fits=false; break; }
                             if(id==2207)
                             {
-                                if(make>200) { fits=false; break; }
+                                // Several paid racks can supply a single flight.
+                                if(make>800) { fits=false; break; }
                                 bill[2206]=make;
+                                raw[2206]=make;
                                 continue;
                             }
                             var itemProto=LDB.items.Select(id);
@@ -5687,7 +6097,7 @@ namespace DspLayoutPlanner
                             for(int j=0;j<recipe.Items.Length;j++)
                             {
                                 int item=recipe.Items[j],part=recipe.ItemCounts[j],priorCount;
-                                if(id==collector && item==1406) part=Math.Max(25,part);
+                                if(id==2206) raw[item]=runs*part;
                                 bill.TryGetValue(item,out priorCount);
                                 bill[item]=priorCount+runs*part;
                             }
@@ -5696,23 +6106,32 @@ namespace DspLayoutPlanner
                         foreach(var p in bill)
                         {
                             int id=p.Key;
-                            int keep=launch ? LaunchKeep(id) : 0;
+                            double keep=launch ? Math.Max(LaunchKeep(id),b.used.At(id)*.5) : 0;
                             if(id!=collector && id!=2207 && id!=2206 && id!=1406 && id!=Stellar && id!=Planetary && id!=1405 &&
                                 GasStock(stock,id)<p.Value+keep)
                             {
-                                if(n==1) b.kitNeeds["GasFleet"]=new Dictionary<int,int>{{id,p.Value+keep}};
+                                if(n==1) b.kitNeeds["GasFleet"]=new Dictionary<int,int>{{id,p.Value+(int)Math.Ceiling(keep)}};
                                 fits=false; break;
                             }
-                            int add=p.Value-Held(id);
+                            int held=Held(id),add=p.Value-held;
                             if(add<=0) continue;
                             var proto=LDB.items.Select(id);
                             if(proto==null || proto.StackSize<=0) { fits=false; break; }
                             int stack=proto.StackSize;
                             int own=Math.Max(0,ReactorFuel.Room(b.actor.package,proto)-free*stack);
+                            // Raw cell ingredients leave the bag before the
+                            // charged cells and assembly kit arrive. Shared
+                            // ingredients (rings) are still charged only once.
+                            int cells;
+                            raw.TryGetValue(id,out cells);
+                            int first=id==1405 ? add : id==2207 || id==collector ?
+                                (int)Math.Min(p.Value,GasStock(stock,id))-held : cells-held;
+                            if(first>own) cellRoom-=1+(first-own-1)/stack;
+                            add=Math.Min(add,p.Value-cells);
                             if(add>own) room-=1+(add-own-1)/stack;
                         }
-                        if(fits && room>=0) return n;
-                        if(n==1 && room<0) b.RequestRoom("kit",0);
+                        if(fits && room>=0 && cellRoom>=0) return n;
+                        if(n==1 && (room<0 || cellRoom<0)) b.RequestRoom("kit",0);
                     }
                     return 0;
                 }
@@ -5728,13 +6147,17 @@ namespace DspLayoutPlanner
                 }
                 private int CellsDue()
                 {
-                    return (int)Math.Min(200,Math.Max(0,20L*(gasTarget-Held(ItemProto.stationCollectorId))+
+                    return (int)Math.Min(active!=null && PlayerStock.Grown(b.f) ? 800 : 200,Math.Max(0,20L*(gasTarget-Held(ItemProto.stationCollectorId))+
                         FactoryStock.InstallationNeeds(b.f).Due(2207)-Held(2207)));
                 }
                 // Price the complete rack and one assembly lot. The alloy
                 // and container buffers are smaller than a whole flight.
                 // Recheck between lots and yield the builder when short.
                 private bool GasReady()
+                {
+                    return b.QuoteParts("GasFleet",()=>CheckGasReady());
+                }
+                private bool CheckGasReady()
                 {
                     if(Held(ItemProto.stationCollectorId)>=gasTarget || active!=null && b.KitStock(ItemProto.stationCollectorId)>=gasTarget) return true;
                     if((risk || YoungLanding) && GuardTower("GasFleet",0,Math.Max(0,gasTarget-(int)b.KitStock(ItemProto.stationCollectorId)))) return false;
@@ -5863,6 +6286,218 @@ namespace DspLayoutPlanner
                         h.storage.Any(s=>s.itemId==1011) || Ships(h)==0) return -1;
                     return Array.FindIndex(h.storage,s=>s.itemId==0 && s.count==0 && s.localOrder==0 && s.remoteOrder==0);
                 }
+                private long warpCheck,warpStatus;
+                // YieldSlot drops ownership and the installed mark. Keep only the
+                // physical identity so an edited landing is not ordered again.
+                private readonly Dictionary<string,int[]> yieldedWarp=new Dictionary<string,int[]>();
+                internal void YieldWarp(string key,StationComponent h)
+                {
+                    yieldedWarp[key]=new[]{h.id,h.gid,h.entityId};
+                }
+                private bool WarpStanding(string key)
+                {
+                    var h=b.lines.Where(l=>l.S[0]==key).Select(l=>b.Station(l.I[0])).FirstOrDefault(s=>s!=null);
+                    int[] ids;
+                    if(h==null && yieldedWarp.TryGetValue(key,out ids))
+                    {
+                        h=b.f.transport.GetStationComponent(ids[0]);
+                        if(h==null || h.id!=ids[0] || h.gid!=ids[1] || h.entityId!=ids[2])
+                        {
+                            yieldedWarp.Remove(key);
+                            return false;
+                        }
+                    }
+                    if(h==null) return false;
+                    if(b.BalanceNote("warp edit/"+key,h.gid.ToString())) Note("warp landing edited key="+key+" gid="+h.gid);
+                    return true;
+                }
+                private StationComponent WarpPort(int ore)
+                {
+                    return landings.FirstOrDefault(h=>Ours(h) && h.warperNecessary && h.tripRangeShips>=14400000 &&
+                        h.storage.Any(s=>s.itemId==1210 && s.localLogic==ELogisticStorage.Supply) &&
+                        !b.PrivateItem(h,1210) && (ore==0 || DemandSlot(h,ore)>=0));
+                }
+                // The warper belt ends at the dispatching ILS. Native station
+                // input tops up its 50-slot magazine before we take any surplus.
+                internal void WarpLanding()
+                {
+                    var h=b.dock;
+                    b.parent.owner.RegisterHub(b.f,h);
+                    h.tripRangeShips=ImportStationPower.ShipRange(15000000);
+                    h.warperNecessary=true;
+                    h.warpEnableDist=480000;
+                    h.deliveryShips=90;
+                    StationSupply.SupplyCompanionShips(b.actor,h,10);
+                    foreach(int id in b.name=="WarpChem" ? new[]{1116,1015,1117} : new[]{1003,1004,1011})
+                    {
+                        if(h.storage.Any(s=>s.itemId==id)) continue;
+                        int i=FreeSlot(h);
+                        if(i<0 || b.PrivateSlot(h,i)) break;
+                        b.f.transport.SetStationStorage(h.id,i,id,LandingSize(id),ELogisticStorage.Supply,ELogisticStorage.Demand,b.actor);
+                    }
+                    b.RememberSettings(h);
+                    if(!landings.Contains(h)) landings.Add(h);
+                    Note("warp landing gid="+h.gid+" ships="+Ships(h)+" slots="+string.Join(",",h.storage.Select(s=>s.itemId)));
+                }
+                private readonly Dictionary<int,int> rareStocks=new Dictionary<int,int>();
+                private readonly Dictionary<int,int> rareBuyers=new Dictionary<int,int>();
+                private readonly Dictionary<int,Queue<KeyValuePair<long,int>>> arrivals=
+                    new Dictionary<int,Queue<KeyValuePair<long,int>>>();
+                internal double RareRate(int item)
+                {
+                    Queue<KeyValuePair<long,int>> lots;
+                    return arrivals.TryGetValue(item,out lots) && lots.Count>0 && GameMain.gameTick-lots.Last().Key<=216000 ?
+                        lots.Sum(pair=>pair.Value)/60d : 0;
+                }
+                private void WatchRare(long now)
+                {
+                    foreach(int ore in new[]{1116,1015,1117})
+                    {
+                        var h=WarpPort(ore);
+                        if(h==null) { arrivals.Remove(ore); rareStocks.Remove(ore); continue; }
+                        int buyer;
+                        if(!rareBuyers.TryGetValue(ore,out buyer) || buyer!=h.gid)
+                        {
+                            rareStocks.Remove(ore); arrivals.Remove(ore);
+                            rareBuyers[ore]=h.gid;
+                        }
+                        int count=h.storage[DemandSlot(h,ore)].count,prior;
+                        Queue<KeyValuePair<long,int>> lots;
+                        if(!arrivals.TryGetValue(ore,out lots)) arrivals[ore]=lots=new Queue<KeyValuePair<long,int>>();
+                        while(lots.Count!=0 && now-lots.Peek().Key>216000) lots.Dequeue();
+                        if(rareStocks.TryGetValue(ore,out prior) && count>prior)
+                        {
+                            lots.Enqueue(new KeyValuePair<long,int>(now,count-prior));
+                            b.feeds.Add(ore);
+                            if(lots.Count==1) Note("warp receipt item="+ore+" lot="+(count-prior)+" gid="+h.gid);
+                            if(lots.Count==1 && WarpPlan.Rare(ore) && h.gid>0 && b.parent.owner.SitesFor(ore).Any(c=>{
+                                var p=GameMain.data.galaxy.PlanetById(c.Planet);
+                                return p!=null && p.star!=b.f.planet.star && p.factory!=null && c.Port(p.factory,c.Gid)!=null &&
+                                    RemoteIndustry.Supplying(p.factory,c,ore);
+                            })) CompanionNews.Tell("warp.rare",ore,count-prior);
+                        }
+                        rareStocks[ore]=count;
+                    }
+                }
+                private bool Shortcut(int ore)
+                {
+                    if(!b.parent.owner.Stars.Shortcuts || !b.LaunchWanted || !b.installed.Contains("Rocket")) return false;
+                    if(ore==1011 && (IceGiant || b.parent.owner.Balance.FireVein || !GameMain.history.RecipeUnlocked(32))) return false;
+                    if(ore==1116 && !GameMain.history.ItemUnlocked(2306) || ore==1015 && !GameMain.history.RecipeUnlocked(35)) return false;
+                    int product=ore==1011 ? 1123 : ore==1015 ? 1124 : ore;
+                    return !b.Covered(product) && b.totalNeed.At(product)>0 &&
+                        (b.Short(b.totalNeed,product) || b.DryFor(product,10800));
+                }
+                private bool Spiniform()
+                {
+                    if(!Shortcut(1015) || !Ready("Spiniform") || !b.feeds.Contains(1015) || b.Available(1015)<300) return false;
+                    var r=LDB.recipes.Select(35);
+                    double rate=LayoutPlanner.CyclesPerMinute(LDB.items.Select(2309),r)*r.ItemCounts[0];
+                    int plants=rate>0 ? (int)Math.Min(6,(RareRate(1015)-b.used.At(1015))/rate) : 0;
+                    if(plants<=0) return false;
+                    Note("warp spiniform plants="+plants+" rate="+RareRate(1015).ToString("0"));
+                    b.attempts.TryGetValue("Spiniform",out b.failures);
+                    return b.Row("Spiniform",35,plants);
+                }
+                internal bool WarpOrder()
+                {
+                    var owner=b.parent.owner;
+                    var plan=owner.Stars;
+                    var history=GameMain.history;
+                    if(!history.logisticShipWarpDrive || GameMain.gameTick<warpCheck) return false;
+                    warpCheck=GameMain.gameTick+3600;
+                    if(plan.Urgent && GameMain.gameTick>=warpStatus)
+                    {
+                        warpStatus=GameMain.gameTick+108000;
+                        var dock=WarpPort(0);
+                        Note("warp readiness T2904="+history.TechUnlocked(2904)+" observe="+history.universeObserveLevel+" recipe="+history.RecipeUnlocked(79)+
+                            " import="+b.ImportStands+" green="+b.Stored(6005)+" rods="+b.Stored(1802)+
+                            " buyer="+(dock==null ? "-" : dock.gid+"/"+Ships(dock)+"/"+dock.warperCount));
+                    }
+                    if(!b.ImportStands || !history.TechUnlocked(2904) || !history.RecipeUnlocked(79) || history.universeObserveLevel<3 ||
+                        !b.feeds.Contains(6005)) return false;
+                    if(Spiniform()) return true;
+                    foreach(int ore in new[]{1003,1004,1011,1116,1015,1117})
+                    {
+                        if(ore>1004 ? !Shortcut(ore) : !plan.Needs(ore) || b.Covered(ore+102)) continue;
+                        var h=WarpPort(ore);
+                        RemoteIndustry.Claim site=null;
+                        bool served=false,mend=false;
+                        var avoid=new HashSet<int>();
+                        foreach(var c in owner.SitesFor(ore).Where(x=>x.Planet/100!=b.f.planet.star.id).ToArray())
+                        {
+                            var p=GameMain.data.galaxy.PlanetById(c.Planet);
+                            avoid.Add(c.Planet);
+                            if(p==null || !RemoteTerrain.Available(p) || p.factory==null) continue;
+                            var f=p.factory;
+                            if(!c.Matches(f,false)) { owner.ForgetMine(ore,c,f); continue; }
+                            var port=c.Port(f,c.Gid);
+                            if(port!=null && RemoteIndustry.Supplying(f,c,ore) &&
+                                (ore==1116 || ImportLane.ContactsAt(f,c,ore).Count>0))
+                            { served=true; break; }
+                            if(!ImportOrder.WarpDeposit(f,c,ore))
+                            {
+                                Note("warp exhausted ore="+ore+" planet="+p.id+" gid="+c.Gid);
+                                owner.ForgetMine(ore,c,f);
+                                continue;
+                            }
+                            if(Refused(p) || FactoryStock.Foreign(f,c.Miner)) continue;
+                            var miner=f.factorySystem.minerPool[f.entityPool[c.Miner].minerId];
+                            if(c.Station==0 && miner.insertTarget==0) { site=c; break; }
+                            if(port==null || port.storage==null || port.storage.Length==0 ||
+                                port.storage[0].itemId!=ore || FactoryStock.Foreign(f,c.Station)) continue;
+                            if(port.storage[0].remoteLogic==ELogisticStorage.None && (c.WarpLane==null ?
+                                miner.insertTarget==0 : c.WarpLane.CanResume(port,ore))) { site=c; break; }
+                            if(port.storage[0].remoteLogic==ELogisticStorage.Supply && c.WarpLane!=null &&
+                                c.WarpLane.CanMend(port,ore)) { site=c; mend=true; break; }
+                        }
+                        if(served) continue;
+                        var first=owner.LiveFirst(ore);
+                        var world=site==null ? plan.SourceFor(ore,p=>!avoid.Contains(p.id) && !Refused(p) && !Barren(p,ore)) :
+                            GameMain.data.galaxy.PlanetById(site.Planet);
+                        if(world==null || Refused(world)) continue;
+                        if(h==null)
+                        {
+                            string key=WarpPlan.Rare(ore) ? "WarpChem" : "Warp";
+                            if(WarpStanding(key) || !Ready(key) || b.Stored(6005)<100) continue;
+                            Note("warp row ore="+ore+" planet="+world.id+" green="+b.Stored(6005));
+                            b.attempts.TryGetValue(key,out b.failures);
+                            return b.Row(key,79,2);
+                        }
+                        if(!Ready("MineFleet") || Ships(h)==0 || h.warperCount<2 || DemandSlot(h,ore)<0 ||
+                            !h.storage.Any(s=>s.itemId==1210 && RemoteOreStation.Unreserved(s)>=4)) continue;
+                        if(site==null && ore>1004 && first.Miner>0) continue;
+                        if(site==null) site=first.Miner==0 ? first : new RemoteIndustry.Claim();
+                        var order=new ImportOrder(world,site,ore){ New=!mend,WarpRepair=mend,Branch=site!=first };
+                        if(!order.CanStart(owner) || !Send(new List<ImportOrder>{order})) continue;
+                        if(ore==1011)
+                        {
+                            icePort=h; iceSlot=DemandSlot(h,ore);
+                            iceLast=h.storage[iceSlot].count; iceTotal=0;
+                            Array.Clear(iceFlow,0,60);
+                        }
+                        warpCheck=GameMain.gameTick+10800;
+                        Note("warp order ore="+ore+" planet="+world.id+" gid="+h.gid+" warpers="+h.warperCount+
+                            " job="+(mend ? "repair" : site.Miner>0 ? "resume" : "new"));
+                        return true;
+                    }
+                    return false;
+                }
+                private bool LoadWarpKit()
+                {
+                    var h=TripPort(trip.Orders);
+                    if(h==null || !b.parent.owner.Owns(b.f.planet,h))
+                        throw new ProductionSiteUnavailable("warp landing lost");
+                    int missing=4-RemoteIndustry.Spendable(b.actor,1210);
+                    if(missing<=0) return true;
+                    if(!b.Near(h)) return false;
+                    int slot=Array.FindIndex(h.storage,s=>s.itemId==1210);
+                    if(RemoteOreStation.TakeAvailable(h,b.actor,1210,missing,slot)!=missing)
+                        throw new ProductionSiteUnavailable("warp lot changed");
+                    FactoryStock.Changed(b.f);
+                    Note("warp boarded gid="+h.gid+" count="+missing);
+                    return true;
+                }
                 private bool FireIceDue()
                 {
                     if(GameMain.gameTick<iceCheck || !b.HasReader) return false;
@@ -5904,13 +6539,14 @@ namespace DspLayoutPlanner
                     if(RepairDue()) return true;
                     if(!b.SwitchAllowed("GasInlet")) return false;
                     if(FireIceDue()) return true;
-                    if(PlayerStock.Grown(b.f) || Receiver() || b.Covered(1120) || RemoteGas.Installed(b.f.planet)==0 || !PickGasPort(true)) return false;
+                    if(RackWaiting || PlayerStock.Grown(b.f) || Receiver() || b.Covered(1120) || RemoteGas.Installed(b.f.planet)==0 || !PickGasPort(true)) return false;
                     gasTarget=0;
                     b.name="GasFleet"; b.start=GameMain.gameTick; b.phase="orbit";
                     return true;
                 }
                 private bool PlanGas()
                 {
+                    if(RackWaiting) return false;
                     b.kitNeeds.Remove("GasFleet");
                     var h=GameMain.history;
                     if(!loggedRecipe)
@@ -5943,6 +6579,8 @@ namespace DspLayoutPlanner
                     b.Forecast(peak,true);
                     double duty=b.Required(peak,1120);
                     if(launch) duty=Math.Max(duty,b.used.At(1120));
+                    if(launch && !IceGiant && !PlayerStock.SharedHome(b.f) && installed>=10 && b.fusionRows.Count>=3)
+                        duty=Math.Max(duty,20*(b.FusionBurn()+b.RowBurn())+130*12);
                     double shared=PlayerStock.Rate(b.f,1120,duty);
                     if(shared>0 && shared>=duty && committed==0 && !dry) return false;
                     duty=Math.Max(0,duty-shared);
@@ -5971,12 +6609,14 @@ namespace DspLayoutPlanner
                     }
                     else if(shared==0 && gasTrips>0 && target>installed) target=installed<10 ?
                         Math.Min(10,Math.Max(target,installed+5)) : Math.Min(GasLimit,installed+5);
-                    if(dry && installed>0) target=Math.Max(target,Math.Min(GasLimit,installed+5));
+                    if(dry && installed>0 || !IceGiant && launch && installed>=6 && installed<10 &&
+                        target>installed && !PlayerStock.SharedHome(b.f) && b.fusionRows.Count>=2)
+                        target=Math.Max(target,Math.Min(GasLimit,installed+5));
                     if(replace && !IceGiant) target=Math.Max(target,Math.Min(GasLimit,installed+gas.Lost));
                     // A changing refinery mix must not add another charging
                     // cycle to a paid flight that yielded for alloy.
                     gasTarget=committed>0 ? committed : target-installed;
-                    if(IceGiant) gasTarget=Math.Min(5,gasTarget);
+                    if(IceGiant || !PlayerStock.SharedHome(b.f) && committed==0) gasTarget=Math.Min(5,gasTarget);
                     if(gasTarget<=0 || !GasReady() || !gas.Survey(b.f.planet,gasTarget)) return false;
                     gasTarget=committed=gas.Count;
                     if(IceGiant && !icePlanned)
@@ -6002,8 +6642,9 @@ namespace DspLayoutPlanner
                 }
                 private void GasKit(int item,int count)
                 {
-                    Note("gas kit="+item+"x"+count);
-                    b.Start(new AutoBuilder(new Dictionary<int,int>{{item,count}},b.name,FactoryStock.In(b.f)),"orbit");
+                    string purpose=b.CollectorKit ? (item==2206 || item==2207 ? "궤도 채집기용 축전지" : "궤도 채집기 자재") : b.name;
+                    Note("gas kit="+item+"x"+count+(purpose==b.name ? "" : " purpose="+purpose));
+                    b.Start(new AutoBuilder(new Dictionary<int,int>{{item,count}},purpose,FactoryStock.In(b.f)),"orbit");
                 }
                 // Real pickups and fabrication can proceed while native grid
                 // ticks fill the rack. Only one builder job may own the actor.
@@ -6107,8 +6748,29 @@ namespace DspLayoutPlanner
                     }
                     if(charge!=null)
                     {
+                        if(charge.StandingRack && GameMain.gameTick>=rackCheck)
+                        {
+                            rackCheck=GameMain.gameTick+60;
+                            int state=charge.RackState();
+                            if(state<0 || state==0 && GameMain.gameTick-rackSince>=108000)
+                            {
+                                StopRack(state<0 ? "changed" : "grid timeout");
+                                b.End("rack interrupted"); return true;
+                            }
+                            if(state==0) { LeaveRack(GameMain.gameTick,300); return true; }
+                        }
                         if(charge.Gathering && PrepareGas(gasTarget-Held(ItemProto.stationCollectorId))) return true;
-                        charge.Tick();
+                        try { charge.Tick(); }
+                        catch(SurfaceRouteUnavailable)
+                        {
+                            if(!charge.StandingRack || GameMain.gameTick-rackSince>=108000) throw;
+                            LeaveRack(GameMain.gameTick,3600);
+                            return true;
+                        }
+                        if(charge.StandingRack && rackSince==0)
+                        {
+                            LeaveRack(GameMain.gameTick,300); return true;
+                        }
                         if(GameMain.gameTick%3600==0) Note("gas charge "+charge.Status.Replace("\n"," "));
                         // The rack holds paid cells. A short dip of the grid
                         // is no reason to leave them behind.
@@ -6122,6 +6784,7 @@ namespace DspLayoutPlanner
                         if(charge.Complete)
                         {
                             charge.Dispose(); charge=null;
+                            rackSince=rackCheck=0;
                             Note("gas full="+Held(2207));
                         }
                         return true;
@@ -6130,6 +6793,14 @@ namespace DspLayoutPlanner
                     int collector=ItemProto.stationCollectorId;
                     if(Held(collector)>=gasTarget)
                     {
+                        if(active!=null && PlayerStock.Grown(b.f))
+                        {
+                            int room=GasLimit-Math.Max(RemoteGas.Installed(b.f.planet),gas.Receipts.Count);
+                            if(!gas.Survey(b.f.planet,Math.Min(room,gasTarget)))
+                                throw new ProductionSiteUnavailable("gas equator changed");
+                            gasTarget=committed=gas.Count;
+                            Note("gas departure lot="+gasTarget+" carried="+Held(collector));
+                        }
                         carrier=new RemoteProject(b,gas,gasPort);
                         return true;
                     }
@@ -6144,7 +6815,7 @@ namespace DspLayoutPlanner
                     {
                         int full=active==null ? 0 : (int)Math.Min(Held(2207)+need,b.KitStock(2207));
                         if(full>Held(2207)) GasKit(2207,full);
-                        else if(Held(2206)<need) GasKit(2206,Math.Min(need,Held(2206)+80));
+                        else if(Held(2206)<need) GasKit(2206,active!=null && PlayerStock.Grown(b.f) ? need : Math.Min(need,Held(2206)+80));
                         else charge=new BatteryCharge(2207,need,FactoryStock.In(b.f)){ CollectorCells=need };
                         return true;
                     }
@@ -6152,7 +6823,8 @@ namespace DspLayoutPlanner
                     {
                         // Two collectors give more hydrogen than all the first
                         // refineries. The rest follows on the next flight.
-                        if(active!=null ? Held(collector)>0 : gasTrips==0 && Held(collector)>=2)
+                        if(active!=null ? Held(collector)>0 : Held(collector)>=2 && (gasTrips==0 ||
+                            !PlayerStock.SharedHome(b.f) && b.fusionRows.Count>0 && b.GasShort))
                         {
                             gasTarget=committed=Held(collector);
                             if(!gas.Survey(b.f.planet,gasTarget)) throw new ProductionSiteUnavailable("gas equator changed");
@@ -6165,7 +6837,6 @@ namespace DspLayoutPlanner
                     for(int i=0;i<r.Items.Length;i++)
                     {
                         int id=r.Items[i], n=r.ItemCounts[i];
-                        // One walk for the whole flight. Its size was quoted with all parts in the bag.
                         if(active!=null && PlayerStock.Grown(b.f)) n*=gasTarget-Held(collector);
                         if(Held(id)>=n) continue;
                         GasKit(id,n);
@@ -6225,7 +6896,7 @@ namespace DspLayoutPlanner
                 }
                 internal ImportScale(BlockWorks blocks)
                 {
-                    b=blocks; landings.Add(b.hub);
+                    b=blocks; if(b.hub!=null) landings.Add(b.hub);
                     IceGiant=b.f.planet.star.planets.Any(p=>p!=null && p.type==EPlanetType.Gas &&
                         p.gasItems!=null && p.gasItems.Contains(1011) && p.gasItems.Contains(1120));
                 }
@@ -6235,6 +6906,8 @@ namespace DspLayoutPlanner
                 {
                     r.I=new[]{homeIronDue ? 1 : 0,homeIronCovered ? 1 : 0};
                     r.T=new[]{ironSample,ironBefore};
+                    if(ringRetry.Count>0) r.Times("ringRetry",ringRetry);
+                    if(ringMisses.Count>0) r.Counts("ringMisses",ringMisses);
                     r.Add("planetRetry",1); r.Times("refused",refused); r.Counts("refusals",refusals);
                     foreach(var g in fadingGroups) r.Add("dry",g.Item1,g.Item2);
                     foreach(var p in historyByGroup)
@@ -6251,6 +6924,8 @@ namespace DspLayoutPlanner
                     if(r==null) return;
                     homeIronDue=r.I[0]!=0; homeIronCovered=r.I[1]!=0;
                     ironSample=r.T[0]; ironBefore=r.T[1];
+                    if(r.Get("ringRetry")!=null) r.Get("ringRetry").Restore(ringRetry);
+                    if(r.Get("ringMisses")!=null) r.Get("ringMisses").Restore(ringMisses);
                     // Earlier records keyed refusals by ore. Those cannot identify a planet.
                     if(r.Get("planetRetry")!=null)
                     {
@@ -6277,8 +6952,38 @@ namespace DspLayoutPlanner
                 }
                 internal void SaveImports(BlockRecord r)
                 {
+                    foreach(var edit in yieldedWarp) r.Add("yielded"+edit.Key,edit.Value);
                     if(sizedLandings) r.Add("sizedLandings");
+                    r.Add("barRates").D=new[]{barRates[0],barRates[1]};
+                    foreach(var pair in diamondRetry) if(pair.Value>GameMain.gameTick)
+                        r.Add("diamondRetry",pair.Key).T=new[]{pair.Value};
+                    foreach(var pair in millRetry) if(pair.Value>GameMain.gameTick)
+                        r.Add("millRetry",pair.Key).T=new[]{pair.Value};
+                    if(diamondPlanet!=0 || diamondUntil>GameMain.gameTick || diamondNext>GameMain.gameTick)
+                    {
+                        var d=r.Add("diamond",diamondPlanet,diamondGid,diamondHome);
+                        d.T=new[]{diamondUntil,diamondNext};
+                        d.D=new[]{diamondRate};
+                        if(diamondRow!=null) d.Section("diamond",piece=>diamondRow.Save(GameMain.data.galaxy.PlanetById(diamondPlanet).factory,piece.Add("layout")));
+                    }
+                    foreach(var pair in arrivals)
+                    {
+                        var h=WarpPort(pair.Key);
+                        int count;
+                        int buyer;
+                        if(h==null || !rareBuyers.TryGetValue(pair.Key,out buyer) || buyer!=h.gid ||
+                            !rareStocks.TryGetValue(pair.Key,out count)) continue;
+                        var lots=pair.Value.Where(x=>GameMain.gameTick-x.Key<=216000).ToArray();
+                        var inbound=r.Add("warpFlow",pair.Key,h.gid,count);
+                        inbound.T=lots.SelectMany(x=>new[]{x.Key,(long)x.Value}).ToArray();
+                    }
                     if(repairRetry>0) r.Add("repairRetry").T=new[]{repairRetry};
+                    foreach(var pair in repairTimes)
+                    {
+                        if(pair.Key<=0 || pair.Value.Count==0) continue;
+                        var times=pair.Value.Where(t=>GameMain.gameTick-t<432000).ToArray();
+                        if(times.Length>0) r.Add("repairTimes",pair.Key).T=times;
+                    }
                     foreach(var q in shortages)
                         if(q.Had || q.Lost!=0 || q.Moved || q.StartSupply)
                         {
@@ -6304,6 +7009,7 @@ namespace DspLayoutPlanner
                                 q.GasGid,q.GasDock,q.GasShip,q.GasFrom,q.GasHeld ? 1 : 0,q.FleetAway,q.FleetRun);
                             a.T=new[]{q.Since,q.Retry,q.Report,q.Arrival,q.Stopped,q.Early,q.GasSince,q.GasRoute,q.FleetUntil};
                             if(q.Reason!=null) a.S=new[]{q.Reason};
+                            if(q.MineKit!=null) a.Counts("mineKit",q.MineKit);
                         }
                     SaveRenewal(r.Add("renewal"));
                     r.T=new[]{absent,lastSample};
@@ -6338,12 +7044,43 @@ namespace DspLayoutPlanner
                     if(orbitCargo && !receivedGas) v.Add("orbitCargo",1);
                     if(carrier!=null) carrier.SaveOrbit(v.Add("carrier"));
                     if(charge!=null) charge.SaveCharge(v.Add("charge"));
+                    if(chargingRack!=null) v.Section("chargingRack",a=>chargingRack.SaveCharge(a.Add("chargingRack")));
+                    if(rackSince!=0) v.Add("rackClock").T=new[]{rackSince,rackCheck};
                 }
                 internal void LoadImports(BlockRecord r)
                 {
+                    foreach(string key in new[]{"Warp","WarpChem"})
+                    {
+                        var edit=r.Get("yielded"+key);
+                        if(edit!=null && edit.I.Length==3 && edit.I[0]>0 && edit.I[0]<b.f.transport.stationCursor &&
+                            edit.I[1]>0 && edit.I[2]>0) yieldedWarp[key]=edit.I;
+                    }
                     sizedLandings=r.Get("sizedLandings")!=null;
+                    var bars=r.Get("barRates");
+                    if(bars!=null && bars.D!=null && bars.D.Length==2)
+                        for(int i=0;i<2;i++) if(bars.D[i]>0 && bars.D[i]<100000) barRates[i]=bars.D[i];
+                    foreach(var p in r.All("diamondRetry")) if(p.I.Length==1 && p.T.Length==1) diamondRetry[p.I[0]]=p.T[0];
+                    foreach(var p in r.All("millRetry")) if(p.I.Length==1 && p.T.Length==1) millRetry[p.I[0]]=p.T[0];
+                    var diamond=r.Get("diamond");
+                    if(diamond!=null && diamond.I.Length==3 && diamond.T.Length==2)
+                    {
+                        diamondPlanet=diamond.I[0]; diamondGid=diamond.I[1]; diamondHome=diamond.I[2];
+                        diamondUntil=diamond.T[0]; diamondNext=diamond.T[1];
+                        if(diamond.Get("layout")!=null)
+                        try
+                        {
+                            diamondRow=RemoteSmelter.DiamondRow.Read(diamond.Get("layout"));
+                            if(diamondGid>0)
+                            {
+                                b.used.Accumulate(1109,90);
+                                diamondRate=diamond.D!=null && diamond.D.Length==1 && diamond.D[0]>=0 && diamond.D[0]<=90 ? diamond.D[0] : 90;
+                            }
+                        }
+                        catch(Exception ex) { BlockRecord.Drop("Diamond "+ex.Message); }
+                    }
                     var pause=r.Get("repairRetry");
                     if(pause!=null && pause.T.Length>0) repairRetry=pause.T[0];
+                    foreach(var history in r.All("repairTimes")) LoadRepairTimes(history);
                     foreach(var z in r.All("landing"))
                     {
                         if(z.I.Length<10 || z.T.Length<3) continue;
@@ -6403,7 +7140,18 @@ namespace DspLayoutPlanner
                         if(a.I.Length>=15 && a.T.Length>=9 && q.Item!=1120)
                         { q.FleetAway=a.I[13]; q.FleetRun=a.I[14]; q.FleetUntil=a.T[8]; }
                         if(a.S.Length>0) q.Reason=a.S[0];
+                        var kit=a.Get("mineKit");
+                        if(kit!=null && q.Item!=1120) kit.Restore(q.MineKit=new Dictionary<int,int>());
                         if(a.I[5]!=0) active=q;
+                    }
+                    // Older records only stored the shared target. Bind single requests
+                    // to the same dictionary so FinishShortage can recognize a new bill.
+                    Dictionary<int,int> shared;
+                    if(b.kitNeeds.TryGetValue("MineFleet",out shared))
+                    {
+                        var pending=shortages.Where(q=>q.Item!=1120 && Since(q)!=0 && KitReason(q)).ToArray();
+                        if(pending.Length==1 && (pending[0].MineKit==null || pending[0].MineKit.Count==shared.Count &&
+                            pending[0].MineKit.All(p=>shared.Contains(p)))) pending[0].MineKit=shared;
                     }
                     berth=b.Station(r.I[0]); RowShips=r.I[1];
                     try { LoadRenewal(r.Get("renewal")); }
@@ -6411,6 +7159,21 @@ namespace DspLayoutPlanner
                     absent=r.T[0]; lastSample=r.T[1];
                     landings.Clear();
                     landings.AddRange(r.Get("land").I.Select(b.Station).Where(h=>h!=null));
+                    foreach(var inbound in r.All("warpFlow"))
+                    {
+                        if(inbound.I.Length!=3 || !WarpPlan.Rare(inbound.I[0]) || inbound.I[2]<0 ||
+                            inbound.T.Length%2!=0 || inbound.T.Length>722) continue;
+                        int id=inbound.I[0];
+                        var h=WarpPort(id);
+                        if(h==null || h.gid!=inbound.I[1]) continue;
+                        rareStocks[id]=inbound.I[2];
+                        rareBuyers[id]=h.gid;
+                        var q=arrivals[id]=new Queue<KeyValuePair<long,int>>();
+                        for(int i=0;i<inbound.T.Length;i+=2)
+                            if(inbound.T[i]<=GameMain.gameTick && GameMain.gameTick-inbound.T[i]<=216000 &&
+                                inbound.T[i+1]>0 && inbound.T[i+1]<=h.storage[DemandSlot(h,id)].max)
+                                q.Enqueue(new KeyValuePair<long,int>(inbound.T[i],(int)inbound.T[i+1]));
+                    }
                     r.Get("prior").I.CopyTo(prior,0); r.Get("flow").I.CopyTo(flow,0);
                     r.Get("prospects").Restore(prospects);
                     foreach(var v in r.All("seen"))
@@ -6419,7 +7182,15 @@ namespace DspLayoutPlanner
                             .FirstOrDefault(x=>x.Planet==v.I[0] && x.Miner==v.I[1]);
                         if(c!=null && c.Station>0) visited.Add(c);
                     }
-                    try { if(r.Get("trip")!=null) trip=RemoteProject.LoadImport(b,OrePort(active),r.Get("trip")); }
+                    try
+                    {
+                        var v=r.Get("trip");
+                        var warp=v==null ? null : v.Get("warpReceiver");
+                        if(v!=null) trip=RemoteProject.LoadImport(b,warp==null ? OrePort(active) :
+                            warp.I.Length==2 ? b.Station(warp.I[0]) : null,v);
+                        if(trip!=null && trip.Orders[0].Ore==1112 && diamondGid==0 && trip.diamond!=null && trip.diamond.Next>0)
+                            RecordDiamond(trip.Orders[0].World.id,trip.diamond);
+                    }
                     catch(Exception ex) { BlockRecord.Drop("trip "+ex.Message); }
                     var o=r.Get("orbit");
                     if(o==null) return;
@@ -6467,9 +7238,37 @@ namespace DspLayoutPlanner
                     try { if(o.Get("carrier")!=null) carrier=RemoteProject.LoadOrbit(b,gas,gasPort,o.Get("carrier")); }
                     catch(Exception ex) { BlockRecord.Drop("carrier "+ex.Message); }
                     try { if(o.Get("charge")!=null) charge=BatteryCharge.LoadCharge(b.f,o.Get("charge")); }
-                    catch(Exception ex) { BlockRecord.Drop("charge "+ex.Message); }
+                    catch(Exception ex)
+                    {
+                        BlockRecord.Drop("charge "+ex.Message);
+                        if(o.Get("charge").Get("standing")!=null) StopRack("active proof");
+                    }
+                    try
+                    {
+                        var clock=o.Get("rackClock");
+                        var saved=o.Get("chargingRack");
+                        if(clock!=null && clock.T.Length>=2 && (saved!=null || charge!=null && charge.StandingRack))
+                        {
+                            rackSince=Math.Min(GameMain.gameTick,clock.T[0]);
+                            rackCheck=Math.Min(GameMain.gameTick+3600,clock.T[1]);
+                        }
+                        if(saved!=null)
+                        {
+                            if(charge!=null || carrier!=null || rackSince<=0 || saved.Get("standing")==null)
+                                throw new System.IO.InvalidDataException("rack state");
+                            chargingRack=BatteryCharge.LoadCharge(b.f,saved);
+                            Note("gas rack restored cells="+chargingRack.RackCount+" since="+rackSince);
+                        }
+                    }
+                    catch(Exception ex) { BlockRecord.Drop("parked charge "+ex.Message); StopRack("proof"); }
                 }
+                internal RemoteProject Expedition { get { return trip ?? carrier ?? courier; } }
                 internal bool HasTrip { get { return trip!=null; } }
+                internal bool CollectionBlocked
+                {
+                    // Orders that only wait for goods had their turn before the parts.
+                    get { return HasTrip || carrier!=null || courier!=null || moving!=null; }
+                }
                 internal RemoteProject FuelTrip { get { return trip; } }
                 internal void DropFlight()
                 {
@@ -6548,7 +7347,7 @@ namespace DspLayoutPlanner
                 }
                 private void CheckLife(PlanetFactory f,RemoteIndustry.Claim c,int ore,Dictionary<int,int> active)
                 {
-                    if(ore<1001 || ore>1004 || c.Mills.Count!=0 || c.Assembly!=null) return;
+                    if(ore<1001 || ore>1004 || c.Assembly!=null) return;
                     HashSet<int> known;
                     if(!knownVeins.TryGetValue(c,out known)) knownVeins[c]=known=new HashSet<int>();
                     foreach(int v in active.Keys)
@@ -6650,7 +7449,8 @@ namespace DspLayoutPlanner
                         long wind=b.KitStock(world.windStrength>0 ? 2203 : 2205);
                         foreach(var job in jobs)
                         {
-                            if(job.Ships>0 || job.Backup || job.Site.WindOnly || job.Site.Fuel!=null || free<120) continue;
+                            if(job.Repair>0 && job.Site.Mills.Any(m=>m.Entity==job.Anchor)) continue;
+                            if(job.Dense>0 || job.Ships>0 || job.Backup || job.Site.WindOnly || job.Site.Fuel!=null || free<120) continue;
                             int field=RemoteProject.MineField(job);
                             long load=RemoteProject.MineLoad(job);
                             if(field<8 && world.windStrength>=.6f && field-wind<4 && !job.Site.Crowded ||
@@ -6705,7 +7505,8 @@ namespace DspLayoutPlanner
                 }
                 private bool ServiceInlet(ImportOrder order)
                 {
-                    return b.ImportStands || shortages.Any(q=>q.Item==order.Ore && q.Watching && Inlet(q.Item)) && PlayerStock.Grown(b.f);
+                    return order.World!=null && order.World.star==b.f.planet.star && (b.ImportStands ||
+                        shortages.Any(q=>q.Item==order.Ore && q.Watching && Inlet(q.Item)) && PlayerStock.Grown(b.f));
                 }
                 private void StartManifest(Dictionary<int,int> bill)
                 {
@@ -6765,6 +7566,20 @@ namespace DspLayoutPlanner
                     Note("fuel waits for room slots="+load.RoomWanted+" free="+StudyCargo.FreeSlots(b.actor.package));
                     return true;
                 }
+                private void LoadRepairTimes(BlockRecord history)
+                {
+                    if(history.I==null || history.I.Length!=1 || history.I[0]<=0 || repairTimes.ContainsKey(history.I[0]) ||
+                        history.T==null || history.T.Length==0 || history.T.Length>3) return;
+                    long now=GameMain.gameTick,prior=0;
+                    var times=new Queue<long>();
+                    foreach(long tick in history.T)
+                    {
+                        if(tick<=prior || tick>now) return;
+                        if(now-tick<432000) times.Enqueue(tick);
+                        prior=tick;
+                    }
+                    if(times.Count!=0) repairTimes.Add(history.I[0],times);
+                }
                 // Three flights in two hours have not helped this mine. A
                 // fourth one of the same kind will not either.
                 private bool TooOften(int gid)
@@ -6775,10 +7590,16 @@ namespace DspLayoutPlanner
                     while(times.Count>0 && now-times.Peek()>=432000) times.Dequeue();
                     return times.Count>=3;
                 }
+                private readonly Dictionary<int,long> millRetry=new Dictionary<int,long>();
+                internal void DelayMill(int gid)
+                {
+                    millRetry[gid]=GameMain.gameTick+648000;
+                    Note("mill repair blocked gid="+gid+" retry="+millRetry[gid]);
+                }
                 private void CheckPower(PlanetFactory f,RemoteIndustry.Claim c,StationComponent dock,int ore)
                 {
                     long until;
-                    if(TooOften(c.Gid) || repairPause.TryGetValue(c.Gid,out until) && GameMain.gameTick<until) return;
+                    if(GameMain.gameTick<c.WindRetry || TooOften(c.Gid) || repairPause.TryGetValue(c.Gid,out until) && GameMain.gameTick<until) return;
                     if(repair==null && !ServiceInlet(new ImportOrder(f.planet,c,ore))) return;
                     if(c.WindReturn && repair==null)
                     {
@@ -6804,8 +7625,10 @@ namespace DspLayoutPlanner
                     // Less than one stack is never sent, see RefuelDue.
                     bool backup=c.Fuel!=null && c.Fuel.Warned && FreeRods()<LDB.items.Select(1802).StackSize;
                     var grids=new HashSet<int>();
-                    foreach(int entity in RemoteIndustry.PaidMiners(f,c,dock,ore))
+                    foreach(int entity in RemoteIndustry.MineConsumers(f,c,dock,ore))
                     {
+                        if(c.Mills.Any(m=>m.Entity==entity) && (c.Crowded ||
+                            millRetry.TryGetValue(c.Gid,out until) && GameMain.gameTick<until)) continue;
                         var ps=f.powerSystem;
                         int pc=f.entityPool[entity].powerConId;
                         if(ps==null || pc<=0 || pc>=ps.consumerCursor || !grids.Add(ps.consumerPool[pc].networkId)) continue;
@@ -6835,7 +7658,7 @@ namespace DspLayoutPlanner
                     if(!order.CanStart(b.parent.owner)) return false;
                     if(order.Backup && (order.Site.Fuel==null || !order.Site.Fuel.Warned || FreeRods()>=LDB.items.Select(1802).StackSize)) return false;
                     // No turbine fits there any more. The trip is worth it only with fuel.
-                    order.FuelOnly=order.Site.Crowded && !order.Site.WindReturn;
+                    order.FuelOnly=order.Site.Crowded && !order.Site.WindReturn && !order.Site.Mills.Any(m=>m.Entity==order.Anchor);
                     // The next mine must get its turn while this one waits.
                     if(order.FuelOnly && GameMain.gameTick<fuelRetry) { repairPause[order.Site.Gid]=fuelRetry; return false; }
                     if(TooOften(order.Site.Gid)) { Note("repair too often gid="+order.Site.Gid); return false; }
@@ -6862,6 +7685,7 @@ namespace DspLayoutPlanner
                 private void WatchMines(long now)
                 {
                     var owner=b.parent.owner;
+                    fullBars[0]=fullBars[1]=0;
                     foreach(int key in new[]{1003,1004,1104,1101,1011})
                     foreach(var c in owner.SitesFor(key))
                     {
@@ -6871,10 +7695,19 @@ namespace DspLayoutPlanner
                         var s=RemoteOreStation.Lookup(f,c.Station);
                         int ore=key==1104 ? 1002 : key==1101 ? 1001 : key;
                         if(s==null || owner.FindStation(key,s)!=c || !RemoteIndustry.Supplying(f,c,ore)) continue;
-                        if(trip==null && !planet.loading && !planet.factoryLoading)
+                        if(c.Planet/100==b.f.planet.star.id && trip==null && !planet.loading && !planet.factoryLoading)
                         {
                             WatchFuel(f,c,ore,now);
                             CheckPower(f,c,s,ore);
+                        }
+                        if(c.Mills.Count>0 && ore>=1003 && ore<=1004)
+                        {
+                            if(s.storage.Length>1 && s.storage[1].itemId==ore+102 && s.storage[1].max>0 &&
+                                s.storage[1].remoteLogic==ELogisticStorage.Supply &&
+                                s.storage[1].count>=.95*s.storage[1].max && BarLandingsFull(ore+102,s))
+                                fullBars[ore-1003]+=30*c.Mills.Count(m=>m.Processes(f,ore+102));
+                            WatchShips(s,s,ore+102);
+                            foreach(var h in landings) if(owner.Owns(b.f.planet,h)) WatchShips(h,s,ore+102);
                         }
                         WatchShips(s,s,ore);
                         foreach(var h in landings) if(owner.Owns(b.f.planet,h)) WatchShips(h,s,ore);
@@ -6988,6 +7821,11 @@ namespace DspLayoutPlanner
                 private void ResumeWatches(long now)
                 {
                     long missed=now-lastSample-1;
+                    if(diamondDock!=null)
+                    {
+                        diamondDock=diamondBuyer=null;
+                        usedCarbon=madeDiamond=receivedDiamond=0;
+                    }
                     foreach(var q in shortages)
                     {
                         if(q.FleetUntil>lastSample) q.FleetUntil+=missed;
@@ -7006,6 +7844,7 @@ namespace DspLayoutPlanner
                         nextLanding=now+600;
                         SizeLandings();
                         CheckLandings(now);
+                        WatchMines();
                         if(sourceSurvey==null && PlayerStock.Grown(b.f)) sourceSurvey=SurveySupply().GetEnumerator();
                     }
                     if(sourceSurvey!=null && !sourceSurvey.MoveNext()) { sourceSurvey.Dispose(); sourceSurvey=null; }
@@ -7051,7 +7890,9 @@ namespace DspLayoutPlanner
                             else { q.Watching=false; q.Last=0; }
                         }
                     }
+                    WatchDiamond(now);
                     WatchIce(now);
+                    if(b.installed.Contains("WarpChem") && now%600==0) WatchRare(now);
                     WatchStock(now);
                     if(b.installed.Contains("ImportFe"))
                     {
@@ -7075,7 +7916,11 @@ namespace DspLayoutPlanner
                             if(b.f.transport.GetStationComponent(h.id)!=h) continue;
                             foreach(var s in h.storage)
                                 if(s.itemId==id && (i<3 ? s.remoteLogic==ELogisticStorage.Demand :
-                                    s.localLogic==ELogisticStorage.Supply)) total+=s.count;
+                                    s.localLogic==ELogisticStorage.Supply))
+                                {
+                                    total+=s.count;
+                                    if(i>=4 && s.remoteLogic==ELogisticStorage.Demand) BarReceipt(h,s,now);
+                                }
                         }
                         flow[i]+=Math.Max(0,total-prior[i]);
                         prior[i]=total;
@@ -7083,6 +7928,7 @@ namespace DspLayoutPlanner
                     if(now%3600==0) WatchMines(now);
                     if(now%36000!=0) return;
                     double minutes=FlowMinutes(ref flowMark,now);
+                    CloseBarWindow(minutes);
                     landed[0]=ironFlow/minutes;
                     for(int i=0;i<3;i++) landed[i+1]=flow[i]/minutes;
                     Note("tenMin Cu/Si/Ti ore then bars="+string.Join("/",flow.Select(n=>(n/minutes).ToString("0.#")))+
@@ -7159,7 +8005,7 @@ namespace DspLayoutPlanner
                     int n=Ships(berth);
                     for(int target=10;target>=Math.Min(10,n+2);target--)
                     {
-                        if(!Funded(target-n,0)) continue;
+                        if(!b.QuoteParts("ImportShips",()=>Funded(target-n,0))) continue;
                         b.name="ImportShips"; b.start=GameMain.gameTick;
                         b.attempts.TryGetValue(b.name,out b.failures);
                         b.fleetTarget=target;
@@ -7233,6 +8079,10 @@ namespace DspLayoutPlanner
                 }
                 private bool RowReady(string key)
                 {
+                    return b.QuoteParts(key,()=>CheckRowFunding(key));
+                }
+                private bool CheckRowFunding(string key)
+                {
                     if(!Ready(key)) return false;
                     // With a staffed bank size the first lot to its four-ship
                     // reserve. Before it opens, use already available parts.
@@ -7297,7 +8147,7 @@ namespace DspLayoutPlanner
                 {
                     var types=OreExpedition.TypesFor(ore);
                     var home=b.f.planet;
-                    var choices=home.star.planets.Where(p=>p!=home && !Refused(p) &&
+                    var choices=home.star.planets.Where(p=>p!=home && !Refused(p) && !Barren(p,ore) &&
                             ImportOrder.PoweredWorld(p) && RemoteTerrain.Available(p))
                         .Select(p=>new { World=p, Best=FreshGroup(p,ore,types) }).Where(p=>p.Best!=null)
                         .OrderByDescending(p=>p.Best.Item1).ThenByDescending(p=>p.Best.Item2)
@@ -7330,6 +8180,36 @@ namespace DspLayoutPlanner
                     refused[ore]=GameMain.gameTick+Math.Min(432000,36000L<<Math.Min(n,4));
                     Note("refused planet="+ore+" until="+refused[ore]);
                 }
+                // A deposit where the search on site found no place. Waiting does not make one: only something
+                // that was taken away does. The planet stays open for every other ore.
+                private readonly Dictionary<int,Tuple<long,int[]>> barren=new Dictionary<int,Tuple<long,int[]>>();
+                private static int[] SiteMarks(PlanetFactory f)
+                {
+                    return new[]{f.entityCount+f.prebuildCount,GroundNews.Removals(f),GroundNews.Terrain(f),EnemyGround.Bases(f)};
+                }
+                private void NoteBarren(ImportOrder o)
+                {
+                    var f=o.World.factory;
+                    long until=GameMain.gameTick+(EnemyGround.Active ? 432000L : 2160000L);
+                    barren[o.World.id*100+o.Ore-1000]=Tuple.Create(until,SiteMarks(f));
+                    Note("no place planet="+o.World.id+" ore="+o.Ore+" until="+until);
+                }
+                private bool Barren(PlanetData p,int ore)
+                {
+                    Tuple<long,int[]> state;
+                    int key=p==null ? 0 : p.id*100+ore-1000;
+                    if(key==0 || !barren.TryGetValue(key,out state)) return false;
+                    if(GameMain.gameTick<state.Item1)
+                    {
+                        if(p.factory==null) return true;
+                        // Something was removed, the ground was filled or an enemy base is gone.
+                        var then=state.Item2; var marks=SiteMarks(p.factory);
+                        if(marks[0]>=then[0] && marks[1]==then[1] && marks[2]==then[2] && (marks[3]<0 || marks[3]>=then[3])) return true;
+                    }
+                    barren.Remove(key);
+                    Note("place again planet="+p.id+" ore="+ore);
+                    return false;
+                }
                 internal bool UnreceivedCollectors
                 {
                     get { return (!receivedGas || !Receiver()) && RemoteGas.Installed(b.f.planet)>gas.Receipts.Count; }
@@ -7342,11 +8222,43 @@ namespace DspLayoutPlanner
                         return p!=null && ImportLane.ContactsAt(p.factory,c,ore).Count>0;
                     });
                 }
+                // Native vessels unload in one tick. Count only large positive
+                // deltas on consecutive samples, never the belt trickle or the
+                // stock found on the first sample after loading.
+                private readonly Dictionary<long,KeyValuePair<long,int>> barSamples=new Dictionary<long,KeyValuePair<long,int>>();
+                private readonly int[] barLoads=new int[2],fullBars=new int[2];
+                private readonly double[] barRates=new double[2];
+                private void BarReceipt(StationComponent h,StationStore slot,long now)
+                {
+                    long key=(long)h.gid*10000+slot.itemId;
+                    KeyValuePair<long,int> priorBar;
+                    if(barSamples.TryGetValue(key,out priorBar) && priorBar.Key<now && now-priorBar.Key<=1800 && slot.count-priorBar.Value>=20)
+                    {
+                        if(barLoads[slot.itemId-1105]==0) CompanionNews.Tell("remote.bar",slot.itemId,slot.count-priorBar.Value);
+                        barLoads[slot.itemId-1105]+=slot.count-priorBar.Value;
+                    }
+                    barSamples[key]=new KeyValuePair<long,int>(now,slot.count);
+                }
+                private void CloseBarWindow(double minutes)
+                {
+                    for(int i=0;i<2;i++)
+                    {
+                        // Smooth the gaps between full ship loads over several windows.
+                        barRates[i]=.5*(barRates[i]+barLoads[i]/minutes);
+                        if(barRates[i]<1) barRates[i]=0;
+                        if(barLoads[i]>0) Note("bars landed item="+(1105+i)+" units="+barLoads[i]+
+                            " barsPM="+(barLoads[i]/minutes).ToString("0.#")+" rawSaved="+barLoads[i]+
+                            " creditPM="+barRates[i].ToString("0.#"));
+                        barLoads[i]=0;
+                    }
+                }
+                internal double ImportedBars(int item) { return item==1105 || item==1106 ? Math.Max(fullBars[item-1105],barRates[item-1105]) : 0; }
+                internal double SuppliedProduct(int item) { return item==1112 ? diamondRate : ImportedBars(item); }
                 private int TargetRate(int ore)
                 {
                     bool launch=b.Purple || GameMain.history.RecipeUnlocked(83);
                     int target=ore==1003 ? (launch ? 1560 : 840)+420*Plain : (launch ? 1140 : 540)+300*Plain;
-                    return (int)Math.Max(0,Math.Ceiling(target-PlayerStock.Rate(b.f,ore,target)));
+                    return (int)Math.Max(0,Math.Ceiling(target-PlayerStock.Rate(b.f,ore,target)-2*ImportedBars(ore+102)));
                 }
                 // Mine receipts, unlike home row marks, persist on unloaded worlds.
                 private bool RepeatedRefusal(int planet)
@@ -7363,6 +8275,7 @@ namespace DspLayoutPlanner
                     var owner=b.parent.owner;
                     foreach(var c in owner.SitesFor(ImportOrder.ClaimKey(ore)))
                     {
+                        if(c.Planet/100!=b.f.planet.star.id) continue;
                         if(RepeatedRefusal(c.Planet)!=retry || retry && Refused(GameMain.data.galaxy.PlanetById(c.Planet))) continue;
                         if(c.Miner<=0 || visited.Contains(c) || fading.Contains(c) || c.Mills.Count!=0 || c.Assembly!=null) continue;
                         var p=GameMain.data.galaxy.PlanetById(c.Planet);
@@ -7375,10 +8288,191 @@ namespace DspLayoutPlanner
                     }
                     return null;
                 }
+                private readonly Dictionary<int,Tuple<int,SurfaceGround.SiteState>> ringEmpty=
+                    new Dictionary<int,Tuple<int,SurfaceGround.SiteState>>();
+                private readonly Dictionary<int,long> ringRetry=new Dictionary<int,long>();
+                private readonly Dictionary<int,int> ringMisses=new Dictionary<int,int>();
+                private readonly Dictionary<int,Tuple<int,int,int,int>> ringStates=new Dictionary<int,Tuple<int,int,int,int>>();
+                private long nextDense;
+                // Counts of ten seconds in which the ships had taken every load of the
+                // mines and the landings were short all the same.
+                private readonly int[] mineShort=new int[4];
+                private void WatchMines()
+                {
+                    var history=GameMain.history;
+                    if(history==null || GameMain.data==null || GameMain.data.galaxy==null) return;
+                    int load=history.logisticShipCarries;
+                    for(int n=0;n<mineShort.Length;n++)
+                    {
+                        int ore=1001+n;
+                        bool dry=false;
+                        foreach(var h in Ports())
+                        {
+                            int i=DemandSlot(h,ore);
+                            if(i<0) continue;
+                            dry=RemoteOreStation.Unreserved(h.storage[i])<2*load && h.storage[i].remoteDemandCount>0 && h.storage[i].totalDemandCount>0;
+                            if(!dry) break;
+                        }
+                        bool mine=false;
+                        if(dry && ore>=1003 && ImportedBars(ore+102)>0 && !b.DryInput(ore+102)) dry=false;
+                        if(dry)
+                            foreach(var c in b.parent.owner.SitesFor(ImportOrder.ClaimKey(ore)))
+                            {
+                                var p=c.Station>0 ? GameMain.data.galaxy.PlanetById(c.Planet) : null;
+                                if(p==null || p.loading || p.factoryLoading || p.factory==null || fading.Contains(c) || !c.Matches(p.factory,false)) continue;
+                                var s=c.Port(p.factory,c.Gid);
+                                if(s==null || s.storage==null) continue;
+                                // Only a slot that sells says anything about the mine.
+                                int at=Array.FindIndex(s.storage,x=>x.itemId==ore && x.max>0 && x.remoteLogic==ELogisticStorage.Supply);
+                                if(at<0) continue;
+                                mine=true;
+                                if(RemoteOreStation.Unreserved(s.storage[at])>=Math.Min(load,s.storage[at].max)) { dry=false; break; }
+                            }
+                        int was=mineShort[n];
+                        mineShort[n]=dry && mine ? Math.Min(60,was+1) : Math.Max(0,was-3);
+                        if(was<40 && mineShort[n]>=40) Note("mine limit ore="+ore+" sourcePM="+SourceRate(ore)+" landedPM="+Landed(ore)+" load="+load);
+                    }
+                }
+                private bool MineLimit(int ore) { return mineShort[ore-1001]>=40; }
+                private Tuple<int,int,int,int> RingState(PlanetData p,int ore)
+                {
+                    var f=p.factory;
+                    if(f==null || f.veinPool==null || f.factorySystem==null) return null;
+                    int contacts=0;
+                    foreach(var c in b.parent.owner.SitesFor(ImportOrder.ClaimKey(ore)))
+                        if(c.Planet==p.id && c.Station>0 && c.Matches(f,false))
+                        {
+                            var h=c.Port(f,c.Gid);
+                            if(h!=null && h.storage!=null && h.storage.Length>0)
+                                contacts+=ImportLane.ContactsAt(f,c,ore).Values.Sum();
+                        }
+                    return Tuple.Create(f.veinCount,contacts,f.entityCount,GroundNews.Removals(f));
+                }
+                internal void DenseMiss(ImportOrder o,string reason)
+                {
+                    int key=o.World.id*10+o.Ore-1000,n;
+                    long until;
+                    var halted=o.Site==null ? null : o.Site.Ring;
+                    if(halted!=null && reason=="interrupted" && ++halted.Stops>=2 && !halted.Started) o.Site.Ring=halted=null;
+                    if(ringRetry.TryGetValue(key,out until) && until>GameMain.gameTick) return;
+                    ringMisses.TryGetValue(key,out n);
+                    if(o.Site!=null && o.Site.Ring!=null && !o.Site.Ring.Started && n>=2)
+                        o.Site.Ring=null;
+                    if(reason=="no worthwhile route" && o.World.factory!=null)
+                        ringEmpty[key]=Tuple.Create(o.Site.Miner,new SurfaceGround.SiteState(o.World.factory));
+                    ringStates[key]=RingState(o.World,o.Ore);
+                    ringMisses[key]=Math.Min(6,n+1);
+                    // Miners without a belt wait at home for nobody.
+                    // A rebuild that ended half way left fewer miners than before. It must not wait for hours.
+                    int most=reason=="recovery ended" || reason=="recovered incomplete lane" ? 2 : 6;
+                    ringRetry[key]=GameMain.gameTick+(halted!=null && halted.Started ? 36000L : 36000L<<Math.Max(0,Math.Min(most,n)));
+                    Note("dense refused planet="+o.World.id+" reason="+reason+" places="+o.Places+" lanes="+o.Routed+
+                        " best="+o.Best+"/"+o.Coverage+" why="+o.Why+" next="+ringRetry[key]+" ore="+o.Ore);
+                }
+                private bool RingPaused(PlanetData p,int ore)
+                {
+                    long until;
+                    int key=p.id*10+ore-1000;
+                    Tuple<int,int,int,int> state;
+                    if(ringStates.TryGetValue(key,out state))
+                    {
+                        var now=RingState(p,ore);
+                        // A planet seen for the first time only gives the comparison its start.
+                        if(state==null) ringStates[key]=now;
+                        // New buildings never make room. Dry veins, lost contacts and removals do.
+                        else if(now==null || now.Item1!=state.Item1 || now.Item2<state.Item2 || now.Item3<state.Item3 || now.Item4!=state.Item4)
+                        {
+                            ringStates.Remove(key); ringRetry.Remove(key); ringEmpty.Remove(key); ringMisses.Remove(key);
+                            Note("dense changed planet="+p.id+" ore="+ore);
+                        }
+                    }
+                    return ringRetry.TryGetValue(key,out until) && GameMain.gameTick<until;
+                }
+                internal bool FiniteBank(int ore)
+                {
+                    return GameMain.history.miningCostRate>0 && !GameMain.data.gameDesc.isInfiniteResource &&
+                        RemoteMineSite.Scarce(b.f.planet,ore,RingTarget(ore));
+                }
+                private double RingTarget(int ore)
+                {
+                    return ore>=1003 ? TargetRate(ore) : Math.Max(b.used.At(ore),b.Required(b.totalNeed,ore))-
+                        Math.Max(0,b.Supply(ore)-Landed(ore));
+                }
+                internal double DenseNeed(int ore)
+                {
+                    if(GameMain.history.miningCostRate==0 || GameMain.data.gameDesc.isInfiniteResource || active!=null)
+                        return SharedNeed(ore);
+                    return b.Covered(ore) || ore>=1003 && b.Covered(ore+102) ? 0 :
+                        RingTarget(ore)-Math.Max(Landed(ore),SourceRate(ore));
+                }
+                private bool EarlyRing()
+                {
+                    long now=GameMain.gameTick;
+                    if(now<nextDense || b.hub==null || !b.ImportStands || !Ready("MineFleet") ||
+                        GameMain.history.miningCostRate<=0 || GameMain.data.gameDesc.isInfiniteResource) return false;
+                    nextDense=now+1800;
+                    foreach(int ore in new[]{1003,1004,1001,1002})
+                    {
+                        if(ore>=1003 && !Inlet(ore) || DemandSlot(OrePort(shortages.FirstOrDefault(q=>q.Item==ore)),ore)<0 ||
+                            !b.parent.owner.SitesFor(ImportOrder.ClaimKey(ore)).Any(c=>c.Station>0) || !FiniteBank(ore)) continue;
+                        if(!MineLimit(ore) || PendingMine(ore)!=null || UnfinishedMine(ore,true)!=null) continue;
+                        foreach(var c in b.parent.owner.SitesFor(ImportOrder.ClaimKey(ore)))
+                        {
+                            if(c.Station==0 || c.Ring!=null) continue;
+                            var jobs=new List<ImportOrder>();
+                            if(!Widen(jobs,ore,c)) continue;
+                            if(Send(jobs))
+                            {
+                                Note("dense early planet="+c.Planet+" ore="+ore);
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }
+                private bool ResumeRing(int ore)
+                {
+                    foreach(var c in b.parent.owner.SitesFor(ImportOrder.ClaimKey(ore)))
+                    {
+                        if(c.Ring==null || !Ready("MineFleet") || ore>=1003 && !Inlet(ore) ||
+                            active==null && !c.Ring.Started && !MineLimit(ore)) continue;
+                        var jobs=new List<ImportOrder>();
+                        if(Widen(jobs,ore,c) && Send(jobs)) return true;
+                    }
+                    return false;
+                }
+                private bool Widen(List<ImportOrder> jobs,int ore,RemoteIndustry.Claim c)
+                {
+                    var p=GameMain.data.galaxy.PlanetById(c.Planet);
+                    if(jobs.Count!=0 || p==null || RingPaused(p,ore) || Refused(p) ||
+                        !ImportOrder.CanWiden(p,c,ore)) return false;
+                    if(c.Ring==null || !c.Ring.Started)
+                    {
+                        foreach(int other in new[]{1003,1004})
+                            if(other!=ore && Inlet(other) && Living(other)==0 && !b.Covered(other+102) &&
+                                !b.parent.owner.SitesFor(other).Any(x=>x.Station>0 && visited.Contains(x))) return false;
+                    }
+                    double demand=DenseNeed(ore);
+                    if(demand<=0 && (c.Ring==null || !c.Ring.Started) &&
+                        (GameMain.history.miningCostRate==0 || GameMain.data.gameDesc.isInfiniteResource)) return false;
+                    int need=Math.Max(1,(int)Math.Ceiling(demand/(30d*GameMain.history.miningSpeedScale)));
+                    int key=p.id*10+ore-1000,n;
+                    Tuple<int,SurfaceGround.SiteState> empty;
+                    if(c.Ring==null && ringEmpty.TryGetValue(key,out empty) && empty.Item1==c.Miner &&
+                        empty.Item2.Matches(p.factory) && ringMisses.TryGetValue(key,out n) && n<4)
+                    {
+                        DenseMiss(new ImportOrder(p,c,ore),"unchanged");
+                        return false;
+                    }
+                    jobs.Add(new ImportOrder(p,c,ore){Dense=need});
+                    return true;
+                }
                 private bool Outpost(List<ImportOrder> jobs,int ore)
                 {
                     if(ore<=1002 && b.Covered(ore) || active==null && (ore==1003 || ore==1004) && PlayerStock.Grown(b.f)) return false;
                     if(active==null && ore>=1003 && b.parent.owner.OtherRate(b.f.planet,ore)>=TargetRate(ore)) return false;
+                    bool dense=RemoteMineSite.Scarce(b.f.planet,ore,RingTarget(ore));
+                    if(dense && jobs.Count!=0 || jobs.Any(o=>o.Dense>0)) return false;
                     int count=Living(ore);
                     var owner=b.parent.owner;
                     int key=ImportOrder.ClaimKey(ore);
@@ -7386,6 +8480,12 @@ namespace DspLayoutPlanner
                     // outposts are branches, as for silicon and titanium.
                     var first=owner.LiveFirst(key);
                     var unfinished=Independent ? PendingMine(ore) : null;
+                    if(dense && unfinished==null && !Renewal(ore))
+                    {
+                        foreach(var c in owner.SitesFor(key).OrderByDescending(x=>x.Ring!=null))
+                            if(Widen(jobs,ore,c)) return true;
+                        if(active==null && DenseNeed(ore)<=0) return false;
+                    }
                     PlanetData alternative=null;
                     if(active!=null && Independent && unfinished==null)
                     {
@@ -7414,14 +8514,30 @@ namespace DspLayoutPlanner
                         Opens(owner,c,ore)) ?? new RemoteIndustry.Claim() : first;
                     if(unfinished!=null) { claim=unfinished; branch=owner.BranchNumber(claim)>0; }
                     if(visited.Contains(claim) || jobs.Any(j=>j.Site==claim)) return false;
+                    // A mixed primary can take the last unclaimed vein. Only
+                    // revisit that fallback after the ordinary shortlist is empty.
+                    bool shared=claim.Miner==0 && owner.SitesFor(key).Any(c=>c.Shared);
+                    // A mine in its last hours still delivers in full. Its successor
+                    // must not wait until it has run dry.
+                    if(shared && !Renewal(ore) && SharedNeed(ore)<=0) return false;
                     var world=claim.Miner>0 ? GameMain.data.galaxy.PlanetById(claim.Planet) : alternative ?? Source(ore);
+                    if(world==null && shared)
+                        world=owner.SitesFor(key).Where(c=>c.Shared && !fading.Contains(c))
+                            .Select(c=>GameMain.data.galaxy.PlanetById(c.Planet)).Distinct()
+                            .FirstOrDefault(p=>ImportOrder.PoweredWorld(p) && p.star==b.f.planet.star && p!=b.f.planet &&
+                                !Refused(p) && !Barren(p,ore) && RemoteTerrain.Available(p) && p.factory!=null && p.factory.veinPool!=null &&
+                                p.factory.factorySystem!=null && p.factory.veinPool.Take(p.factory.veinCursor)
+                                    .Any(v=>v.minerCount>0 && RemoteMineSite.Shareable(p.factory,v,ore)));
                     if(Independent && claim.Miner>0 && (world==null || !claim.Matches(world.factory,false) ||
                         claim.Station>0 && claim.Port(world.factory,claim.Gid)==null)) return false;
                     if(active!=null && world!=null && !Refused(world) && claim.Station==0 &&
                         !MineFunded(2,1)) { active.Reason=active.Reason ?? "성간 물류 기지 재료 대기"; return false; }
-                    if(world==null || Refused(world) || jobs.Count>0 && world!=jobs[0].World ||
+                    if(world==null || Refused(world) || claim.Miner==0 && Barren(world,ore) || jobs.Count>0 && world!=jobs[0].World ||
                         !MineFunded(2*(jobs.Count+1),(claim.Station>0 ? 0 : 1)+jobs.Count(j=>j.New && j.Site.Station==0))) return false;
                     var job=new ImportOrder(world,claim,ore){ New=true, Branch=branch };
+                    if(dense && !RingPaused(world,ore))
+                        job.Dense=Math.Max(1,(int)Math.Ceiling((active!=null ? Math.Max(DenseNeed(ore),TargetRate(ore)-Landed(ore)) : DenseNeed(ore))/
+                            (30d*GameMain.history.miningSpeedScale)));
                     if(!job.CanStart(owner)) return false;
                     if(unfinished!=null) Note("resume ore="+ore+" planet="+claim.Planet+" miner="+claim.Miner+" gid="+claim.Gid);
                     if(Renewal(ore))
@@ -7439,6 +8555,23 @@ namespace DspLayoutPlanner
                     var world=c.Miner>0 ? GameMain.data.galaxy.PlanetById(c.Planet) : Source(ore);
                     return world!=null && !Refused(world) && new ImportOrder(world,c,ore){ New=true, Branch=owner.BranchNumber(c)>0 }.CanStart(owner);
                 }
+                // Use the shortage planner's ore duty, including buyers whose
+                // smelters have yet to catch up. Count each live contact once.
+                internal double SharedNeed(int ore)
+                {
+                    if(ore<1001 || ore>1004 || b.Covered(ore)) return 0;
+                    double goal=Math.Max(b.used.At(ore),b.Required(b.totalNeed,ore));
+                    if(ore<=1002) goal-=Math.Max(0,b.Supply(ore)-Landed(ore));
+                    else
+                    {
+                        if(b.Covered(ore+102)) return 0;
+                        int target=TargetRate(ore);
+                        goal=goal>0 ? Math.Min(target,goal) : active!=null && active.Item==ore ? target : 0;
+                        if(active!=null && active.Item==ore && active.Early!=0)
+                            goal=Math.Max(goal,2*(b.used.At(ore+102)-ImportedBars(ore+102)));
+                    }
+                    return goal-Math.Max(Landed(ore),SourceRate(ore));
+                }
                 private int SourceRate(int ore)
                 {
                     int contacts=0;
@@ -7453,7 +8586,8 @@ namespace DspLayoutPlanner
                             !RemoteIndustry.Supplying(p.factory,c,ore)) continue;
                         contacts+=ImportLane.ContactsAt(p.factory,c,ore).Values.Sum();
                     }
-                    return (int)(contacts*30*GameMain.history.miningSpeedScale+b.parent.owner.OtherRate(b.f.planet,ore));
+                    return (int)Math.Max(0,contacts*30*GameMain.history.miningSpeedScale+b.parent.owner.OtherRate(b.f.planet,ore)-
+                        2*ImportedBars(ore+102));
                 }
                 // Twenty minutes of the five-colour draw, as ingots.
                 private bool Low(int ore,int bar)
@@ -7484,6 +8618,7 @@ namespace DspLayoutPlanner
                 internal bool Plan()
                 {
                     if(GasInletDue()) return true;
+                    if(b.ImportStands && (ResumeRing(1003) || ResumeRing(1004) || ResumeRing(1001) || ResumeRing(1002) || EarlyRing())) return true;
                     if(!b.ImportStands || !HomePower && (b.Fleet<10 || !b.Fed(1303))) return false;
                     // The kits are in stock and the first study row is a dozen
                     // short jobs away. An expedition can wait for it.
@@ -7546,6 +8681,15 @@ namespace DspLayoutPlanner
                             if(!(ore==1003 ? silicon && !titaniumOnly : titanium) || b.parent.owner.OtherRate(b.f.planet,ore)>=TargetRate(ore)) continue;
                             if(fading.Contains(c) || visited.Contains(c) || b.parent.owner.BranchNumber(c)>0 || !ImportOrder.Valid(world,c,ore) ||
                                 jobs.Count!=0 && jobs[0].World!=world || !MineFunded(Math.Max(2,jobs.Count+1),0)) continue;
+                            if(RemoteMineSite.Scarce(b.f.planet,ore,RingTarget(ore)))
+                            {
+                                if(jobs.Count!=0) continue;
+                                if(Widen(jobs,ore,c)) return Send(jobs);
+                                // Without room for the dense plan the ordinary shafts
+                                // still help. Each claim is visited for them once.
+                                if(c.Ring!=null || DenseNeed(ore)<=0) continue;
+                                Note("ordinary shafts instead of the dense plan planet="+c.Planet+" ore="+ore);
+                            }
                             jobs.Add(new ImportOrder(world,c,ore));
                         }
                         // Until Green one iron mine will do. The flights
@@ -7668,7 +8812,10 @@ namespace DspLayoutPlanner
                     if(required)
                     {
                         active.Reason="원정 자재 · "+LayoutPlanner.ItemName(item)+" 부족";
-                        b.kitNeeds["MineFleet"]=new Dictionary<int,int>{{item,units}};
+                        string key=b.quoteRow=="Landing" || b.quoteRow=="ImportShips" ? b.quoteRow : "MineFleet";
+                        var parts=new Dictionary<int,int>{{item,units}};
+                        if(key=="MineFleet" && active.Item!=1120) MineRequest(active,parts);
+                        else b.kitNeeds[key]=parts;
                     }
                     return false;
                 }
@@ -7681,6 +8828,7 @@ namespace DspLayoutPlanner
                 }
                 internal int Kept(int item,int held)
                 {
+                    if(RackWaiting && (item==2206 || item==2207 || item==ItemProto.stationCollectorId)) return held;
                     // Escort inventory is sampled before the controller is closed.
                     if(item==1004 && held>=80 && courier!=null && PlayerStock.Grown(b.f)) return Math.Min(held,800);
                     int due;
@@ -7698,30 +8846,302 @@ namespace DspLayoutPlanner
                 }
                 private bool MineFunded(int ships,int towers)
                 {
-                    return ExpeditionBill(active!=null || HomePower ? (Ships(OrePort(active))>0 ? 0 : 1) : ships,towers,true);
+                    return b.QuoteParts("MineFleet",()=>ExpeditionBill(
+                        active!=null || HomePower ? (Ships(OrePort(active))>0 ? 0 : 1) : ships,towers,true));
                 }
                 private bool Send(List<ImportOrder> jobs)
+                {
+                    return b.QuoteParts("MineFleet",()=>CheckDispatch(jobs));
+                }
+                // A failed Diamond search is only a reason to look. Recheck
+                // sustained demand, graphite service and a paid two-way berth.
+                private long diamondUntil,diamondNext;
+                private int diamondPlanet,diamondGid,diamondHome;
+                private RemoteSmelter.DiamondRow diamondRow;
+                private StationComponent diamondDock,diamondBuyer;
+                private int lastCarbon,lastDiamond,usedCarbon,madeDiamond,diamondIndex,lastReceived,receivedDiamond;
+                private long diamondMark;
+                private double diamondRate;
+                private readonly Dictionary<int,long> diamondRetry=new Dictionary<int,long>();
+                internal void RefuseDiamond(int planet,string reason)
+                {
+                    diamondRetry[planet]=GameMain.gameTick+648000;
+                    Note("Diamond refused planet="+planet+" reason="+reason+" retry="+diamondRetry[planet]);
+                }
+                internal void RecordDiamond(int planet,RemoteSmelter.DiamondRow row)
+                {
+                    diamondRow=row;
+                    diamondPlanet=row==null ? 0 : planet;
+                    if(row==null)
+                    {
+                        diamondUntil=0;
+                        RefuseDiamond(planet,"recovered");
+                    }
+                    else Note("Diamond receipt planet="+planet+" parts="+row.Next+" recovery="+row.Removing);
+                }
+                internal bool DiamondDue
+                {
+                    get { return diamondGid==0 && GameMain.gameTick>=diamondNext &&
+                        (diamondRow!=null || diamondPlanet==0 && GameMain.gameTick<diamondUntil); }
+                }
+                internal void DiamondAtHome() { diamondUntil=0; }
+                internal void DiamondGround(long retry)
+                {
+                    if(diamondPlanet!=0) return;
+                    diamondUntil=Math.Max(GameMain.gameTick,retry)+108000;
+                    Note("Diamond ground miss usedPM="+b.used.At(1112)+" dry="+b.DryInput(1112));
+                }
+                private IEnumerable<int> DiamondSlots(StationComponent h)
+                {
+                    for(int i=0;i<h.storage.Length;i++)
+                    {
+                        var s=h.storage[i];
+                        if(!b.PrivateSlot(h,i) && s.itemId==0 && s.count==0 && s.keepMode==0 &&
+                            s.localOrder==0 && s.remoteOrder==0 && !h.slots.Any(p=>p.beltId>0 && p.storageIdx==i+1)) yield return i;
+                    }
+                }
+                internal bool DiamondBerth(StationComponent h)
+                {
+                    return Ours(h) && h.storage!=null && h.slots!=null && landings.Contains(h) &&
+                        b.parent.owner.Owns(b.f.planet,h) && Ships(h)>0 &&
+                        !h.storage.Any(s=>s.itemId==1109 || s.itemId==1112) && DiamondSlots(h).Count()>=2;
+                }
+                internal bool PlanDiamond()
+                {
+                    long now=GameMain.gameTick;
+                    if(!DiamondDue || active!=null || trip!=null || !Ready("MineFleet") || !b.ImportStands ||
+                        !GameMain.history.RecipeUnlocked(60)) return false;
+                    diamondNext=now+1800;
+                    bool resume=diamondRow!=null;
+                    if(!resume && (!b.OrderAllowed("Diamond") || b.used.At(1112)<=0 ||
+                        !b.DryFor(1112,7200) || b.Covered(1112) || b.Available(1109)<GameMain.history.logisticShipCarries+
+                        2*b.used.At(1109) || InStock(1107)<(InStock(Stellar)>0 ? 40 : 80) ||
+                        !MineFunded(0,1) || GuardTower("Diamond",0,1))) return false;
+                    var world=resume ? GameMain.data.galaxy.PlanetById(diamondPlanet) : b.DiamondPlanet(diamondRetry);
+                    if(world==null || !RemoteTerrain.Idle(world) || world.factory==null ||
+                        CompanionConstruction.Recent(world.factory)) return false;
+                    if(resume && !diamondRow.Recoverable(world.factory))
+                    {
+                        Note("Diamond stopped changed paid parts planet="+diamondPlanet);
+                        diamondRow=null; // keep the planet receipt, never replace a person's removal
+                        return false;
+                    }
+                    var port=landings.Where(h=>DiamondBerth(h) && Serviced(b.f,h)).OrderByDescending(Ships).FirstOrDefault();
+                    if(resume && diamondRow.Removing)
+                    {
+                        port=landings.FirstOrDefault(h=>Ours(h) && b.parent.owner.Owns(b.f.planet,h));
+                        var returns=diamondRow.Parts.Take(diamondRow.Next).GroupBy(p=>p.item.ID)
+                            .ToDictionary(g=>g.Key,g=>b.actor.package.GetItemCount(g.Key)+g.Count());
+                        returns[1405]=Math.Max(1,b.actor.package.GetItemCount(1405));
+                        returns[1109]=b.actor.package.GetItemCount(1109)+16;
+                        if(!StudyCargo.Fits(b.actor,returns)) return false;
+                    }
+                    if(port==null) return false;
+                    var order=new ImportOrder(world,new RemoteIndustry.Claim(),1112);
+                    var project=new RemoteProject(b,new List<ImportOrder>{order},port){diamond=diamondRow};
+                    var bill=project.ManifestBill();
+                    if(!StudyCargo.Fits(b.actor,bill)) { project.Dispose(); return false; }
+                    if(resume) Note("Diamond resume planet="+world.id+" at="+diamondRow.Next+
+                        " recovery="+diamondRow.Removing+" pieces="+(bill.Values.Sum()-1));
+                    diamondNext=now+108000;
+                    Note("Diamond dispatch planet="+world.id+" land="+world.landPercent.ToString("0.00")+
+                        " wind="+world.windStrength+" distance="+(int)(world.uPosition-b.f.planet.uPosition).magnitude+
+                        " home="+port.gid+" ships="+Ships(port)+" usedPM="+b.used.At(1112)+" graphite="+b.Available(1109));
+                    trip=project;
+                    b.name="MineFleet"; b.start=now;
+                    b.attempts.TryGetValue(b.name,out b.failures);
+                    StartManifest(bill);
+                    return true;
+                }
+                internal void LandDiamond(StationComponent port,StationComponent remote,RemoteSmelter.DiamondRow row)
+                {
+                    if(!DiamondBerth(port)) throw new ProductionSiteUnavailable("Diamond landing changed");
+                    var slots=DiamondSlots(port).Take(2).ToArray();
+                    b.f.transport.SetStationStorage(port.id,slots[0],1109,2000,ELogisticStorage.Demand,ELogisticStorage.Supply,b.actor);
+                    b.f.transport.SetStationStorage(port.id,slots[1],1112,3000,ELogisticStorage.Supply,ELogisticStorage.Demand,b.actor);
+                    b.RememberSettings(port);
+                    FactoryStock.Changed(b.f);
+                    b.used.Accumulate(1109,90);
+                    diamondRow=row; diamondGid=remote.gid; diamondHome=port.gid; diamondPlanet=remote.planetId;
+                    diamondRate=90;
+                    Note("Diamond online planet="+diamondPlanet+" gid="+diamondGid+" home="+diamondHome+
+                        " furnaces=3 targetPM=90 parts="+row.Next);
+                }
+                private void WatchDiamond(long now)
+                {
+                    if(diamondRow==null || diamondGid<=0) return;
+                    if(now%600==0)
+                    {
+                        var world=GameMain.data.galaxy.PlanetById(diamondPlanet);
+                        if(world==null || world.loading || world.factoryLoading || world.factory==null) return;
+                        var f=world.factory;
+                        var h=RemoteOreStation.Lookup(f,diamondRow.Parts[0].objId);
+                        var buyer=landings.FirstOrDefault(z=>z!=null && z.gid==diamondHome);
+                        if(h==null || h.gid!=diamondGid || h.storage==null || h.storage.Length<2 ||
+                            h.storage[0].itemId!=1109 || h.storage[0].remoteLogic!=ELogisticStorage.Demand ||
+                            h.storage[1].itemId!=1112 || h.storage[1].remoteLogic!=ELogisticStorage.Supply ||
+                            !Ours(buyer) || DemandSlot(buyer,1112)<0 || !buyer.storage.Any(s=>s.itemId==1109 &&
+                            s.remoteLogic==ELogisticStorage.Supply) || !diamondRow.Intact(f))
+                        {
+                            Note("Diamond route changed gid="+diamondGid+" recentAttack="+CompanionConstruction.Recent(f));
+                            b.used.Accumulate(1109,-90);
+                            diamondRate=0; diamondDock=diamondBuyer=null; diamondRow=null;
+                            return;
+                        }
+                        if(diamondDock!=h)
+                        {
+                            diamondDock=h; lastCarbon=h.storage[0].count; lastDiamond=h.storage[1].count; diamondMark=now;
+                            diamondBuyer=buyer; diamondIndex=DemandSlot(buyer,1112);
+                            lastReceived=buyer.storage[diamondIndex].count;
+                        }
+                    }
+                    if(diamondDock==null || diamondDock.storage==null || diamondDock.storage.Length<2 ||
+                        diamondBuyer==null || diamondBuyer.storage==null || diamondBuyer.storage.Length<=diamondIndex ||
+                        diamondBuyer.storage[diamondIndex].itemId!=1112) return;
+                    int held=diamondBuyer.storage[diamondIndex].count;
+                    receivedDiamond+=Math.Max(0,held-lastReceived);
+                    lastReceived=held;
+                    int carbon=diamondDock.storage[0].count,stones=diamondDock.storage[1].count;
+                    usedCarbon+=Math.Max(0,lastCarbon-carbon);
+                    madeDiamond+=Math.Max(0,stones-lastDiamond);
+                    lastCarbon=carbon; lastDiamond=stones;
+                    if(now-diamondMark<36000) return;
+                    double mins=(now-diamondMark)/3600d;
+                    diamondRate=diamondDock.storage[1].max>0 && stones>=.95*diamondDock.storage[1].max ?
+                        90 : Math.Min(90,madeDiamond/mins);
+                    Note("Diamond flow gid="+diamondGid+" graphitePM="+(usedCarbon/mins).ToString("0.#")+
+                        " madePM="+(madeDiamond/mins).ToString("0.#")+" capacityPM="+diamondRate.ToString("0.#")+" received="+receivedDiamond+" stock="+carbon+"/"+stones);
+                    diamondMark=now; usedCarbon=madeDiamond=receivedDiamond=0;
+                }
+                internal StationComponent IngotPort(int item,bool demand)
+                {
+                    foreach(var h in landings)
+                    {
+                        if(!Ours(h) || h.storage==null || b.PrivateItem(h,item) || !demand && !Serviced(b.f,h)) continue;
+                        for(int i=0;i<h.storage.Length;i++)
+                        {
+                            var s=h.storage[i];
+                            if(s.itemId==item && s.max>0 && s.keepMode==0 && !b.PrivateSlot(h,i) &&
+                                s.localLogic==ELogisticStorage.Supply && (s.remoteLogic==ELogisticStorage.Demand ||
+                                !demand && s.remoteLogic==ELogisticStorage.None)) return h;
+                        }
+                    }
+                    return null;
+                }
+                private void PackSmelting(List<ImportOrder> jobs)
+                {
+                    foreach(var o in jobs)
+                    {
+                        if(o.Refill || o.Repair>0 || o.Ore!=1003 && o.Ore!=1004 || o.World.star!=b.f.planet.star || o.Site.Mills.Count>0) continue;
+                        int bar=o.Ore+102;
+                        var port=IngotPort(bar,true) ?? IngotPort(bar,false);
+                        int generator=o.World.windStrength>0 ? 2203 : 2205;
+                        long power=(long)(LDB.items.Select(generator).prefabDesc.genEnergyPerTick*
+                            (generator==2203 ? o.World.windStrength : .45f*o.World.luminosity));
+                        int units=power<=0 ? 99 : (int)Math.Ceiling((double)RemoteProject.FurnaceLoad()/power);
+                        int load=GameMain.history.logisticShipCarries;
+                        // One hour of service, pricing only incremental drone
+                        // flights. The mine trip and both towers are already paid.
+                        double freight=port==null ? 0 : 30d*FreightNetwork.FlightSeconds(b.f.planet,o.World,port,bar,GameMain.history)/load;
+                        double work=(34+units)*ConstructionRecovery.PartTicks(b.actor)/3600d;
+                        if(port!=null && !b.Covered(bar) && units<=4 && freight>=work &&
+                            (Ships(port)+o.Ships+(TripPort(jobs)==port ? trip.HomeTarget : 0))>0 &&
+                            GameMain.history.RecipeUnlocked(o.Ore==1003 ? 59 : 65))
+                        {
+                            o.Furnaces=3;
+                            var kit=trip.ManifestBill();
+                            int ships;
+                            if(kit.TryGetValue(5002,out ships) && ships==0) kit.Remove(5002);
+                            if(!trip.RoomForMills(kit)) o.Furnaces=0;
+                        }
+                        Note("mill quote ore="+o.Ore+" planet="+o.World.id+" units="+o.Furnaces+" grid="+units+
+                            " buyer="+(port==null ? 0 : port.gid)+" shipMin="+freight.ToString("0.00")+" buildMin="+work.ToString("0.00"));
+                    }
+                }
+                private bool BarLandingsFull(int item,StationComponent remote)
+                {
+                    bool full=false;
+                    foreach(var h in landings)
+                    {
+                        if(!Ours(h) || Ships(h)+Ships(remote)==0) continue;
+                        int i=DemandSlot(h,item);
+                        if(i<0) continue;
+                        var s=h.storage[i];
+                        if(s.localLogic!=ELogisticStorage.Supply || s.keepMode!=0) continue;
+                        if(s.count<s.max || s.remoteDemandCount>0) return false;
+                        full=true;
+                    }
+                    return full;
+                }
+                internal bool CanReceiveBars(int item,StationComponent remote)
+                {
+                    var port=IngotPort(item,true) ?? IngotPort(item,false);
+                    return port!=null && remote!=null && Ships(port)+Ships(remote)>0;
+                }
+                internal void OpenBarSlot(int item)
+                {
+                    if(IngotPort(item,true)!=null) return;
+                    var port=IngotPort(item,false);
+                    if(port==null) return;
+                    int i=Array.FindIndex(port.storage,s=>s.itemId==item);
+                    b.f.transport.SetStationStorage(port.id,i,item,ImportStationPower.SlotLimit(Math.Max(3000,port.storage[i].max)),
+                        ELogisticStorage.Supply,ELogisticStorage.Demand,b.actor);
+                    b.RememberSettings(port);
+                    FactoryStock.Changed(b.f);
+                    Note("mill receiver item="+item+" gid="+port.gid+" fleet="+Ships(port));
+                }
+                private bool CheckDispatch(List<ImportOrder> jobs)
                 {
                     // The receivers also send ships. Do not wait for 400
                     // alloy when one paid lot can serve two opening mines.
                     int towers=jobs.Count(j=>j.New && j.Site.Station==0);
                     if((YoungLanding || !jobs.Any(j=>j.Ore==1004)) && GuardTower("MineFleet",0,towers)) return false;
                     // Shortage orders use the existing receiver. Other orders retain the 150 MW rule.
-                    bool fetch=active!=null || HomePower;
-                    var port=OrePort(active);
+                    bool warp=jobs[0].World.star!=b.f.planet.star;
+                    bool fetch=warp || active!=null || HomePower;
+                    var port=TripPort(jobs);
+                    if(warp && (port==null || jobs.Count!=1 || Ships(port)==0)) return false;
                     int homeLot=0;
+                    var ring=jobs[0].Dense>0 ? jobs[0] : null;
+                    if(ring!=null && (port==null || port.storage==null || !b.parent.owner.Owns(b.f.planet,port))) return false;
+                    int shipsNeeded=0;
+                    if(ring!=null)
+                    {
+                        double seconds=FreightNetwork.FlightSeconds(b.f.planet,ring.World,port,ring.Ore,GameMain.history);
+                        // Existing mines have no bill yet. Bound the available fleet
+                        // here, then price the actual stage once the survey returns.
+                        shipsNeeded=!ring.New ? 20 : Math.Max(1,StationSupply.ShipsNeeded(RingTarget(ring.Ore),seconds,
+                            GameMain.history.logisticShipCarries,.8));
+                    }
                     if(fetch)
                     {
-                        if(port.workShipDatas==null || !ExpeditionBill(0,towers,false)) return false;
-                        homeLot=Math.Max(0,Math.Min(Independent ? 2 : 10,port.workShipDatas.Length)-Ships(port));
+                        if(port.workShipDatas==null || (ring==null || ring.New || Ships(port)==0) && !ExpeditionBill(0,towers,false)) return false;
+                        homeLot=Math.Max(0,Math.Min(ring!=null ? Math.Min(10,shipsNeeded) : Independent ? 2 : 10,port.workShipDatas.Length)-Ships(port));
                         while(homeLot>0 && !ExpeditionBill(homeLot,towers,false)) homeLot--;
                         if(Ships(port)+homeLot==0) return false;
-                        Note("home pickup gid="+port.gid+" fleet="+Ships(port)+" buy="+homeLot+" planet="+jobs[0].World.id);
+                        if(ring==null || ring.New)
+                            Note("home pickup gid="+port.gid+" fleet="+Ships(port)+" buy="+homeLot+" planet="+jobs[0].World.id);
                     }
-                    int fleet=fetch ? 0 : jobs.Count*10;
+                    int fleet=fetch || ring!=null ? 0 : jobs.Count*10;
                     while(!fetch && fleet>=2 && !Funded(fleet,towers)) fleet--;
-                    if(!fetch && fleet<Math.Max(2,jobs.Count)) return false;
-                    for(int i=0;i<jobs.Count;i++)
+                    if(ring==null && !fetch && fleet<Math.Max(2,jobs.Count)) return false;
+                    if(ring!=null)
+                    {
+                        var dock=ring.Site.Port(ring.World.factory,ring.Site.Gid);
+                        int standing=dock==null ? 0 : Ships(dock);
+                        int wanted=Math.Min(10,Math.Max(0,shipsNeeded-Ships(port)-homeLot));
+                        fleet=ring.Site.Ring!=null && ring.Site.Ring.Started ? 0 : Math.Max(0,wanted-standing);
+                        while(fleet>0 && !ExpeditionBill(fleet+homeLot,towers,false)) fleet--;
+                        if(fleet+standing+Ships(port)+homeLot<=0) return false;
+                        ring.Ships=fleet+standing;
+                        int missed;
+                        ringMisses.TryGetValue(ring.World.id*10+ring.Ore-1000,out missed);
+                        int free=StudyCargo.FreeSlots(b.actor.package);
+                        int limit=free<6 || missed>0 ? 3 : b.KitStock(2001)<200 && b.KitStock(2301)<4 ? 6 : 11;
+                        ring.Limit=Math.Max(1,Math.Min(ring.Dense,limit));
+                        if(ring.New && Ships(port)+homeLot+standing>0 && (missed>0 || free<6)) ring.Ships=standing;
+                    }
+                    else for(int i=0;i<jobs.Count;i++)
                         jobs[i].Ships=fleet/jobs.Count+(i<fleet%jobs.Count ? 1 : 0);
                     string priorName=b.name;
                     long priorStart=b.start;
@@ -7729,9 +9149,24 @@ namespace DspLayoutPlanner
                     b.name="MineFleet";
                     b.start=GameMain.gameTick;
                     b.attempts.TryGetValue(b.name,out b.failures);
-                    PackFuel(jobs);
+                    if(ring!=null && !ring.New)
+                    {
+                        trip=new RemoteProject(b,jobs,port){HomeTarget=homeLot>0 ? Ships(port)+homeLot : 0,QuotingRing=true};
+                        b.phase="flight";
+                        return true;
+                    }
+                    if(!warp) PackFuel(jobs);
                     trip=new RemoteProject(b,jobs,port){HomeTarget=homeLot>0 ? Ships(port)+homeLot : 0};
+                    PackSmelting(jobs);
                     var bill=trip.ManifestBill();
+                    if(ring!=null && ring.Site.Ring==null)
+                    {
+                        while(ring.Limit>1 && !StudyCargo.Fits(b.actor,bill))
+                        {
+                            ring.Limit--;
+                            bill=trip.ManifestBill();
+                        }
+                    }
                     bool fits=trip.FitFuel(bill,int.MaxValue);
                     if(MakeRoom(trip))
                     {
@@ -7745,13 +9180,34 @@ namespace DspLayoutPlanner
                     StartManifest(bill);
                     return true;
                 }
+                // A further trip takes twelve minutes, a lane more in this one some seconds at the forge.
+                private bool InReach(Dictionary<int,int> bill)
+                {
+                    if(bill.All(p=>b.KitStock(p.Key)>=p.Value)) return true;
+                    long work=0;
+                    foreach(var w in new FabricationPlan(id=>(int)Math.Min(int.MaxValue,b.KitStock(id)),
+                        id=>AutoBuilder.FabricationRecipes(GameMain.history,id,false).ToArray(),id=>false,false).Build(bill))
+                    {
+                        if(w.Recipe==null || !w.Recipe.Handcraft) return false;
+                        work+=(long)w.Recipe.Duration*w.Batches;
+                    }
+                    return work<=10800;
+                }
                 internal bool Advance()
                 {
                     if(active!=null && (!Inlet(active.Item) || GameMain.gameTick-b.start>108000))
                         throw new ProductionSiteUnavailable("ore receiver changed or timed out");
+                    if(trip.QuotingRing)
+                    {
+                        if(!trip.RingQuoted) { trip.Tick(); return true; }
+                        var stage=trip.StageBill(InReach);
+                        PackSmelting(trip.Orders);
+                        StartManifest(trip.Orders[0].Furnaces>0 ? trip.ManifestBill() : stage);
+                        return true;
+                    }
                     if(trip.HomeTarget>0)
                     {
-                        var port=OrePort(active);
+                        var port=TripPort(trip.Orders);
                         if(!b.parent.owner.Owns(b.f.planet,port))
                             throw new ProductionSiteUnavailable("home berth changed");
                         if(!b.Near(port)) return true;
@@ -7762,6 +9218,7 @@ namespace DspLayoutPlanner
                         Note("home staffed gid="+port.gid+" fleet="+Ships(port));
                         trip.HomeTarget=0;
                     }
+                    if(trip.StellarTrip && trip.Left==0 && !LoadWarpKit()) return true;
                     long left=trip.Left;
                     trip.Tick();
                     if(active!=null) Departure(trip,left,trip.Orders[0].World.id);
@@ -7796,6 +9253,7 @@ namespace DspLayoutPlanner
                     if(active!=null) FinishShortage();
                     if(b.name=="GasFleet")
                     {
+                        if(!RackWaiting) rackSince=rackCheck=0;
                         gasWork+=GameMain.gameTick-b.start;
                         Note("gas workTicks="+gasWork+" installed="+gas.Receipts.Count);
                     }
@@ -7818,7 +9276,14 @@ namespace DspLayoutPlanner
                         carrier.Dispose(); carrier=null;
                     }
                     if(trip==null) return;
+                    if(trip.Orders[0].Ore==1112 && !trip.Complete && diamondGid==0 && diamondRow!=null &&
+                        b.parent.PendingRecord==null)
+                    {
+                        diamondNext=GameMain.gameTick+36000;
+                        Note("Diamond parked planet="+diamondPlanet+" parts="+diamondRow.Next+" recovery="+diamondRow.Removing);
+                    }
                     var home=trip.Left==0 && b.parent.PendingRecord==null ? trip.Orders.FirstOrDefault() : null;
+                    if(home!=null && home.Dense>0) DenseMiss(home,"preparation");
                     if(home!=null && home.Site!=null && !home.New && !home.Refill &&
                         (home.Repair>0 || home.FuelOnly || home.Site.WindReturn))
                     {
@@ -7832,7 +9297,7 @@ namespace DspLayoutPlanner
                         long ticks=GameMain.gameTick-trip.Left;
                         absent+=ticks;
                         var mended=trip.Orders.FirstOrDefault(o=>o.Site!=null && !o.Refill && (o.Repair>0 || o.FuelOnly));
-                        if(mended!=null)
+                        if(mended!=null && !mended.Site.Mills.Any(m=>m.Entity==mended.Anchor))
                         {
                             Queue<long> times;
                             if(!repairTimes.TryGetValue(mended.Site.Gid,out times)) repairTimes[mended.Site.Gid]=times=new Queue<long>();
@@ -7845,15 +9310,40 @@ namespace DspLayoutPlanner
                                 repair=new ImportOrder(order.World,order.Site,order.Ore){Repair=order.Repair,Anchor=order.Anchor};
                                 continue;
                             }
+                            if(order.Repair>0 && !order.Done && !order.Refill && order.Site.Mills.Any(m=>m.Entity==order.Anchor))
+                            {
+                                order.Site.RepairSent=false;
+                                if(b.parent.PendingRecord==null && trip.InterruptedRepair) DelayMill(order.Site.Gid);
+                                continue;
+                            }
+                            if(order.Repair>0 && !order.Done && !order.Refill && trip.InterruptedRepair && b.parent.PendingRecord==null)
+                            {
+                                order.Site.RepairSent=false;
+                                repairPause[order.Site.Gid]=GameMain.gameTick+216000;
+                                Note("repair interrupted gid="+order.Site.Gid+" retry="+repairPause[order.Site.Gid]);
+                            }
                             if(order.Repair>0 && order.Done && !order.Refill) order.Site.RepairSent=false;
                             if(order.Repair>0 || order.Refill) continue;
                             if(!order.Done)
                             {
-                                if(order.New && !Refused(order.World)) Refuse(order.World.id);
+                                if(order.New && order.Empty && order.World.factory!=null) NoteBarren(order);
+                                else if(order.Dense>0) DenseMiss(order,"interrupted");
+                                else if(order.New && !Refused(order.World)) Refuse(order.World.id);
                                 continue;
                             }
                             if(!Refused(order.World)) refusals.Remove(order.World.id);
                             if(order.Site.Station==0 || !b.parent.owner.SitesFor(order.Key).Contains(order.Site)) continue;
+                            if(order.Dense>0)
+                            {
+                                int key=order.World.id*10+order.Ore-1000;
+                                ringMisses.Remove(key); ringEmpty.Remove(key); ringRetry.Remove(key);
+                                if(!order.New && order.Site.Ring==null && GameMain.history.miningCostRate>0 &&
+                                    !GameMain.data.gameDesc.isInfiniteResource)
+                                {
+                                    ringStates[key]=RingState(order.World,order.Ore);
+                                    ringRetry[key]=GameMain.gameTick+2304000L;
+                                }
+                            }
                             visited.Add(order.Site);
                             if(!order.New) continue;
                             if(order.Ore==1001 && homeIronDue && !homeIronCovered)
@@ -7882,10 +9372,10 @@ namespace DspLayoutPlanner
             }
             internal static void Configure(StationComponent station,StationComponent hub)
             {
-                station.deliveryShips=hub.deliveryShips;
-                station.tripRangeShips=hub.tripRangeShips;
+                station.deliveryShips=hub.deliveryShips<=1 ? 1 : Math.Min(100,(hub.deliveryShips+9)/10*10);
+                station.tripRangeShips=ImportStationPower.ShipRange(hub.tripRangeShips);
                 station.warperNecessary=hub.warperNecessary;
-                station.warpEnableDist=hub.warpEnableDist;
+                station.warpEnableDist=ImportStationPower.WarpDistance(hub.warpEnableDist);
             }
         }
     }

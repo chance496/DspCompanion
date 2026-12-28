@@ -6,6 +6,22 @@ using P = DspLayoutPlanner.PhaseADecisions;
 
 namespace DspLayoutPlanner
 {
+    // Keep only the last rendered line. Always read child status and localized
+    // names first so a changed order or language is visible on this very tick.
+    internal struct WorkCaption
+    {
+        private string first,second,third,fourth,line;
+        internal string Join(string a,string b,string c=null,string d=null)
+        {
+            if(line==null || first!=a || second!=b || third!=c || fourth!=d)
+            {
+                first=a; second=b; third=c; fourth=d;
+                line=string.Concat(a,b,c,d);
+            }
+            return line;
+        }
+    }
+
     internal sealed partial class AutoBuilder : IAutomaticConstruction
     {
         internal PhaseAState Phase;
@@ -30,6 +46,35 @@ namespace DspLayoutPlanner
         private readonly int productId;
         private readonly double target;
         private readonly long plannedQuantity;
+        internal long ReuseThrough;
+        private int reusedStock;
+
+        internal void ReportReuse(SupplyChainPlan.Order order,SupplyChainPlan.Order[] chain)
+        {
+            if(!Complete || ReuseThrough<=0 || !AutomationActor.IsCompanion || !CompanionNews.Listening) return;
+            if(reusedStock>0 && !chain.Any(o=>o.Product==reusedStock))
+            {
+                CompanionNews.Tell("reuse.stock",reusedStock);
+                return;
+            }
+            if(order.InstalledInputs.Count==0 || sources==null) return;
+            foreach(var p in built)
+            {
+                int tail=p.Key.inputObjId;
+                if(tail<=0 || !p.Key.desc.isBelt || p.Key.input!=null || FactoryStock.Generation(factory,p.Value)<=ReuseThrough) continue;
+                long stamp=FactoryStock.Generation(factory,tail);
+                if(stamp<=0 || stamp>ReuseThrough || factory.entityPool[tail].beltId<=0) continue;
+                int item;
+                var source=sources.FirstOrDefault(o=>o.EntityId==tail && o.SelfFed);
+                if(source==null || !order.InstalledInputs.TryGetValue(source.ItemId,out item) || item!=tail ||
+                    !source.HasCargo(factory)) continue;
+                bool output; int other,slot;
+                factory.ReadObjectConn(tail,0,out output,out other,out slot);
+                if(!output || other!=p.Value) continue;
+                CompanionNews.Tell("reuse.end",source.ItemId);
+                return;
+            }
+        }
         private readonly int machineId;
         internal bool AllowPowerExpansion;
         internal FactoryPowerSite PreparedPowerSite;
@@ -42,6 +87,8 @@ namespace DspLayoutPlanner
         private readonly FactorySiteMap.Anchor[] downstreamSupplies;
         private BuildPreview[] boxLinks = new BuildPreview[0];
         internal Func<MallStock.Box,bool> CheckDedicatedExport;
+        // A thermal row whose belts are paid is finished even if its box fills more slowly now.
+        internal Func<MallStock.Box,int,bool> KeepPaidFuel;
         internal bool RecheckUnpaidLayout;
         private readonly bool researchOnly;
         private readonly bool standalone;
@@ -56,6 +103,42 @@ namespace DspLayoutPlanner
         private readonly StationComponent stationBeltStart;
         internal StationComponent ReturnStation;
         internal Func<bool> LocalPortReady;
+        internal BuildPreview YellowOutlet;
+        internal string YellowDetails;
+        internal int RelievedInlet;
+        private long yellowApproach;
+
+        // Check the actual built belt, not a forecast port. Do this between
+        // drone waves while still near the hub, before walking down the line.
+        private bool SelectYellowOre(long tick)
+        {
+            int id;
+            if(!built.TryGetValue(YellowOutlet,out id)) return true;
+            var h=stationBeltStart;
+            int port=YellowOutlet.inputFromSlot;
+            if(!LocalPortReady() || id<=0 || id>=factory.entityCursor || factory.entityPool[id].id!=id)
+                throw new ProductionSiteUnavailable("home yellow outlet changed");
+            int slot=Array.FindIndex(h.storage,s=>s.itemId==1004 && s.remoteLogic==ELogisticStorage.Demand);
+            int belt=factory.entityPool[id].beltId;
+            if(slot<0 || !StationFeed.OutputPort(factory,h,port,belt,0) &&
+                !StationFeed.OutputPort(factory,h,port,belt,slot+1))
+                throw new ProductionSiteUnavailable("home yellow socket changed");
+            if(!WithinSelectRange(player,h.entityId))
+            {
+                if(yellowApproach!=0) throw new ProductionSiteUnavailable("home yellow selection range");
+                yellowApproach=tick;
+                var e=factory.entityPool[h.entityId];
+                walk=SurfaceWalk.BeginApproach(player,e.pos,StationPlacement.ApproachDistance(LDB.items.Select(e.protoId).prefabDesc),
+                    Math.Min(22,SelectRange(factory,e.id)-1));
+                return false;
+            }
+            lock(h.storage) h.slots[port].storageIdx=slot+1;
+            FactoryStock.Changed(factory);
+            Debug.Log("DSP Layout Planner site search: home yellow tick="+tick+YellowDetails+
+                " result=selected range="+(player.position-factory.entityPool[h.entityId].pos).magnitude.ToString("F1"));
+            YellowOutlet=null;
+            return true;
+        }
         internal BuildPreview ReturnTail;
         private readonly int existingMiner;
         private readonly Dictionary<int, long> packedBacklog;
@@ -185,7 +268,7 @@ namespace DspLayoutPlanner
             var f=worker.factory;
             var tanks=f.factoryStorage.tankPool;
             var tank=tanks[id];
-            if ((f.entityPool[tank.entityId].pos-worker.position).sqrMagnitude>64f) return 0;
+            if (!WithinSelectRange(worker,tank.entityId)) return 0;
             int inc,room=StudyCargo.CampaignRoom(worker,LDB.items.Select(item));
             int take=TankParcel(item,tank.fluidCount,tank.fluidCapacity,tank.fluidInc,room,due);
             if (take<=0) return 0;
@@ -325,6 +408,9 @@ namespace DspLayoutPlanner
                 if (!built.ContainsKey(part)) yield return part;
         }
         private BuildPreview[] pendingClearance;
+        private int clearanceWarm;
+        private BuildPreview[] reservationPlan;
+        private IEnumerator<int> reservations;
         private int changedSiteRetries;
         private OrderNode order;
         private SurfaceWalk walk;
@@ -364,6 +450,7 @@ namespace DspLayoutPlanner
         private long minePickupDeadline;
         private int collectingMine;
         private readonly Dictionary<int, long> mineOutletRetry = new Dictionary<int, long>();
+        private readonly Dictionary<int, long> outletPause = new Dictionary<int, long>();
         private ForgeTask craft;
         private ForgeTask forgeHead;
         private int forgeHeadTick, forgeHeadCount;
@@ -385,6 +472,118 @@ namespace DspLayoutPlanner
         private readonly int requestedStudyLevel;
         private ResearchLab researchLab;
         private readonly ResearchLab researchInlet;
+        internal Func<BuildPreview,bool> MatrixInlet;
+        private BuildPreview studyArm;
+        private StudyReceipt studyReceipt;
+
+        // StudyRoutes builds a dedicated link without a stockpile destination.
+        // Observe just this new arm, without delaying completion of the builder.
+        internal void MarkStudyInlet(BuildPreview arm,int from,long key,int box,long paid,bool second)
+        {
+            var receipt=new StudyReceipt { Factory=factory,From=from,Origin=key,Box=box,Paid=paid,
+                Lab=researchInlet,Item=stockItem };
+            if(second && !receipt.OldInput()) return;
+            studyArm=arm;
+            studyReceipt=receipt;
+        }
+        internal StudyReceipt CompletedInlet()
+        {
+            var r=studyReceipt;
+            if(r==null || !Complete || !built.TryGetValue(studyArm,out r.Arm) ||
+                studyArm.input==null || !built.TryGetValue(studyArm.input,out r.Tail)) return null;
+            r.Stamp=FactoryStock.Generation(factory,r.Arm);
+            r.End=FactoryStock.Generation(factory,r.Tail);
+            r.Until=GameMain.gameTick+18000;
+            return r.Stamp>0 && r.End>0 ? r : null;
+        }
+        internal sealed class StudyReceipt
+        {
+            internal PlanetFactory Factory;
+            internal ResearchLab Lab;
+            internal int Box,Item,From,Arm,Tail;
+            internal long Origin,Paid,Stamp,End,Until;
+            private int old,prior,held;
+            private long oldKey,next;
+
+            internal bool OldInput()
+            {
+                var f=Factory;
+                if(f==null || f.entityConnPool==null || f.factorySystem==null ||
+                    Paid<=0 || FactoryStock.Generation(f,Box)!=Paid) return false;
+                var proto=LDB.items.Select(f.entityPool[Box].protoId);
+                if(proto==null || proto.prefabDesc==null || f.factorySystem.inserterPool==null) return false;
+                var slots=proto.prefabDesc.slotPoses;
+                for(int i=0;slots!=null && i<slots.Length;i++)
+                {
+                    bool output; int other,slot;
+                    f.ReadObjectConn(Box,i,out output,out other,out slot);
+                    if(other<=0 || other>=f.entityCursor || other>=f.entityPool.Length) continue;
+                    int id=f.entityPool[other].inserterId;
+                    if(id<=0 || id>=f.factorySystem.inserterCursor || id>=f.factorySystem.inserterPool.Length) continue;
+                    var a=f.factorySystem.inserterPool[id];
+                    if(a.id!=id || a.insertTarget!=Box || a.filter!=Item) continue;
+                    if(old!=0 || a.entityId!=other || a.bidirectional || a.pickTarget<=0 || a.pickTarget==From) return false;
+                    old=other; oldKey=FactoryStock.Generation(f,other);
+                }
+                return oldKey>0;
+            }
+
+            internal bool Waiting(PlanetFactory f,long now)
+            {
+                if(f==null || f!=Factory || !CompanionNews.Listening || now>=Until) return false;
+                if(now<next) return true;
+                next=now+6;
+                var sys=f.factorySystem;
+                var boxes=f.factoryStorage;
+                if(sys==null || sys.inserterPool==null || sys.labPool==null || f.powerSystem==null ||
+                    f.powerSystem.consumerPool==null || f.powerSystem.networkServes==null ||
+                    f.entityConnPool==null || f.cargoTraffic==null || f.cargoTraffic.beltPool==null ||
+                    boxes==null || boxes.storagePool==null ||
+                    FactoryStock.Generation(f,Box)!=Paid || FactoryStock.Generation(f,From)!=Origin ||
+                    FactoryStock.Generation(f,Arm)!=Stamp || FactoryStock.Generation(f,Tail)!=End) return false;
+                int id=f.entityPool[Arm].inserterId, bin=f.entityPool[Box].storageId;
+                if(id<=0 || id>=sys.inserterCursor || id>=sys.inserterPool.Length ||
+                    bin<=0 || bin>=boxes.storageCursor || bin>=boxes.storagePool.Length) return false;
+                var a=sys.inserterPool[id];
+                var box=boxes.storagePool[bin];
+                if(a.id!=id || a.entityId!=Arm || a.pickTarget!=Tail || a.insertTarget!=Box ||
+                    a.filter!=Item || a.bidirectional || box==null || box.grids==null || box.entityId!=Box || box.id!=bin) return false;
+                if(a.itemCount>0)
+                {
+                    held=a.itemId==Item ? a.itemCount : 0;
+                    prior=box.GetItemCount(Item);
+                    return true;
+                }
+                if(held==0) return true;
+                int delivered=box.GetItemCount(Item)-prior, expected=held;
+                held=0;
+                if(delivered!=expected || FactoryStock.BoxInletRate(f,Arm)<=0) return true;
+                if(old==0)
+                {
+                    if(Lab==null || Lab.StorageEntity!=Box || !Lab.Working()) return false;
+                    CompanionNews.Tell("cube.feed."+Item,Item);
+                }
+                else
+                {
+                    if(FactoryStock.Generation(f,old)!=oldKey || FactoryStock.BoxInletRate(f,old)<=0 ||
+                        !MatrixBuffers.FedBox(f,Box,Item,2,true) || MatrixBuffers.FedBox(f,Box,Item,3,true)) return false;
+                    int former=f.entityPool[old].inserterId;
+                    if(former<=0 || former>=sys.inserterCursor || former>=sys.inserterPool.Length) return false;
+                    var other=sys.inserterPool[former];
+                    int path=StudySurplus.PathId(f,other.pickTarget);
+                    int current=StudySurplus.PathId(f,Tail);
+                    if(other.entityId!=old || other.insertTarget!=Box || other.filter!=Item || other.bidirectional ||
+                        path<=0 || current<=0 || path==current) return false;
+                    CompanionNews.Tell("cube.second",Item);
+                }
+                return false;
+            }
+        }
+        internal bool BuildingStudyBelt { get { return researchInlet!=null || MatrixInlet!=null; } }
+        internal bool PaidStudyLink
+        {
+            get { return BuildingStudyBelt && AutomationActor.IsCompanion && BlockKit==null && nextStep>0 && built.Count>0; }
+        }
         internal CompanionSupport.Request SupportRequest;
         internal long SupportExportGeneration;
         internal SurfaceOutlet OptionalReserve;
@@ -408,6 +607,7 @@ namespace DspLayoutPlanner
         private bool suppliesReady, eventRegistered, disposed;
         private int suppliedLanes, inputLanes;
 
+        private WorkCaption childCaption;
         public string Status { get; private set; }
         public bool Complete { get; private set; }
         internal bool ResearchRunsIndependently { get; private set; }
@@ -431,6 +631,8 @@ namespace DspLayoutPlanner
         internal List<SurfaceStockRelay> StudyInlets;
         internal int ShipmentStudy;
         internal bool PreparingResearchFactory { get { return researchOnly && fabrication != null; } }
+        internal bool Fabricating { get { return fabrication!=null; } }
+        internal bool SiteChosen { get { return !Complete && steps!=null && siteSearch==null; } }
         // A study opens a small factory for a part that nobody makes. As long
         // as nothing of it is being built, larger work can take its place.
         // Whatever stands already keeps running.
@@ -690,6 +892,8 @@ namespace DspLayoutPlanner
                 if (inLabs!=null)
                     units=(int)Math.Min(units,ResearchSupply.ItemsNeeded(remaining,costs[i],held(i)+inLabs[i]));
                 if (units == 0) continue;
+                if (AutomationActor.IsCompanion && researchLab.Researching(activeResearch.ID) &&
+                    researchLab.LiveStudyInlet(colors[i])) return false;
                 int room = ReactorFuel.Room(player.package, LDB.items.Select(colors[i]));
                 BoxPickup best = null;
                 foreach (var box in boxes.Where(b => b.Item == colors[i] && b.Entity != researchLab.StorageEntity &&
@@ -737,7 +941,7 @@ namespace DspLayoutPlanner
                 }
                 int index = Array.IndexOf(colors, stop.Box.Item);
                 int needed = (int)ResearchSupply.ItemsNeeded(affordable, costs[index], held(index));
-                if(MallStock.Take(player, stop.Box, Math.Min(needed, stop.Count))>0 && sharing)
+                if(TakeReaderStock(stop.Box,Math.Min(needed,stop.Count),"parallel")>0 && sharing)
                     nextPaidShare=tick+1;
             }
             if (MechaCanStudy(player, activeResearch, 1)) history.autoManageLabItems = true;
@@ -792,7 +996,7 @@ namespace DspLayoutPlanner
                     if(extra.outputObjId>0 && parent.Any(part=>part.inputObjId==extra.outputObjId &&
                         part.inputFromSlot==extra.outputToSlot)) return false;
                 }
-                return ConstructionClearance.Fits(factory,parent.Concat(addition).ToArray());
+                return LandingGround.Fits(factory,parent.Concat(addition).ToArray());
             }
             foreach (var next in addition)
             foreach (var reserved in steps.Skip(nextStep).SelectMany(group => group))
@@ -1092,6 +1296,7 @@ namespace DspLayoutPlanner
             var plan=savedWork==null ? BlockPlan(factory,all.Distinct().ToArray(),standingPoint,summary) :
                 savedWork.WithSupplement(factory,savedWork.Parts.Concat(all).Distinct().ToArray());
             if(savedWork==null) plan.MinimumPower=minimumPower;
+            if(savedWork==null) SurfaceSupply.PlanExits(factory,plan.Parts,r,false);
             r.Bytes=ConstructionLedger.Write(new[]{plan});
             var check=ConstructionLedger.Read(r.Bytes).Single();
             foreach(int id in check.Owners.Where(x=>x<0))
@@ -1191,6 +1396,7 @@ namespace DspLayoutPlanner
                 plan.ExternalInPos=original.ExternalInPos; plan.ExternalOutPos=original.ExternalOutPos;
             }
             var pieces=layout=plan.Parts;
+            if(!paid) SurfaceSupply.PlanExits(f,pieces,r,true);
             var job=new AutoBuilder(f,r,plan);
             if(r.Get("reissued")!=null) job.reissued=r.Get("reissued").I[0];
             try
@@ -1274,7 +1480,7 @@ namespace DspLayoutPlanner
             steps = null;
             suppliesReady = false;
             coast=null; coastalStep=0; coastAnnounced=false;
-            siteSearch = SelectSite(new LayoutPlanner(history, machineId, requireInputs)
+            siteSearch = SurveyProduction(new LayoutPlanner(history, machineId, requireInputs)
                 { FiniteInputs = requireInputs && !continuous && plannedQuantity > 0 }).GetEnumerator();
             Status = LayoutPlanner.ItemName(productId) + " 생산 부지 조사 중";
         }
@@ -1283,6 +1489,11 @@ namespace DspLayoutPlanner
         {
             // A saved plan also contains the pieces already built. Validate
             // only the unissued remainder after ResumeSaved has restored it.
+            if(!continuous && stockFeeders!=null && stockFeeders.Count>0 && stockFeeders.All(p=>p.Upstream==null && !p.Refill)) LegacyCleanup.CheckBridge(factory,productId);
+            // Late additions (including individual ClearMiner power bids)
+            // need the same local concession as the original proposal.
+            if(SurfaceSupply.SurveyingExits!=null && SurfaceSupply.SurveyingExits.Relax)
+                SurfaceSupply.KeepsMiners(factory,layout);
             pendingClearance = layout;
             plannedMines = layout.Where(p => p.desc.veinMiner || p.desc.oilMiner).ToArray();
             steps = ScheduleWithinReach(layout, standingPoint, player.mecha.buildArea - 2);
@@ -1305,6 +1516,13 @@ namespace DspLayoutPlanner
         {
             bill = layout.GroupBy(part => part.item.ID).ToDictionary(group => group.Key, group => group.Count());
             if(coast!=null) bill[FoundationWork.Item]=coast.Tiles;
+            Vector3 bed;
+            var afloat=!AutomationActor.IsCompanion || planet==null || planet.waterItemId==0 ? null : layout.FirstOrDefault(part=>part.desc.isBelt &&
+                part.lpos.magnitude<planet.realRadius+.5f && !SurfaceGround.TryDry(planet,part.lpos,out bed));
+            if(afloat!=null)
+                Debug.Log("DSP Layout Planner site search: belt over water tick="+GameMain.gameTick+" tiles="+layout.Count(part=>part.desc.isBelt &&
+                    part.lpos.magnitude<planet.realRadius+.5f && !SurfaceGround.TryDry(planet,part.lpos,out bed))+" of="+layout.Count(part=>part.desc.isBelt)+
+                    " item="+productId+" first="+afloat.lpos.ToString("F1"));
             stockBill = null;
             if (stockFeeders != null && stockFeeders.Count > 0)
             {
@@ -1534,6 +1752,45 @@ namespace DspLayoutPlanner
             return feed.Cost<feed.Saving*hours ? null : "too-costly";
         }
 
+        private sealed class OpeningGround
+        {
+            internal int Revision, Cursor;
+            internal bool Reported;
+            internal readonly HashSet<Vector3> Cells=new HashSet<Vector3>();
+            internal void Include(Vector3 point)
+            {
+                Cells.Add(new Vector3(Mathf.Round(point.x/12),Mathf.Round(point.y/12),Mathf.Round(point.z/12)));
+            }
+            internal bool Changed(PlanetFactory f)
+            {
+                int now=GroundNews.Revision(f);
+                if (now==Revision)
+                {
+                    // Without hooks a newly built part can still open a local feed.
+                    if (now==0 && f.entityCursor!=Cursor)
+                    {
+                        if (f.entityCursor<Cursor || f.entityCursor-Cursor>128) return true;
+                        for (int i=Cursor;i<f.entityCursor && i<f.entityPool.Length;i++)
+                            if (f.entityPool[i].id==i)
+                            {
+                                var p=f.entityPool[i].pos;
+                                if (Cells.Contains(new Vector3(Mathf.Round(p.x/12),Mathf.Round(p.y/12),Mathf.Round(p.z/12)))) return true;
+                            }
+                        Cursor=f.entityCursor;
+                    }
+                    return false;
+                }
+                foreach (var cell in Cells)
+                    if (GroundNews.Touched(f,Revision,cell*12,19)) return true;
+                Revision=now;
+                return false;
+            }
+        }
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<BootstrapPolicy.Retry,OpeningGround> openingGround =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<BootstrapPolicy.Retry,OpeningGround>();
+
+        // Every site that fits has a product end closed in by other parts. Such a site is better than none.
+        private bool acceptClosed;
         private IEnumerable<int> SelectSite(LayoutPlanner planner)
         {
             var elapsed = System.Diagnostics.Stopwatch.StartNew();
@@ -1563,7 +1820,7 @@ namespace DspLayoutPlanner
             float reach = player.mecha.buildArea - 2f;
             int dryCenters = 0, layoutsFound = 0, clearGeometry = 0, dryLayouts = 0, bufferedLayouts = 0;
             int completeInlets = 0, surveyedMachines = 0, poweredSites = 0;
-            int eligiblePowerFailures = 0, eligiblePowered = 0, storageFailures = 0, routingFailures = 0, accessFailures = 0;
+            int eligiblePowerFailures = 0, eligiblePowered = 0, storageFailures = 0, routingFailures = 0, accessFailures = 0, closedEnds = 0, plainPlans = 0;
             var grids = new HashSet<int>();
             PowerSimulation.Margin debtor=null;
             var coverage = new HashSet<Vector3>();
@@ -1725,7 +1982,7 @@ namespace DspLayoutPlanner
                 needsConnection, point => {
                     Vector3 dry;
                     return TryDryGround(point,out dry) &&
-                        ConstructionClearance.BeltFits(factory,point+point.normalized*0.4f,0);
+                        LandingGround.BeltFits(factory,point+point.normalized*0.4f,0);
                 });
             Func<FactorySiteMap.Anchor,FactorySiteMap.Anchor,double> junction = null;
             if (surveyWalks && planner.UseFactoryPatterns && recipe.Items.Length > 1)
@@ -1811,6 +2068,9 @@ namespace DspLayoutPlanner
             // Retrying a single pose must not spend all four orientations
             // of the same tile in the normal search if the retry fails.
             if (ready != null) options = new[]{Tuple.Create(ready,-1)}.Concat(options);
+            // A depot, a science feed and a direct stock feed have different constraints.
+            // Rate changes alone must not restart an exhausted neighbourhood.
+            int retryKey=productId+10000*(recipe.ID*8+(requireProductDepot?1:0)+(MatrixProduction?2:0)+(nearbyStock?4:0));
             // Only an exhaustive, unpaid continuous quote can be shared across
             // jobs. Paid sites, carried lots and specific repairs stay live.
             if (surveyWalks && (continuous || plannedQuantity>0) && requireInputs && ready==null && !LocalStudyLot &&
@@ -1820,7 +2080,7 @@ namespace DspLayoutPlanner
                     destination==null?0:destination.Entity,nearbyStock,supply.JointRouting ? inputPorts : anchors,supply,continuous?0:plannedQuantity,StudyTransfers!=null,
                     packedInputs);
                 var previous=conflict.Previous(factory);
-                if (previous!=null && !(cluster && continuous && start.Failures.ContainsKey(productId)))
+                if (previous!=null && !(cluster && continuous && start.Failures.ContainsKey(retryKey)))
                     { report("unchanged"); throw previous; }
                 // A continuous line cannot be fed by one carried stack.
                 // Either connect a live source or ask the parent for it first.
@@ -1843,23 +2103,33 @@ namespace DspLayoutPlanner
                 }
             }
             BootstrapPolicy.Retry priorSurvey=null;
+            OpeningGround searched=null;
             int signature=0,beltsHeld=0;
             bool remember=cluster && continuous && conflict!=null && ready==null;
             if (remember)
             {
-                signature=history.recipeUnlocked.Count*397+factory.powerSystem.genCursor;
-                if (start.BeltUntil>0 && GameMain.gameTick>=start.BeltUntil) signature=~signature;
-                foreach(var id in MallStock.In(factory).Select(b=>b.Entity).Concat(FactoryStock.In(factory)
-                    .Where(o=>o.SelfFed && !o.Finite).Select(o=>o.EntityId)).OrderBy(id=>id))
-                    signature=unchecked(signature*31+id);
-                beltsHeld=(int)Math.Min(400,player.package.GetItemCount(Conveyor)+MallStock.CollectableCount(factory,Conveyor));
-                if (start.Failures.TryGetValue(productId,out priorSurvey))
+                signature=GroundNews.Terrain(factory);
+                // A reroute excludes an inlet temporarily. It does not alter the ground.
+                beltsHeld=(int)Math.Min(SurfaceSupply.LongestFeed,player.package.GetItemCount(Conveyor)+MallStock.CollectableCount(factory,Conveyor));
+                if (start.Failures.TryGetValue(retryKey,out priorSurvey))
                 {
-                    if (priorSurvey.Signature!=signature || beltsHeld>priorSurvey.Belts || target<priorSurvey.Rate)
+                    OpeningGround prior;
+                    openingGround.TryGetValue(priorSurvey,out prior);
+                    // A much smaller line can use an inlet that was too weak for the first one.
+                    if (priorSurvey.Signature!=signature || prior!=null && prior.Changed(factory) || target<priorSurvey.Rate*.75)
                         priorSurvey=null;
                     else if (GameMain.gameTick<priorSurvey.Until)
+                    {
+                        if (prior!=null && !prior.Reported)
+                        {
+                            prior.Reported=true;
+                            Debug.Log("DSP Layout Planner site search: opening held item="+productId+" key="+retryKey+
+                                " rates="+priorSurvey.Rate+"/"+target+" until="+priorSurvey.Until+" tick="+GameMain.gameTick);
+                        }
                         throw priorSurvey.Reason==null ? new ProductionSiteUnavailable("생산 부지 재조사 대기") : priorSurvey.Reason.Copy();
+                    }
                 }
+                searched=new OpeningGround();
             }
             // Quote the chosen patch including its own wind before a distant
             // powered pose can win. A null site ends one neighbourhood.
@@ -1921,6 +2191,7 @@ namespace DspLayoutPlanner
                             deferredPower.Where(p=>(p.Center-district.Item2).magnitude<38).ToList(),2))
                         {
                             yield return 0;
+                            foreach (int oilStep in power.OilFirst(nearby,inventorySources,AllowDistrictRow)) yield return oilStep;
                             TryGridExpansion(nearby,walkMap,power);
                         }
                     }
@@ -1945,6 +2216,7 @@ namespace DspLayoutPlanner
                     break;
                 }
                 if (distantFeed && !needsConnection()) continue;
+                if (searched!=null) searched.Include(site.Position);
                 // A failed link between distant smelters can strand the first
                 // Blue line on carried circuit boards. Widen the next search.
                 if (distantFeed && supply.NoPath>0 && scoped && continuous && requireInputs &&
@@ -1964,23 +2236,27 @@ namespace DspLayoutPlanner
                         FactoryPowerSite.Dispersed(deferredPower,8).Concat(FactoryPowerSite.Dispersed(tightPower,4)))
                     {
                         yield return 0;
+                        foreach (int oilStep in power.OilFirst(candidateSite,inventorySources,AllowDistrictRow)) yield return oilStep;
                         TryGridExpansion(candidateSite,walkMap,power);
                         deferredPower.Remove(candidateSite);
                         tightPower.Remove(candidateSite);
                     }
                 }
                 if (site.Fallback && bestLayout != null && bestOpen && best.MissingInputs == 0 && best.RecurringTransfers == 0 && best.DistantInputs == 0) break;
+                if(AutomationActor.IsCompanion && EnemyGround.Skip(factory,site.Position,"workshop")) { yield return 0; continue; }
                 if (destination != null && (site.Position - factory.entityPool[destination.Entity].pos).magnitude > 2 * reach + 4) continue;
                 Status = LayoutPlanner.ItemName(productId) + " 생산 부지 조사 중 · 후보 " + (++examined) + " · 보행 직선거리 " + site.Walk.ToString("0") + "m";
                 if (LocalStudyLot && site.Fallback)
                     Status += " · 투입 연결 " + completeInlets + " · 창고 배치 " + fittedDepots + " · 발전 증설 후보 " + deferredPower.Count;
                 yield return 0;
                 Vector3 center;
+                if(PlanCost.Enabled) probeStage="s.dry";
                 if (!TryDryGround(site.Position, out center))
                 {
                     if (infill!=null) infill.Remember(site,site.Position,1);
                     continue;
                 }
+                if (Phase!=null && Phase.OpeningQuote!=null && Phase.OpeningQuote.ExcludedOpeningSite(this,center)) continue;
                 int distant = 0, connectingBelts = 0;
                 foreach (var group in neighbors)
                 {
@@ -2000,11 +2276,13 @@ namespace DspLayoutPlanner
                     RemoteIndustry.Current!=null && RemoteIndustry.Current.GreenReceipt>0 &&
                     DysonResearch.StressShift(GameMain.gameTick,history.currentTech))
                     design=ProductionChain.StackDesign(recipe.ID,design);
+                if(PlanCost.Enabled) probeStage="s.trials";
                 foreach (var trial in planner.SiteTrials(recipe, productId, design, planet, center, onlyTurn,
                     distantFeed && surveyWalks && requireInputs && !opening))
                 {
                     if (distantFeed && (!needsConnection() || opening && attempts>=16)) break;
                     yield return 0;
+                    if(PlanCost.Enabled) probeStage="s.translate";
                     string candidateSummary = trial.Summary;
                     int turn = trial.Turn;
                     BlueprintData candidate = trial.Blueprint;
@@ -2089,6 +2367,7 @@ namespace DspLayoutPlanner
                     var access = new SurfaceWalkMap.Approach();
                     var local = !distantFeed && localInputs.Length>0 ?
                         new FactorySiteMap.FeedAccess(localInputs,inputPorts,reach) : null;
+                    if(PlanCost.Enabled) probeStage="s.approach";
                     foreach (var step in walkMap.AssessApproach(center, margin, point =>
                         (trial.Sections ? (center - point).sqrMagnitude <= squaredReach :
                         layout.All(part => (part.lpos - point).sqrMagnitude <= squaredReach &&
@@ -2127,6 +2406,7 @@ namespace DspLayoutPlanner
                 if (supply.GravityRouting && !planner.MixedInputs &&
                     (recipe.ID==30 || recipe.ID==38 || recipe.ID==52 || recipe.ID==99 || recipe.ID==102 || recipe.ID==104))
                     supply.GuardInlets(layout,productId,recipe.Items);
+                if(PlanCost.Enabled) probeStage="s.inlets";
                 if(planner.MixedInputs)
                 {
                     if(!supply.MixedInlet(layout,recipe,rate,plannedQuantity,approach,reach,inletPlan)) continue;
@@ -2139,6 +2419,7 @@ namespace DspLayoutPlanner
                         yield return step;
                         if (!beforeRoutes.Clear(factory,area)) break;
                     }
+                if(PlanCost.Enabled) probeStage="s.buffers";
                 supply.EndInletSurvey();
                     area.Include(factory,inletPlan.Parts);
                     if(!beforeRoutes.Clear(factory,area)) continue;
@@ -2153,7 +2434,7 @@ namespace DspLayoutPlanner
                             }
                     if (opening)
                     {
-                        var over=inletPlan.OpeningFeeds.FirstOrDefault(f=>f.Cells>400);
+                        var over=inletPlan.OpeningFeeds.FirstOrDefault(f=>f.Cells>SurfaceSupply.LongestFeed);
                         if (over!=null)
                         {
                             if (refusals.Add("limit"+over.Item)) LogInlet(over,"limit");
@@ -2191,7 +2472,7 @@ namespace DspLayoutPlanner
                         {
                             yield return 0;
                             var terminal=supply.Junction(feed,feedParts.Concat(layout).ToArray());
-                            string reason=terminal==null ? "no-depot" : feed.Cells>400 ? "limit" : PriceInlet(feed,budget,committed);
+                            string reason=terminal==null ? "no-depot" : feed.Cells>SurfaceSupply.LongestFeed ? "limit" : PriceInlet(feed,budget,committed);
                             if (terminal!=null && terminal.Length>0) feedParts=feedParts.Concat(terminal).ToArray();
                             if (reason==null) continue;
                             if (refusals.Add(reason+feed.Item)) LogInlet(feed,reason);
@@ -2255,11 +2536,29 @@ namespace DspLayoutPlanner
                     int powerCost;
                     double powerWalk, powerDrones;
                     double service = 1;
+                    BuildPreview[] exitWay = null;
                             if (scoped)
                             {
                                 if (!Scoped) throw new ProductionSiteUnavailable("공장 부지 조사 조건이 변경되었습니다.");
                                 if (!SurfaceSupply.PreservesExits(factory,production) ||
-                    !ConstructionClearance.Fits(factory, production)) continue;
+                    !LandingGround.Fits(factory, production) || LandingGround.Refused(factory,production)) continue;
+                                if (!acceptClosed && closedEnds<12 && AutomationActor.IsCompanion && destination==null && plannedDepot==null &&
+                                    !supply.ProductLeads(layout,production))
+                                {
+                                    if (closedEnds++==0) Debug.Log("DSP Layout Planner site search: product end closed tick="+GameMain.gameTick+
+                                        " item="+productId+" recipe="+recipe.ID);
+                                    continue;
+                                }
+                                if (plannedDepot!=null && AutomationActor.IsCompanion)
+                                {
+                                    exitWay=supply.ChestExit(plannedDepot,production);
+                                    if (exitWay==null && !acceptClosed && closedEnds<12)
+                                    {
+                                        if (closedEnds++==0) Debug.Log("DSP Layout Planner site search: product chest closed tick="+GameMain.gameTick+
+                                            " item="+productId+" recipe="+recipe.ID);
+                                        continue;
+                                    }
+                                }
                                 if (!WorksitesReachable(walkMap, production, approach, reach)) { accessFailures++; continue; }
                             }
                     area.Include(factory,production);
@@ -2268,13 +2567,32 @@ namespace DspLayoutPlanner
                         yield return 0;
                         if(!beforeRoutes.Clear(factory,area)) continue;
                     }
+                    if(PlanCost.Enabled) probeStage="s.power";
+                    bool guardWay = exitWay!=null && exitWay.Length>0 && (plainPlans<4 || !acceptClosed && closedEnds<12);
+                    power.ExitWay=guardWay ? exitWay : null;
                     BuildPreview[] powerParts = power.PlanFactory(production, center, approach, reach, out demand, out powerCost, out powerWalk, out powerDrones);
+                    power.ExitWay=null;
+                    if (powerParts==null && guardWay)
+                    {
+                        // No room for the poles beside the way out. The chest may have another one. If not, look elsewhere
+                        // first, then take the ground as it is.
+                        powerParts = power.PlanFactory(production, center, approach, reach, out demand, out powerCost, out powerWalk, out powerDrones);
+                        exitWay = null;
+                        if (powerParts!=null && !acceptClosed && closedEnds<12 &&
+                            supply.ChestExit(plannedDepot,production.Concat(powerParts).ToArray())==null)
+                        {
+                            if (closedEnds++==0) Debug.Log("DSP Layout Planner site search: product chest closed tick="+GameMain.gameTick+
+                                " item="+productId+" recipe="+recipe.ID+" by=power");
+                            continue;
+                        }
+                    }
                     area.Include(factory,powerParts);
                     if(surveyWalks)
                     {
                         yield return 0;
                         if(!beforeRoutes.Clear(factory,area)) continue;
                     }
+                            if(PlanCost.Enabled) probeStage="s.margin";
                             var marginSite=new FactoryPowerSite { Production=production };
                             if (scoped && missing==0 && IndustrialGrid)
                                 marginSite.Margins=new List<PowerSimulation.Margin>();
@@ -2287,12 +2605,34 @@ namespace DspLayoutPlanner
                                     " model="+(powerParts==null ? "uncovered" : marginDebt ? "debt" : "served")+
                                     " nets="+string.Join(";",marginSite.Margins));
                             }
-                            if (marginDebt || powerParts!=null && !WindRetirement.Fits(factory,powerParts,this)) powerParts = null;
+                            if (marginDebt || powerParts!=null && !WindRetirement.Fits(factory,powerParts,this))
+                            {
+                                powerParts = null;
+                                if (exitWay!=null && exitWay.Length>0 && plainPlans<4)
+                                {
+                                    // Beside the way out only a weak grid or new turbines were in reach. A pole on that way
+                                    // may reach a better one, and the chest may have another way out.
+                                    plainPlans++;
+                                    var plain = power.PlanFactory(production, center, approach, reach, out demand, out powerCost, out powerWalk, out powerDrones);
+                                    if (plain!=null && (!scoped || power.MeetsMargin(new FactoryPowerSite { Production=production },plain)) &&
+                                        WindRetirement.Fits(factory,plain,this))
+                                    {
+                                        bool shut = supply.ChestExit(plannedDepot,production.Concat(plain).ToArray())==null;
+                                        Debug.Log("DSP Layout Planner site search: product chest grid tick="+GameMain.gameTick+
+                                            " item="+productId+" recipe="+recipe.ID+" shut="+shut+" round="+(acceptClosed ? 2 : 1));
+                                        if (shut && !acceptClosed && closedEnds<12) { closedEnds++; continue; }
+                                        powerParts = plain;
+                                        marginDebt = false;
+                                        area.Include(factory,powerParts);
+                                    }
+                                }
+                            }
                     if(surveyWalks)
                     {
                         yield return 0;
                         if(!beforeRoutes.Clear(factory,area)) continue;
                     }
+                            if(PlanCost.Enabled) probeStage="s.price";
                             if (powerParts == null && LocalStudyLot && !IndustrialGrid && (!scoped || !continuous && plannedQuantity > 0 && !marginDebt) &&
                                 missing == 0 && planner.SimulatedRate > rate)
                     {
@@ -2390,7 +2730,8 @@ namespace DspLayoutPlanner
                     if (!supply.LeavesApproaches(proposal)) { blockedApproach++; continue; }
                     if (GravityRouting && Scoped && RemoteIndustry.Current!=null && RemoteIndustry.Current.GreenReceipt>0 &&
                     proposal.Any(p=>!SorterRepair.StorageTap(p))) { blockedClearance++; continue; }
-                if (!ConstructionClearance.Fits(factory, proposal)) { blockedClearance++; continue; }
+                if(EnemyGround.Active && AutomationActor.IsCompanion && CompanionConstruction.Unsafe(factory,proposal)) continue;
+                if (!LandingGround.Fits(factory, proposal) || LandingGround.Refused(factory,proposal)) { blockedClearance++; continue; }
                     if ((distantFeed || powerWalk > 0 || plannedDepot != null && !ConstructionWorksite.CanBuild(approach, production, reach)) &&
                                 !WorksitesReachable(walkMap, proposal, approach, reach))
                             {
@@ -2472,7 +2813,8 @@ namespace DspLayoutPlanner
                     var revised = new SurfaceSupply.RoutedFeed();
                     foreach (var step in supply.ShortenConnections(bestLayout, parts =>
                     (!onward || supply.CanExtend(parts,productId)) && supply.LeavesApproaches(parts) &&
-                    ConstructionClearance.Fits(factory,parts) && WorksitesReachable(walkMap,parts,standingPoint,reach) &&
+                    (!EnemyGround.Active || !AutomationActor.IsCompanion || !CompanionConstruction.Unsafe(factory,parts)) &&
+                    LandingGround.Fits(factory,parts) && WorksitesReachable(walkMap,parts,standingPoint,reach) &&
                     (expansionBudget==null || expansionBudget.FitsProposal(parts,
                         parts.GroupBy(p=>p.item.ID).ToDictionary(group=>group.Key,group=>group.Count()))), revised))
                         yield return step;
@@ -2490,10 +2832,15 @@ namespace DspLayoutPlanner
                     if (!Scoped) throw new ProductionSiteUnavailable("공장 부지 조사 조건이 변경되었습니다.");
                     var current=FuelConstruction ? SurfacePower.Starter(planet,history) : new SurfacePower(planet,history);
                 current.Phase=Phase;
-                    if (!current.MeetsMargin(new FactoryPowerSite { Production=bestLayout },new BuildPreview[0]))
+                    var finalSite=new FactoryPowerSite { Production=bestLayout,Center=quotedCenter,Turn=quotedTurn,Product=productId };
+                    if (surveyWalks && AllowDistrictRow && bestLayout.Any(p=>p.item.ID==2203))
+                        finalSite.Margins=new List<PowerSimulation.Margin>();
+                    if (!current.MeetsMargin(finalSite,new BuildPreview[0]))
                         throw new ProductionSiteUnavailable("margin-deficit")
                         { Diagnostic=new SiteFailure(P.Failure.NoPower,recipe.ID,productId,completeInlets,
                             eligiblePowered,current.CoveredGrid(bestLayout),null) };
+                    if (finalSite.Margins!=null)
+                        foreach (int oilStep in current.OilFirst(finalSite,inventorySources,true)) yield return oilStep;
                 }
                 var finalBill = bestLayout.GroupBy(p => p.item.ID).ToDictionary(g => g.Key, g => g.Count());
                 coast=chosenCoast;
@@ -2557,7 +2904,7 @@ namespace DspLayoutPlanner
                 start.Missing.Remove(productId);
                 if (cluster)
                 {
-                    start.Failures.Remove(productId);
+                    start.Failures.Remove(retryKey);
                     if (productId==6001 || productId==1101 || productId==1104 || productId==1102)
                         Debug.Log("DSP Layout Planner site search: opening placed item="+productId+" center="+quotedCenter+
                             " ironM="+(iron.sqrMagnitude>0 ? (quotedCenter-iron).magnitude : -1).ToString("0")+
@@ -2570,12 +2917,21 @@ namespace DspLayoutPlanner
             if(expansionBudget!=null) UnityEngine.Debug.Log("DSP Layout Planner site search: investment item="+
                 productId+expansionBudget.Rejections+" reached="+inletsWithinReach+
                 " rated="+inletsRated+" highest="+smallerInlet);
+            if (closedEnds>0 && !acceptClosed)
+            {
+                acceptClosed=true;
+                Debug.Log("DSP Layout Planner site search: product end accepted tick="+GameMain.gameTick+
+                    " item="+productId+" recipe="+recipe.ID+" sites="+closedEnds);
+                foreach (int step in SelectSite(planner)) yield return step;
+                yield break;
+            }
             report(retryBegan>0 ? "opening-unresolved" : "unresolved");
             foreach(var candidateSite in scoped ? probes.Take(tightPower, deferredPower, 8) :
                 deferredPower.OrderBy(s=>s.Transfers).ThenBy(s=>s.Production.Length).ThenBy(s=>s.Walk)
                     .Concat(FactoryPowerSite.Dispersed(tightPower,8)))
             {
                 yield return 0;
+                foreach (int oilStep in power.OilFirst(candidateSite,inventorySources,AllowDistrictRow)) yield return oilStep;
                 TryGridExpansion(candidateSite,walkMap,power);
             }
             if (destination != null && smallerInlet > 0)
@@ -2618,9 +2974,12 @@ namespace DspLayoutPlanner
                 if (remember)
                 {
                     int delay=priorSurvey==null ? 18000 : Math.Min(72000,2*priorSurvey.Delay);
-                    start.Failures[productId]=new BootstrapPolicy.Retry {Signature=signature,Belts=beltsHeld,
+                    start.Failures[retryKey]=new BootstrapPolicy.Retry {Signature=signature,Belts=beltsHeld,
                         Delay=delay,Rate=target,Until=GameMain.gameTick+delay,Reason=cause.Copy()};
-                    Debug.Log("DSP Layout Planner site search: opening retry item="+productId+" wait="+delay+
+                    searched.Revision=GroundNews.Revision(factory);
+                    searched.Cursor=factory.entityCursor;
+                    openingGround.Add(start.Failures[retryKey],searched);
+                    Debug.Log("DSP Layout Planner site search: opening retry item="+productId+" wait="+delay+" key="+retryKey+
                         " belts="+beltsHeld+" tick="+GameMain.gameTick);
                 }
                 return conflict==null || GroundNews.Revision(factory)==0 && !surveyGround.Matches(factory) ? cause :
@@ -2664,7 +3023,7 @@ namespace DspLayoutPlanner
             var bank=power.PlanGridExpansion(site);
             if(bank!=null && bank.Length>0 && WorksitesReachable(walkMap,bank,site.Stand,site.Reach))
             {
-                if (Scoped && (!ConstructionClearance.Fits(factory, bank.Concat(site.Production).ToArray()) ||
+                if (Scoped && (!LandingGround.Fits(factory, bank.Concat(site.Production).ToArray()) ||
                     !power.MeetsMargin(site,bank) || !Phase.CanBuild(bank))) return;
                 if (BootstrapPolicy.Start(factory).Spread && !StationSupply.HasOwnedHub(planet) &&
                     (BootstrapPolicy.OpeningLine(productId) || productId==1101 || productId==1104 || productId==1102))
@@ -2682,12 +3041,12 @@ namespace DspLayoutPlanner
             if (part.desc.isInserter)
                 return SupportPoint(part.lpos2, wet);
             if (!MuzzleClearance.Fits(factory, part.desc, part.lpos, part.lrot) ||
-                !ConstructionClearance.FacilityFits(factory, part.desc, part.lpos, part.lrot)) return false;
+                !LandingGround.FacilityFits(factory, part.desc, part.lpos, part.lrot)) return false;
             const int occupied = (1 << (int)Layer.BuildingCollider) | (1 << (int)Layer.BuildPreview) | (1 << (int)Layer.Vein);
             if (part.desc.isBelt)
                 return !ConstructionClearance.CheckSphere(part.lpos + part.lpos.normalized * 0.4f, 0.35f, occupied, QueryTriggerInteraction.Collide);
             if (part.desc.landPoints != null && part.desc.landPoints.Any(point =>
-                !SupportPoint(part.lpos + part.lrot * new Vector3(point.x, 0, point.z), wet)))
+                !FootFits(part.desc, part.lpos + part.lrot * new Vector3(point.x, 0, point.z), wet)))
                 return false;
             ColliderData volume = part.desc.buildCollider;
             return !ConstructionClearance.CheckBox(part.lpos + part.lrot * volume.pos, volume.ext, part.lrot * volume.q, occupied, QueryTriggerInteraction.Collide);
@@ -2851,7 +3210,7 @@ namespace DspLayoutPlanner
         private long jointRetry;
         private bool ShiftJoint(BuildPreview[] parts,BuildPreview next,long tick)
         {
-            if (!AutomationActor.IsCompanion || jointRetry>tick || ConstructionClearance.Fits(factory,parts)) return false;
+            if (!AutomationActor.IsCompanion || jointRetry>tick || LandingGround.Fits(factory,parts)) return false;
             // The groups of this lane which are still to come, and where each of them starts.
             var ahead=new List<int>();
             var starts=new List<int>();
@@ -2876,7 +3235,7 @@ namespace DspLayoutPlanner
             try
             {
                 // Any other obstacle keeps its ordinary refusal.
-                if (!ConstructionClearance.Fits(factory,parts)) return false;
+                if (!LandingGround.Fits(factory,parts)) return false;
                 var first=BeltSocketOwner(parts[0].input,parts[0].inputObjId);
                 var last=BeltSocketOwner(lane[lane.Length-1].output,lane[lane.Length-1].outputObjId);
                 float reach=player.mecha.buildArea-1f;
@@ -2898,7 +3257,7 @@ namespace DspLayoutPlanner
                         var after=lane[cut-1].output;
                         if (!whole) lane[cut-1].output=null;
                         bool clear;
-                        try { clear=ConstructionClearance.Fits(factory,group); }
+                        try { clear=LandingGround.Fits(factory,group); }
                         finally { lane[cut-1].output=after; }
                         if (!clear) continue;
                         var order=steps.ToList();
@@ -3148,6 +3507,7 @@ namespace DspLayoutPlanner
         {
             // Keep the paid machines, their loads and the native forge queue.
             handKit=true; nextTick=GameMain.gameTick;
+            if(roadFuel.Destination!=0) roadFuel.EndFuelLeg(GameMain.gameTick);
             if(cellSearch!=null) { cellSearch.Dispose(); cellSearch=null; }
             benchBound=null; benchBill=null;
             if(craftLot==null) chosenBench=null;
@@ -3167,6 +3527,12 @@ namespace DspLayoutPlanner
             {
                 stuckOrder=false;
                 throw new ProductionSiteUnavailable("자재를 다시 준비할게") { WaitExpired=true, PaidWork=savedWork };
+            }
+            if(craftLot!=null && walk==null && RemoteIndustry.Visiting(player))
+            {
+                // Finish the portable lot before any pickup or fuel detour.
+                AdvanceLot(GameMain.gameTick);
+                return;
             }
             if(JobWatch.Sample!=null) JobWatch.Sample.Builder=this;
             if(JobWatch.Trading!=null) JobWatch.Trading.Track(this);
@@ -3315,6 +3681,7 @@ namespace DspLayoutPlanner
                 if(owner==null || continuous || !requireProductDepot || destination!=null || plannedQuantity<=0 ||
                     savedWork!=null || nextStep!=0 || steps!=null || recipe==null ||
                     (!LocalStudyLot && !EquipmentReceipt && !ExpeditionEquipment)) return false;
+                if(RemoteProject.BuyingKit!=null && RemoteProject.BuyingKit.SwitchedRoute(productId)) return false;
                 conversion=owner.Workshops.Quote(player,recipe,machineId,plannedQuantity,target);
             }
             if(conversion==null) return false;
@@ -3395,7 +3762,7 @@ namespace DspLayoutPlanner
 
         private void TickReceipted()
         {
-            try { TickConstruction(); }
+            try { long costAt=PlanCost.Start(); TickConstruction(); PlanCost.End("construction",costAt); }
             catch (ProductionSiteUnavailable error)
             {
                 if (error.PaidWork == null) error.PaidWork = savedWork;
@@ -3414,6 +3781,8 @@ namespace DspLayoutPlanner
             long tick = GameMain.gameTick;
             if (tick < nextTick)
                 return;
+            if(craftLot!=null && craftLot.Other!=null && walk==null) { AdvanceLot(tick); return; }
+            if(MuzzleClearance.WaitForGround(factory)) return;
             if(conversion!=null && conversion.Started)
                 conversion.Update(built.Count,steps!=null && nextStep==steps.Length && waiting.Count==0);
             if(pickupSearch!=null)
@@ -3448,11 +3817,20 @@ namespace DspLayoutPlanner
                 long clearanceAt=System.Diagnostics.Stopwatch.GetTimestamp();
                 if (built.Count==0 && savedWork==null && !SurfaceSupply.PreservesExits(factory,pendingClearance))
                     throw new ProductionSiteUnavailable("수입 벨트 출구 두 칸 확보를 위해 부지 재검토");
+                if(BlockKit!=null) BlockKit.TraceDetail(".remaining.exits",clearanceAt);
                 if(pendingClearance.Length>0 && pendingClearance.All(p=>p.desc.isSpraycoster))
                 {
                     foreach(var addon in pendingClearance)
                         if(!built.ContainsKey(addon) && !ConstructionClearance.SprayFits(factory,addon,false))
                             throw new ProductionSiteUnavailable("spray clearance");
+                }
+                else if(BlockKit!=null && AutomationActor.IsCompanion && PlayerStock.SliceHome(factory))
+                {
+                    if(!RemainingReady(pendingClearance))
+                    {
+                        BlockKit.TraceDetail(".remaining.slice",clearanceAt);
+                        return;
+                    }
                 }
                 else RequireRemaining(pendingClearance);
                 if(BlockKit!=null) BlockKit.TraceDetail(".remaining",clearanceAt);
@@ -3548,7 +3926,11 @@ namespace DspLayoutPlanner
                 {
                     bool reconnecting = minePlan != null && minePlan.ExistingMiner > 0;
                     if (!fuelMine && !reconnecting && !(error is RejectedMineSite)) throw;
-                    if (reconnecting) mineOutletRetry[mineItem] = tick + 3600;
+                    if (reconnecting)
+                    {
+                        mineOutletRetry[mineItem] = tick + 3600;
+                        outletPause[mineItem] = tick + 3600;
+                    }
                     if (error is RejectedMineSite) { fuelMineAttempted = false; nextFuelSurvey = tick + 60; }
                     Debug.Log("DSP Layout Planner mine: " + error.Message);
                     mineBuilder.Dispose();
@@ -3557,7 +3939,7 @@ namespace DspLayoutPlanner
                     fuelMine = false;
                     return;
                 }
-                Status = summary + "\n자동 채굴 설비 · " + mineBuilder.Status;
+                Status = childCaption.Join(summary,"\n자동 채굴 설비 · ",mineBuilder.Status);
                 if (mineBuilder.Complete)
                 {
                     // A newly commissioned ore box already has a proven first receipt.
@@ -3607,7 +3989,7 @@ namespace DspLayoutPlanner
                     pickupProgress.Reset();
                     return;
                 }
-                Status = summary + "\n" + refill.Status;
+                Status = childCaption.Join(summary,"\n",refill.Status);
                 if (refill.Complete)
                 {
                     refill.Dispose();
@@ -3632,12 +4014,12 @@ namespace DspLayoutPlanner
             }
             // The child retains all of its prebuilds and progress while the parent's
             // own lab-delivery walk is being advanced by the normal walk handler below.
-            if (fabrication != null && (walk == null || walk != mixedLabWalk) && !ValidDelivery())
+            if (fabrication != null && (walk == null || walk != mixedLabWalk && roadFuel.Destination==0) && !ValidDelivery())
             {
                 try
                 {
                     fabrication.Tick();
-                    Status = summary + "\n중간재·설비 생산망 · " + fabrication.Status;
+                    Status = childCaption.Join(summary,"\n중간재·설비 생산망 · ",fabrication.Status);
                     if (fabrication.Complete)
                         CloseFabrication();
                 }
@@ -3668,6 +4050,24 @@ namespace DspLayoutPlanner
                 }
                 return;
             }
+            if(expeditionReserve<=0)
+            {
+                if(!gatheringFuel && walk!=null && order==null && walk.FuelFirst(tick,this,ref roadFuel))
+                {
+                    if(enRouteMaker!=0 && walkingToOutput==enRouteMaker) enRouteSince++;
+                    if(miningAfterWalk!=null) harvestWalkDeadline=tick+HarvestWalkAllowance(
+                        Vector3.Distance(player.position,miningAfterWalk.target));
+                    return;
+                }
+                if(walk!=null || !gatheringFuel && waiting.Count!=0) roadFuel.Visit(player,this,null,tick,ref walk,false);
+                else if(!gatheringFuel && order==null && player.mecha.forge!=null && player.mecha.forge.tasks!=null &&
+                    player.mecha.forge.tasks.Count!=0 &&
+                    roadFuel.SelectFuel(player,this,null,tick,ref walk,true,null,true))
+                {
+                    walkingToBox=roadFuel.Destination;
+                    return;
+                }
+            }
             if (order == null)
                 ReplenishFuel();
 
@@ -3676,7 +4076,7 @@ namespace DspLayoutPlanner
                 bool moving;
                 try
                 {
-                    moving=walk.Advance(tick);
+                    { long costAt=PlanCost.Start(); moving=walk.Advance(tick); PlanCost.End("walk",costAt); }
                     int pickupId=walkingToBox>0 ? walkingToBox : walkingToOutput;
                     if(moving && pickupId>0 && AutomationActor.IsCompanion &&
                         player.movementState==EMovementState.Walk && !walk.LookingForRoute && !walk.Travelling)
@@ -3690,6 +4090,7 @@ namespace DspLayoutPlanner
                 catch (ProductionSiteUnavailable)
                 {
                     benchBound=null; benchBill=null;
+                    if(roadFuel.Destination!=0) roadFuel.EndFuelLeg(tick);
                     if (nearApproach != null)
                     {
                         // The close stand is a drone-time optimization. Keep the paid group
@@ -3741,12 +4142,24 @@ namespace DspLayoutPlanner
                             return;
                         }
                     }
-                    if (walk.RecoveryStatus != null) Status = walk.RecoveryStatus;
+                    if (walk.RecoveryStatus != null)
+                    {
+                        if(walk.Travelling && AutomationActor.IsCompanion) walk.DescribeHop(Status);
+                        Status = walk.RecoveryStatus;
+                    }
+                    else if(craftPickup!=null && craftPickup.Dock==null && craft!=null &&
+                        !player.mecha.forge.tasks.Contains(craft) && Status!=null && Status.Contains("제작과 병행해 "))
+                        Status=summary+"\n"+LayoutPlanner.ItemName(craftPickup.Item)+" 수거하러 이동 중 · 기체 제작 종료";
                     return;
                 }
                 walk.Dispose();
                 walk = null;
                 nearApproach = null;
+                if(roadFuel.Destination!=0)
+                {
+                    roadFuel.EndFuelLeg(tick);
+                    roadFuel.Visit(player,this,null,tick,ref walk,false);
+                }
                 walkingToBox = walkingToOutput = 0;
                 if (miningAfterWalk != null)
                 {
@@ -3771,6 +4184,13 @@ namespace DspLayoutPlanner
                 return;
             if (player.currentOrder != null)
                 throw new ForeignOrder("다른 이동 명령이 들어와 자동 건설을 정지했습니다.");
+            if(waiting.Count==0 && !gatheringFuel && expeditionReserve<=0 &&
+                (benchBound!=null || workshopOrder!=null || BlockKit!=null) &&
+                roadFuel.Visit(player,this,null,tick,ref walk,true))
+            {
+                walkingToBox=roadFuel.Destination;
+                return;
+            }
             if (workshopOrder != null) { RunWorkshop(tick); return; }
             if (waiting.Count == 0 && benchBound==null && TryGatherFuel(tick))
                 return;
@@ -3796,7 +4216,7 @@ namespace DspLayoutPlanner
                     StudyStock(item) < stockBill[item]))
                     throw new ProductionSiteUnavailable("첫 연구분에 배정한 재고가 바뀌어 남은 공정을 다시 계산합니다.");
                 if (!StockOnly && reclaimedBuilding == null && !standalone && expansionBudget == null)
-                    reclaimedBuilding = LegacyCleanup.ForBill(player, bill);
+                    reclaimedBuilding = LegacyCleanup.ForConstruction(player, bill, steps, productId);
                 if (reclaimedBuilding != null)
                 {
                     reclaimedBuilding.Tick();
@@ -3817,7 +4237,7 @@ namespace DspLayoutPlanner
                 }
                 long supplyAt=System.Diagnostics.Stopwatch.GetTimestamp();
                 int beforeFuel=FuelTrip==null ? 0 : player.package.GetItemCount(1802);
-                suppliesReady = PrepareSupplies(SupplyBill, tick);
+                { long costAt=PlanCost.Start(); suppliesReady = PrepareSupplies(SupplyBill, tick); PlanCost.End("supplies",costAt); }
                 if(FuelTrip!=null && player.package.GetItemCount(1802)>beforeFuel)
                     Debug.Log("DSP Layout Planner site search: fuel last item=1802 n="+
                         (player.package.GetItemCount(1802)-beforeFuel)+" free="+StudyCargo.FreeSlots(player.package));
@@ -3851,6 +4271,7 @@ namespace DspLayoutPlanner
                 }
                 return;
             }
+            if (YellowOutlet!=null && !SelectYellowOre(tick)) return;
             if (BlockKit==null && nextStep < steps.Length && steps[nextStep][0].desc.isPowerConsumer && !IsExternalFuelArm(steps[nextStep][0]))
                 foreach (var arm in built.Keys.Where(IsExternalFuelArm))
                 {
@@ -3952,6 +4373,8 @@ namespace DspLayoutPlanner
                         {
                             firstStockDeadline = BootstrapPolicy.RefillDeadline(tick, stockRate);
                             if (GravityRouting) firstStockDeadline=Math.Max(firstStockDeadline,tick+36000);
+                            // Everything stands and is paid. Long belts need up to three minutes.
+                            if (AutomationActor.IsCompanion) firstStockDeadline=Math.Max(firstStockDeadline,tick+10800);
                             if (LocalStudyLot && stockItem == PhotonSupply.White)
                                 firstStockDeadline = Math.Max(firstStockDeadline,tick + PhotonSupply.PairWindow(stockRate));
                         }
@@ -3990,10 +4413,12 @@ namespace DspLayoutPlanner
                     Debug.Log("DSP Layout Planner site search: long inlet laid item="+productId+
                         " cells="+longInletCells+" elapsed="+(tick-longInletStart)+" ticks");
                 if (Scoped || Phase == null && AtHome(factory)) FactoryStock.RecordOwned(factory, savedWork, MatrixProduction);
+                if(firstReceipt!=null && firstReceipt.Line.Inputs.Count>0)
+                    FactoryStock.RememberLot(factory,firstReceipt.Line.Output.entityId,firstReceipt.Line.Product);
                 if(RemoteIndustry.Current!=null) RemoteIndustry.Current.Wind.Record(factory,savedWork);
                 if(conversion!=null && stockBox!=null)
                     conversion.Received(factory.factoryStorage.storagePool[factory.entityPool[GetBuilt(stockBox)].storageId]);
-                if(!MatrixProduction && !continuous && stockFeeders!=null && stockFeeders.All(p=>p.Upstream==null && !p.Refill) &&
+                if(!continuous && stockFeeders!=null && stockFeeders.Count>0 && stockFeeders.All(p=>p.Upstream==null && !p.Refill) &&
                     RemoteIndustry.Current!=null) RemoteIndustry.Current.Workshops.Record(factory,savedWork);
                 if (ChargeItem == 0) ConstructionRecovery.Finished(game, savedWork);
                 if (!standalone && suppliedLanes == inputLanes && !requireInputs)
@@ -4005,6 +4430,8 @@ namespace DspLayoutPlanner
             BuildPreview[] parts = steps[nextStep];
             // Research and supply trips can spend items after the original construction bill was funded.
             int paymentItem = parts[0].item.ID;
+            if(EnemyGround.Active && AutomationActor.IsCompanion && CompanionConstruction.Unsafe(factory,parts))
+                throw new ProductionSiteUnavailable(EnemyGround.Refusal);
             int payment = PaymentRequired(paymentItem, parts.Length);
             bool atLocker=lockerDepot!=null && parts.Length==1 && parts[0]==newLocker;
             if (!atLocker && player.package.GetItemCount(paymentItem) < payment)
@@ -4018,7 +4445,8 @@ namespace DspLayoutPlanner
             Vector3 here = player.position;
             Func<Vector3, bool> canBuild = point => ConstructionWorksite.CanBuild(point, parts, reach);
             if (ApproachBeltOrWind(parts, false)) return;
-            if (routedGroup != parts)
+            bool choosingStand=routedGroup!=parts;
+            if (choosingStand)
             {
                 routedGroup = parts;
                 var choice = ConstructionWorksite.Find(player, steps, nextStep, standingPoint);
@@ -4061,7 +4489,17 @@ namespace DspLayoutPlanner
             }
             if (player.controller.speed > 0.8f)
                 return;
+            // routedGroup already holds the choice. Resume once, before any
+            // payment checks or temporary preview edits, if finding it was slow.
+            if(choosingStand && BlockKit!=null && !ConstructionWorksite.WorkClose(parts[0]) &&
+                System.Diagnostics.Stopwatch.GetTimestamp()-approachAt>=System.Diagnostics.Stopwatch.Frequency/500 &&
+                PlayerStock.SliceHome(factory))
+            {
+                BlockKit.TraceDetail(".validate.stand",approachAt);
+                return;
+            }
             if (YieldToExistingReserve(tick,true)) return;
+            long validationAt=System.Diagnostics.Stopwatch.GetTimestamp();
 
             // Making the building kit (or collecting offworld ore) can take
             // long enough for another factory to occupy the quoted site.
@@ -4069,10 +4507,10 @@ namespace DspLayoutPlanner
             // would release paid upstream deliveries that are still needed.
             if (AutomationActor.IsCompanion && recipe != null && !standalone && nextStep == 0 &&
                 savedWork == null && built.Count == 0 && waiting.Count == 0 &&
-                !ConstructionClearance.Fits(factory, steps.SelectMany(group => group).ToArray()))
+                !LandingGround.Fits(factory, steps.SelectMany(group => group).ToArray()))
             {
                 foreach (var node in steps.SelectMany(group=>group).Where(p=>p.desc.isPowerNode && (!p.desc.isPowerGen || p.desc.windForcedPower)))
-                    if (!ConstructionClearance.FacilityFits(factory,node.desc,node.lpos,node.lrot) && TryMoveUnpaidTower(node)) return;
+                    if (!LandingGround.FacilityFits(factory,node.desc,node.lpos,node.lrot) && TryMoveUnpaidTower(node)) return;
                 if (++changedSiteRetries > 2)
                     throw new ProductionSiteUnavailable("공장 착공 전에 부지가 반복해서 바뀌어 생산망을 재검토합니다.");
                 RequoteSite();
@@ -4098,9 +4536,13 @@ namespace DspLayoutPlanner
             if (nextStep == 0 && boxLinks.Length != 0)
             {
                 FactoryStock.Changed(factory);
+                var boxes=BlockKit!=null && TailArm==null && CheckDedicatedExport==null && boxLinks.Length>1 && PlayerStock.SliceHome(factory) ?
+                    MallStock.In(factory) : null;
                 foreach (var arm in boxLinks)
-                    if (!BoxLinkAvailable(arm)) throw new BoxRouteUnavailable(arm.filterId, new[] { arm.inputObjId });
+                    if (!BoxLinkAvailable(arm,boxes)) throw new BoxRouteUnavailable(arm.filterId, new[] { arm.inputObjId });
             }
+            if(BlockKit!=null) BlockKit.TraceDetail(".validate.links",validationAt);
+            validationAt=System.Diagnostics.Stopwatch.GetTimestamp();
             if(BlockKit!=null && BlockKit.Repairing)
             {
                 foreach(var p in parts)
@@ -4143,7 +4585,7 @@ namespace DspLayoutPlanner
                     var e = factory.entityPool[existingMiner];
                     bool output; int linked, fromSlot;
                     factory.ReadObjectConn(existingMiner, parts[0].inputFromSlot, out output, out linked, out fromSlot);
-                    if (e.id != existingMiner || e.minerId <= 0 || factory.factorySystem.minerPool[e.minerId].insertTarget != 0 || linked != 0)
+                    if (!SurfaceSupply.MayAttach(factory,existingMiner) || e.id != existingMiner || e.minerId <= 0 || factory.factorySystem.minerPool[e.minerId].insertTarget != 0 || linked != 0)
                         throw new ProductionSiteUnavailable("기존 채굴기 출력 포트가 바뀌었습니다.");
                 }
                 else
@@ -4182,11 +4624,21 @@ namespace DspLayoutPlanner
                 throw new ProductionSiteUnavailable("지원할 설비의 상태가 바뀌었습니다.");
             try
             {
+                if(BlockKit!=null) BlockKit.TraceDetail(".validate.group",validationAt);
                 if(BlockKit!=null) BlockKit.TraceDetail(".validate",approachAt);
                 long placeAt=System.Diagnostics.Stopwatch.GetTimestamp();
                 if(atLocker) construction.PlaceLocker(parts,lockerDepot,lockerStore);
                 else if(parts[0].desc.isSpraycoster) ConstructionClearance.PlaceSpray(player,factory,parts);
-                else construction.Place(parts);
+                else
+                {
+                    try { construction.Place(parts); }
+                    catch(ProductionSiteUnavailable refused)
+                    {
+                        LandingGround.Refuse(factory,parts);
+                        if(AutomationActor.IsCompanion && parts.Any(p=>p.condition==EBuildCondition.NeedGround)) refused.WaitExpired=true;
+                        throw;
+                    }
+                }
                 if(BlockKit!=null) BlockKit.TraceDetail(".native",placeAt);
                 if(BlockKit!=null && nextStep==0) BlockKit.FirstPlace(this);
             }
@@ -4265,7 +4717,7 @@ namespace DspLayoutPlanner
             if (outlet == null)
                 throw new ProductionSiteUnavailable("공급 계획에서 출력 벨트 #" + entity + "를 찾지 못했습니다.");
             string sourceName = LayoutPlanner.ItemName(outlet.ItemId) + " 출력 벨트 #" + entity;
-            double reserved = FactoryStock.PickupLoad(factory, entity);
+            double reserved = FactoryStock.LoadBeside(factory, entity, RelievedInlet);
             int slot=recipe==null ? -1 : Array.IndexOf(recipe.Items,outlet.ItemId);
             int result=recipe==null ? -1 : Array.IndexOf(recipe.Results,productId);
             double draw=slot>=0 && result>=0 ? target*recipe.ItemCounts[slot]/recipe.ResultCounts[result] : 0;
@@ -4399,7 +4851,7 @@ namespace DspLayoutPlanner
         {
             var store = box.Find(factory);
             if (store == null || (factory.entityPool[box.Entity].pos - player.position).sqrMagnitude > 64) return 0;
-            int available = MallStock.LivePickupCount(factory, box) - FuelToKeepInBox(fuel.ID);
+            int available = MallStock.LiveFuelCount(factory, box) - FuelToKeepInBox(fuel.ID);
             int loaded = ReactorFuel.LoadDepot(store, player.mecha.reactorStorage, fuel, FuelPickup(fuel, minimum, available));
             if ((loaded > 0 || expeditionReserve>0) && available-loaded >= fuel.StackSize)
                 loaded += ReactorFuel.FillMixedChamber(player,store,fuel,available-loaded);
@@ -4429,7 +4881,7 @@ namespace DspLayoutPlanner
                 {
                     int moved=LoadFuelDepot(depot, depot.Units);
                     if (moved>0 && !waitingForFuel && walk==null && waiting.Count==0 && order==null && gatheringFuel)
-                        StayForFuel(GameMain.gameTick,depot.Fuel,depot.PerMinute,depot.Box.Entity,box:depot.Box);
+                        AfterDepotPickup(GameMain.gameTick,depot);
                     if (moved>0 && topOff!=null && RemainingFuelRoom(topOff)==0) topOff=null;
                     reserve = FuelReserve(mecha);
                     if (!AutomationActor.IsCompanion && reserve >= target) return;
@@ -4485,7 +4937,7 @@ namespace DspLayoutPlanner
             bool needReady=urgent && !expeditionShort && !stockedOnly && AutomationActor.IsCompanion;
             int emptyStop=0;
             if(needReady && fuelDepot!=null &&
-                MallStock.LivePickupCount(factory,fuelDepot.Box)<=FuelToKeepInBox(fuelDepot.Fuel.ID))
+                MallStock.LiveFuelCount(factory,fuelDepot.Box)<=FuelToKeepInBox(fuelDepot.Fuel.ID))
             {
                 emptyStop=fuelDepot.Box.Entity;
                 fuelDepot=null;
@@ -4494,7 +4946,7 @@ namespace DspLayoutPlanner
             {
                 fuelDepot = FuelDepot.Find(player, target - reserve, urgent, true, box =>
                     ReactorFuel.Routine(box.Item) && !PickupBlocked(box.Entity,tick) &&
-                    (!needReady || box.Entity!=emptyStop && box.PickupCount(factory)>FuelToKeepInBox(box.Item)),
+                    (!needReady || box.Entity!=emptyStop && box.FuelCount(factory)>FuelToKeepInBox(box.Item)),
                     FuelToKeepInBox);
                 if (fuelDepot != null)
                 {
@@ -4528,7 +4980,7 @@ namespace DspLayoutPlanner
                 if (store != null)
                 {
                     int units = Math.Min(FuelBudget.Required(target - reserve, depot.Fuel.HeatValue), ReactorFuel.Room(mecha.reactorStorage, depot.Fuel));
-                    int stock = Math.Max(0, MallStock.LivePickupCount(factory, depot.Box) - FuelToKeepInBox(depot.Fuel.ID));
+                    int stock = Math.Max(0, MallStock.LiveFuelCount(factory, depot.Box) - FuelToKeepInBox(depot.Fuel.ID));
                     if (AutomationActor.IsCompanion && !expeditionShort && stock < units)
                     {
                         // ReplenishFuel may already have taken this delivery, or the player
@@ -4557,7 +5009,7 @@ namespace DspLayoutPlanner
                     if (loaded > 0)
                     {
                         fuelDepot = null;
-                        StayForFuel(tick,depot.Fuel,depot.PerMinute,depot.Box.Entity,box:depot.Box);
+                        AfterDepotPickup(tick,depot);
                         if (topOff != null) return true;
                         // A tiny emergency cache does not fund a long trip.
                         // Look for a working source before declaring it ready.
@@ -4600,7 +5052,8 @@ namespace DspLayoutPlanner
                     if (CollectBatch(local, coalId, tick, needed, true) || TryCollectFromMine(coalId, needed, tick, true))
                         return true;
                     ItemProto miner = UnlockedMiner();
-                    if (miner != null && !buildingFirstMine && stockItem != coalId && !fuelMineAttempted && mecha.coreEnergy >= mecha.coreEnergyCap * 0.30)
+                    if (miner != null && !buildingFirstMine && stockItem != coalId && !fuelMineAttempted && mecha.coreEnergy >= mecha.coreEnergyCap * 0.30 &&
+                        !(NetworkKit && BlockKit.ShoppingWish))
                     {
                         fuelMineAttempted = true;
                         try
@@ -4634,6 +5087,7 @@ namespace DspLayoutPlanner
                 VegeData plant = factory.vegePool[id];
                 if (plant.id != id || fuelPlantsTried.Contains(id) || (position - plant.pos).sqrMagnitude > 28 * 28)
                     continue;
+                if(AutomationActor.IsCompanion && EnemyGround.Skip(factory,plant.pos,"fuel")) continue;
                 VegeProto proto = LDB.veges.Select(plant.protoId);
                 if (proto != null && proto.MiningItem != null && proto.MiningChance != null &&
                     Enumerable.Range(0, Math.Min(proto.MiningItem.Length, proto.MiningChance.Length))
@@ -4647,6 +5101,7 @@ namespace DspLayoutPlanner
             {
                 VegeProto proto = LDB.veges.Select(plant.protoId);
                 Vector3 stand = MiningPosition(position, plant.pos, proto.CircleRadius * plant.scl.x, 0);
+                if(AutomationActor.IsCompanion && EnemyGround.Skip(factory,stand,"fuel stand")) continue;
                 SurfaceWalkMap.Path path = SurfaceGround.FindPath(planet, position, stand);
                 if (path == null)
                     continue;
@@ -4708,6 +5163,16 @@ namespace DspLayoutPlanner
 
         private int ReservedFuelItem(int item)
         {
+            var industry=RemoteIndustry.Current;
+            var rows=industry==null ? null : industry.LocalRoutes.Blocks;
+            // The request lies in the companion's bag, never in the player's.
+            int keep=!AutomationActor.IsCompanion ? 0 : rows!=null && industry.LocalRoutes.PendingRecord==null ?
+                rows.WishReserve(item)+rows.ReliefReserve(item) : Companion.PendingGoods(player,item);
+            return (int)Math.Min(int.MaxValue,(long)FuelBill(item)+keep);
+        }
+        // Trade accounts for the request separately.
+        private int FuelBill(int item)
+        {
             int requirement = 0;
             Dictionary<int, int> requirements = stockBill ?? bill;
             if (requirements != null)
@@ -4715,6 +5180,7 @@ namespace DspLayoutPlanner
             if(item==1802 && FuelTrip!=null) requirement=Math.Max(requirement,FuelTrip.TripRods);
             if (expansionBudget != null) requirement = expansionBudget.FuelToKeep(item, requirement);
             requirement=Math.Max(requirement,Math.Max(MatrixBuffers.FuelReserve(player,item),CraftFuel(item)));
+            requirement=Math.Max(requirement,RemoteIndustry.Visiting(player) ? RemoteIndustry.Parked(player,item) : 0);
             if (activeResearch != null && activeResearch.Items != null)
             {
                 int index = Array.IndexOf(activeResearch.Items, item);
@@ -4853,6 +5319,14 @@ namespace DspLayoutPlanner
             }
             long remaining = DysonForecast.HashesRemaining(activeResearch, progress);
             if (depotDeliveryGoal>0 && FinishDepotDelivery(remaining,tick)) return false;
+            if (researchOnly && AutomationActor.IsCompanion && !FiniteStudy && Phase!=null &&
+                activeResearch.IsLabTech && researchLab!=null && researchLab.Researching(activeResearch.ID) &&
+                CanPauseForDelivery && !CarryingLabCargo && tick-lastHashTick<300 && progress.hashUploaded>0)
+            {
+                ResearchRunsIndependently=true;
+                Status=summary+"\n연구소에서 매트릭스 소비 중";
+                return false;
+            }
             if (deliveryHashLimit==0 && BulkParcel(remaining,tick))
             {
                 ResearchRunsIndependently=false;
@@ -4924,7 +5398,7 @@ namespace DspLayoutPlanner
             long labFunded = 0;
             if (deliveryHashLimit == 0 && tick >= labRouteRetry && researchLab != null && activeResearch.IsLabTech && PrepareLab(remaining, tick, out labFunded))
             {
-                if (CanPauseForDelivery) ResearchRunsIndependently = HasResearchRunway(300);
+                if (CanPauseForDelivery) ResearchRunsIndependently = readersPaid || HasResearchRunway(300);
                 researchDeadline = tick + 7200;
                 return false;
             }
@@ -5003,14 +5477,20 @@ namespace DspLayoutPlanner
             long bill=ResearchSupply.ArrivalHashes(goal,remaining,paid,costs,points,i=>player.package.GetItemCount(colors[i]));
             if (bill<=0 && quoted==null) return false;
             var limits=DepotDeliveryLimits();
+            if(limits!=null)
+                for(int i=0;i<colors.Length;i++)
+                {
+                    int units;
+                    if(quoted==null) units=(int)ResearchSupply.ItemsNeeded(bill,costs[i],points[i]);
+                    else quoted.TryGetValue(colors[i],out units);
+                    int extra=bulkLoad && units>0 ? NextStudyUnits(colors[i]) : 0;
+                    limits[i]=(int)Math.Min(units,(long)limits[i]+extra);
+                }
+            LimitArrival(limits,false);
             if (bulkLoad)
             {
                 bulkLoad=false;
                 bulkTrip=Math.Max(600,Math.Min(10800,tick-bulkStart));
-                // The next study draws the same two colors from this chest.
-                if (limits!=null)
-                    for (int i=0;i<colors.Length;i++)
-                        if (colors[i]<6003) limits[i]=(int)Math.Min(int.MaxValue,(long)limits[i]+BulkSpare);
                 Debug.Log("DSP Layout Planner site search: bulk study receipt tick="+tick+" topic="+activeResearch.ID+" trip="+(tick-bulkStart)+
                     " cargo="+string.Join(",",colors.Select(id=>id+"x"+player.package.GetItemCount(id)).ToArray()));
             }
@@ -5058,7 +5538,8 @@ namespace DspLayoutPlanner
                 activeResearch.ID!=history.currentTech) return null;
             var store=factory.factoryStorage.storagePool[factory.entityPool[researchLab.StorageEntity].storageId];
             if(store==null || store.entityId!=researchLab.StorageEntity) return null;
-            return researchLab.DepotPoints(activeResearch,store);
+            return researchLab.Buffered && researchLab.DryTower(activeResearch) ?
+                researchLab.MatchedPoints(activeResearch,store) : researchLab.DepotPoints(activeResearch,store);
         }
 
         private int[] DepotDeliveryLimits()
@@ -5089,18 +5570,19 @@ namespace DspLayoutPlanner
             return limits;
         }
 
-        private long parcelDeparture, depotTripTicks=600, nextSplitReport;
+        private long parcelDeparture, depotTripTicks=600, nextSplitReport, nextPaidReport;
         internal long DepotLead { get { return depotTripTicks+300; } }
 
         // Every warehouse stood full while the readers waited. A visit brought
         // forty cubes and took as long as one which brings a thousand. Spend
         // the free slots on the study, except for a few the builder needs.
-        private const int BulkSlots=8, BuilderSlots=6, BulkSpare=400;
+        private const int BulkSlots=8, BuilderSlots=6;
         private const long BulkMinimum=21600;
         private static long bulkTrip=3600;
         private Dictionary<int,int> bulkBill, bulkQuote;
         private long bulkGoal, bulkStart, bulkQuoteGoal, bulkQuoteTick;
-        private int bulkTech, bulkQuoteTech;
+        private int bulkTech, bulkQuoteTech, bulkSeenTech, bulkIdle;
+        private long bulkSeen, bulkRest;
         private bool bulkLoad;
 
         private int DepotReaders
@@ -5135,6 +5617,7 @@ namespace DspLayoutPlanner
         {
             goal=0;
             if (ValidDelivery() || !BulkReader(tick)) return null;
+            if (tick<bulkRest && bulkSeenTech==activeResearch.ID && remaining>=bulkSeen) return null;
             if (bulkQuoteTech!=activeResearch.ID || tick<bulkQuoteTick || tick>=bulkQuoteTick+(bulkQuote==null ? 60 : 1))
             {
                 bulkQuoteTech=activeResearch.ID;
@@ -5169,9 +5652,30 @@ namespace DspLayoutPlanner
                 ready[i]=held[i]+MallStock.StudySources(factory,colors[i]).Where(b=>b.Entity!=researchLab.StorageEntity &&
                     !PickupBlocked(b.Entity,tick)).Sum(b=>(long)b.PickupCount(factory));
             }
+            if (due>0 && free>BuilderSlots)
+            {
+                bool dry=researchLab.Buffered && researchLab.DryTower(activeResearch);
+                var loadBill=ResearchLab.TowerBill(colors,costs,due,workers*Math.Max(1,history.techSpeed),
+                    colors.Select(id=>3600L*chest.GetItemCount(id)).ToArray(),dry ? inside : researchLab.InletCoverage(activeResearch,due,inside),
+                    id=>ready[Array.IndexOf(colors,id)],
+                    id=>ReactorFuel.Room(chest,LDB.items.Select(id))/colors.Length,dry);
+                if (loadBill!=null && dry && !researchLab.Completes(activeResearch,chest,loadBill)) return null;
+                if (loadBill!=null && StudyCargo.Fits(player,loadBill))
+                {
+                    foreach (int id in loadBill.Keys.OrderByDescending(n=>n).ToArray())
+                    {
+                        int k=Array.IndexOf(colors,id);
+                        int extra=(int)Math.Min(ready[k],ChestAllowance(id,loadBill[id]))-loadBill[id];
+                        loadBill[id]+=extra;
+                        if (!StudyCargo.Fits(player,loadBill)) loadBill[id]-=extra;
+                    }
+                    goal=due;
+                    return loadBill;
+                }
+            }
             for (int slots=Math.Min(BulkSlots,(free-BuilderSlots)/colors.Length);slots>0;slots--)
             {
-                goal=due+BulkSpare*3600L/costs.Max();
+                goal=due;
                 for (int i=0;i<colors.Length;i++)
                 {
                     var proto=LDB.items.Select(colors[i]);
@@ -5198,6 +5702,20 @@ namespace DspLayoutPlanner
                 long goal;
                 var bill=BulkQuote(remaining,tick,out goal);
                 if (bill==null) return false;
+                // Three loads without a single paid hash: something else is
+                // wrong with this reader. The factory comes first for a while.
+                bulkIdle=bulkSeenTech==activeResearch.ID && remaining>=bulkSeen ? bulkIdle+1 : 0;
+                bulkSeenTech=activeResearch.ID;
+                bulkSeen=remaining;
+                if (bulkIdle>=3)
+                {
+                    bulkIdle=0;
+                    bulkQuote=null;
+                    bulkRest=tick+36000;
+                    Debug.Log("DSP Layout Planner site search: bulk study rest tick="+tick+" topic="+activeResearch.ID+" until="+bulkRest+
+                        " bill="+string.Join(",",bill.Select(p=>p.Key+"x"+p.Value).ToArray()));
+                    return false;
+                }
                 bulkBill=bill;
                 bulkGoal=goal;
                 bulkTech=activeResearch.ID;
@@ -5216,7 +5734,7 @@ namespace DspLayoutPlanner
             {
                 // A handful produced elsewhere is not worth another walk.
                 int missing=bulkBill[color]-player.package.GetItemCount(color);
-                if (missing>Math.Max(10,bulkBill[color]/4) && FetchBulkStock(tick,color,missing)) return true;
+                if (missing>(color>=6003 ? 0 : Math.Max(10,bulkBill[color]/4)) && FetchBulkStock(tick,color,missing)) return true;
             }
             var load=bulkBill.Where(p=>player.package.GetItemCount(p.Key)>0).ToDictionary(p=>p.Key,
                 p=>Math.Min(p.Value,player.package.GetItemCount(p.Key)));
@@ -5268,7 +5786,7 @@ namespace DspLayoutPlanner
                     walk=new SurfaceWalk(player,route,pos,5f,8f);
                     walkingToBox=box.Entity;
                 }
-                else if (MallStock.Take(player,box,missing)==0) continue;
+                else if (TakeReaderStock(box,missing,"bulk")==0) continue;
                 studyPickup.Clear();
                 Status=summary+"\n연구용 "+LayoutPlanner.ItemName(item)+" "+missing+"개 대량 수거 중";
                 return true;
@@ -5336,9 +5854,11 @@ namespace DspLayoutPlanner
             return ClaimDelivery(bill,goal) && FinishDepotDelivery(remaining,tick);
         }
 
+        private bool readersPaid;
         private bool PrepareLab(long remaining, long tick, out long funded)
         {
             funded = 0;
+            readersPaid = false;
             if (!researchLab.Working())
                 return false;
             int[] colors = activeResearch.Items, costs = activeResearch.ItemPoints;
@@ -5469,6 +5989,26 @@ namespace DspLayoutPlanner
                 if (beltActive) Status = summary + "\n연구소에 연결된 매트릭스 벨트 입고 대기";
                 return beltActive;
             }
+            // The depot can lack a colour which its readers already hold. The
+            // arrival counts them too and would turn the parcel away, so the
+            // worker walked to and fro while the study went on by itself.
+            if (AutomationActor.IsCompanion && tick<lastHashTick+1200)
+            {
+                var due=DepotDeliveryLimits();
+                if (due!=null && Enumerable.Range(0,colors.Length).All(i=>due[i]<=0 || !delivery.ContainsKey(colors[i])))
+                {
+                    readersPaid=true;
+                    funded=Math.Max(0,remaining-mechaFunded);
+                    if (tick>=nextPaidReport)
+                    {
+                        nextPaidReport=tick+3600;
+                        Debug.Log("DSP Layout Planner site search: readers hold the study tick="+tick+" topic="+activeResearch.ID+" left="+remaining+
+                            " short="+string.Join(",",delivery.Select(n=>n.Key+"x"+n.Value).ToArray()));
+                    }
+                    Status=summary+"\n연구소에 들어간 매트릭스 소비 중";
+                    return true;
+                }
+            }
             // Funding calculations cover the whole lab run. A crowded bag
             // may need several trips even with every colour available.
             if(AutomationActor.IsCompanion && !StudyCargo.Fits(player,delivery))
@@ -5578,8 +6118,10 @@ namespace DspLayoutPlanner
                 int count=(int)Math.Min(Math.Min(player.package.GetItemCount(color),
                     (ResearchSupply.LabInputLimit-balance)/3600),ResearchSupply.ItemsNeeded(backed,cost,balance));
                 var pos=factory.entityPool[target].pos;
-                if((player.position-pos).sqrMagnitude>player.mecha.buildArea*player.mecha.buildArea)
+                if(count<=0) continue;
+                if(!WithinSelectRange(player,target))
                 {
+                    if((player.position-pos).sqrMagnitude<=64) continue;
                     SurfaceWalkMap.Path path;
                     if(!LabRoute(pos,5f,tick,out path)) return true;
                     if(path==null) continue;
@@ -5588,7 +6130,7 @@ namespace DspLayoutPlanner
                     Status=summary+"\n마지막 연구분 · 멈춘 연구소에 부족한 큐브 운반 중";
                     return true;
                 }
-                if(count<=0 || unit.matrixIncServed==null || factory.entityNeeds==null ||
+                if(unit.matrixIncServed==null || factory.entityNeeds==null ||
                     target>=factory.entityNeeds.Length || factory.entityNeeds[target]==null ||
                     Array.IndexOf(factory.entityNeeds[target],color)<0 ||
                     InsertCarriedCargo(player,target,color,count)<=0) continue;
@@ -5606,8 +6148,7 @@ namespace DspLayoutPlanner
         internal static int ReaderPickup(int bill,int held,long outstanding,int room,int available)
         {
             if (bill<=held || held<0 || room<=0 || available<=0 || outstanding<=held) return 0;
-            long load=Math.Min(outstanding,Math.Max(bill,2*ResearchSupply.DeliveryBatch));
-            return (int)Math.Min(Math.Min(room,available),load-held);
+            return (int)Math.Min(Math.Min(room,available),outstanding-held);
         }
 
         // Once a full parcel is in hand, newly produced cubes belong
@@ -5615,7 +6156,115 @@ namespace DspLayoutPlanner
         // courier back to the first warehouse on every return flight.
         internal static int ReaderParcel(int required,bool shared,bool bulk)
         {
-            return shared && !bulk ? required : Math.Min(required,ResearchSupply.DeliveryBatch);
+            return shared || bulk ? required : Math.Min(required,ResearchSupply.DeliveryBatch);
+        }
+
+        internal static int ReaderRoomLimit(int room,int free,int stack,int peers,int request)
+        {
+            // Carry colors in turn when they cannot all fit at once.
+            int fair=Math.Max(Math.Min(room,stack),room-peers*stack);
+            int spare=Math.Max(0,room-(peers+BuilderSlots)*stack);
+            return Math.Min(fair,Math.Max(request,spare));
+        }
+
+        private int ReaderRoom(int color,int requested,IEnumerable<int> delivery)
+        {
+            var bag=player.package;
+            var proto=LDB.items.Select(color);
+            int peers=delivery.Count(id=>id!=color && bag.GetItemCount(id)==0);
+            return ReaderRoomLimit(ReactorFuel.Room(bag,proto),StudyCargo.FreeSlots(bag),proto.StackSize,peers,requested);
+        }
+
+        internal static int StudyChestLimit(int due,int extra,int room,int colors)
+        {
+            int share=Math.Min(room,Math.Max(1,room/Math.Max(1,colors)));
+            return (int)Math.Min(share,(long)due+extra);
+        }
+
+        private void LimitArrival(int[] limits,bool extra)
+        {
+            if(limits==null) return;
+            var chest=factory.factoryStorage.storagePool[factory.entityPool[researchLab.StorageEntity].storageId];
+            int free=StudyCargo.FreeSlots(chest), spare=free%limits.Length;
+            if(spare>0 && free<limits.Length)
+            {
+                var owed=DepotDeliveryLimits();
+                if(owed!=null)
+                    spare=Math.Max(0,spare-Enumerable.Range(0,limits.Length).Count(k=>limits[k]<=0 && owed[k]>0 &&
+                        chest.GetItemCount(activeResearch.Items[k])==0));
+            }
+            foreach(int i in Enumerable.Range(0,limits.Length).OrderBy(k=>chest.GetItemCount(activeResearch.Items[k])))
+            {
+                if(limits[i]<=0) continue;
+                int id=activeResearch.Items[i];
+                var proto=LDB.items.Select(id);
+                int partial=ReactorFuel.Room(chest,proto)-free*proto.StackSize;
+                long due=(long)limits[i]+(extra ? NextStudyUnits(id) : 0);
+                int room=partial+free/limits.Length*proto.StackSize;
+                if(spare>0 && Math.Min(due,RemoteIndustry.Spendable(player,id))>room) { room+=proto.StackSize; spare--; }
+                limits[i]=(int)Math.Min(due,room);
+            }
+        }
+
+        private int ChestAllowance(int color,int due)
+        {
+            int extra=NextStudyUnits(color);
+            if (researchLab==null || researchLab.StorageEntity==0)
+                return (int)Math.Min(int.MaxValue,(long)due+extra);
+            if (factory==null || factory.factoryStorage==null || researchLab.StorageEntity>=factory.entityCursor) return 0;
+            int storage=factory.entityPool[researchLab.StorageEntity].storageId;
+            if (storage<=0 || storage>=factory.factoryStorage.storageCursor) return 0;
+            var chest=factory.factoryStorage.storagePool[storage];
+            if (chest==null || chest.entityId!=researchLab.StorageEntity) return 0;
+            return StudyChestLimit(due,extra,ReactorFuel.Room(chest,LDB.items.Select(color)),activeResearch.Items.Length);
+        }
+
+        private int NextStudyUnits(int color)
+        {
+            if (Phase==null || activeResearch==null || !Phase.Local(factory)) return 0;
+            var owner=RemoteIndustry.Current;
+            if (owner==null || owner.Campaign==null || owner.Campaign.Controller==null) return 0;
+            int id=owner.Campaign.Controller.FollowingStudy(activeResearch.ID);
+            if (id<=0 || history.TechUnlocked(id)) return 0;
+            var study=LDB.techs.Select(id);
+            int slot=study==null || study.Items==null ? -1 : Array.IndexOf(study.Items,color);
+            return slot<0 ? 0 : (int)Math.Min(int.MaxValue,ResearchSupply.ItemsNeeded(
+                DysonForecast.HashesRemaining(study,history.TechState(id)),study.ItemPoints[slot],0));
+        }
+
+        private int TakeReaderStock(MallStock.Box box,int amount,string via)
+        {
+            if (amount>0 && researchOnly && activeResearch!=null && activeResearch.IsLabTech &&
+                activeResearch.ID==history.currentTech && AutomationActor.IsCompanion &&
+                box.Item>=6001 && box.Item<=6005 && (via=="stock" || via=="parallel" || via=="supply"))
+            {
+                int k=Array.IndexOf(activeResearch.Items,box.Item);
+                if (k>=0)
+                {
+                    long remaining=DysonForecast.HashesRemaining(activeResearch,history.TechState(activeResearch.ID));
+                    long paid=StudyCargo.HeldPoints(player,box.Item);
+                    if (researchLab!=null && researchLab.ReadyFor(activeResearch.ID)) paid+=researchLab.Points(box.Item);
+                    long need=ResearchSupply.ItemsNeeded(remaining,activeResearch.ItemPoints[k],paid);
+                    int room=ReaderRoom(box.Item,amount,activeResearch.Items);
+                    int bill=ChestAllowance(box.Item,(int)Math.Min(int.MaxValue,need));
+                    amount=Math.Min(room,Math.Max(amount,bill));
+                }
+            }
+            int taken=MallStock.Take(player,box,amount);
+            if(ReuseThrough>0 && reusedStock==0 && taken>0 && recipe!=null && plannedQuantity>0 &&
+                packedInputs.Contains(box.Item) && !box.Shelf && box.Exports==0 && box.Dock==0 &&
+                (excludedBoxes==null || !excludedBoxes.Contains(box.Entity)))
+            {
+                long stamp=FactoryStock.Generation(factory,box.Entity);
+                int input=Array.IndexOf(recipe.Items,box.Item), result=Array.IndexOf(recipe.Results,productId);
+                if(stamp>0 && stamp<=ReuseThrough && input>=0 && result>=0 && recipe.ResultCounts[result]>0 &&
+                    taken>=ProductionSimulation.CoProductForOutput(plannedQuantity,recipe.ResultCounts[result],recipe.ItemCounts[input]) &&
+                    FactoryStock.BoxRate(factory,box.Entity)>0) reusedStock=box.Item;
+            }
+            if (taken>0 && box.Item>=6001 && box.Item<=6005)
+                Debug.Log("DSP Layout Planner site search: cube pickup tick="+GameMain.gameTick+" topic="+history.currentTech+
+                    " via="+via+" box="+box.Entity+" item="+box.Item+" count="+taken);
+            return taken;
         }
 
         private bool DeliverMixedLabCargo(Dictionary<int,int> cargo, long tick)
@@ -5647,7 +6296,7 @@ namespace DspLayoutPlanner
             bool bulk=buffered && AutomaticDeliveryStudy==activeResearch.ID &&
                 history.TechUnlocked(1303) && researchLab.AssignedReader(activeResearch.ID);
             bool ready = (researchLab.StorageEntity != 0 || researchLab.DirectStudy(activeResearch.ID)) && cargo.All(n =>
-                player.package.GetItemCount(n.Key) >= ReaderParcel(n.Value,buffered,bulk));
+                player.package.GetItemCount(n.Key) >= ReaderParcel(n.Value,researchLab.StorageEntity!=0,bulk));
             foreach (var need in cargo)
             {
                 if (ready) break;
@@ -5655,11 +6304,20 @@ namespace DspLayoutPlanner
                 // Do not turn around for a handful of newly consumed cubes.
                 if (missing <= 0 || buffered && missing<ResearchSupply.DeliveryBatch &&
                     RemoteIndustry.Spendable(player,need.Key)>=ResearchSupply.DeliveryBatch) continue;
-                int room = ReactorFuel.Room(player.package,LDB.items.Select(need.Key));
+                int room=ReaderRoom(need.Key,missing,cargo.Keys);
                 if (room <= 0) continue;
+                if (activeResearch.Items.Length>=2 && RemoteIndustry.Current!=null && RemoteIndustry.Current.Scaling)
+                {
+                    // A chest without room for this color takes nothing. Another box does not change that.
+                    long hashes=DysonForecast.HashesRemaining(activeResearch,history.TechState(activeResearch.ID));
+                    long open=ResearchSupply.ItemsNeeded(hashes,activeResearch.ItemPoints[Array.IndexOf(activeResearch.Items,need.Key)],
+                        researchLab.Points(need.Key));
+                    if (ChestAllowance(need.Key,(int)Math.Min(int.MaxValue,open))<=RemoteIndustry.Spendable(player,need.Key)) continue;
+                }
                 var boxes = MallStock.In(factory).Where(b=>b.Entity != researchLab.StorageEntity &&
                     b.Item == need.Key && !PickupBlocked(b.Entity,tick))
-                    .OrderBy(b=>(factory.entityPool[b.Entity].pos-player.position).sqrMagnitude);
+                    .OrderByDescending(b=>Math.Min(missing,b.PickupCount(factory)))
+                    .ThenBy(b=>(factory.entityPool[b.Entity].pos-player.position).sqrMagnitude);
                 foreach (var box in boxes)
                 {
                     int available = box.PickupCount(factory);
@@ -5677,16 +6335,14 @@ namespace DspLayoutPlanner
                     else
                     {
                         int amount=Math.Min(missing,Math.Min(room,available));
-                        if ((!buffered || bulk) && ResearchLab.JointDelivery(activeResearch.Items.Length,history.TechUnlocked(1606)) &&
-                        researchLab.AssignedReader(activeResearch.ID) &&
-                            history.TechUnlocked(1126) && RemoteIndustry.Current!=null && RemoteIndustry.Current.Scaling)
+                        if (activeResearch.Items.Length>=2 && RemoteIndustry.Current!=null && RemoteIndustry.Current.Scaling)
                         {
                             long left=DysonForecast.HashesRemaining(activeResearch,history.TechState(activeResearch.ID));
                             int i=Array.IndexOf(activeResearch.Items,need.Key);
                             long units=ResearchSupply.ItemsNeeded(left,activeResearch.ItemPoints[i],researchLab.Points(need.Key));
-                            amount=ReaderPickup(need.Value,RemoteIndustry.Spendable(player,need.Key),units,room,available);
+                            amount=ReaderPickup(need.Value,RemoteIndustry.Spendable(player,need.Key),ChestAllowance(need.Key,(int)Math.Min(int.MaxValue,units)),room,available);
                         }
-                        if (amount<=0 || MallStock.Take(player,box,amount)<=0) continue;
+                        if (amount<=0 || TakeReaderStock(box,amount,buffered ? "chest" : "floor")<=0) continue;
                         heldLabColor=need.Key;
                     }
                     Status = summary + "\n기존 연구소에 필요한 " + LayoutPlanner.ItemName(need.Key) + " 보급";
@@ -5694,7 +6350,8 @@ namespace DspLayoutPlanner
                 }
             }
             if (!cargo.Any(n=>player.package.GetItemCount(n.Key)>0) ||
-                buffered && cargo.Any(n=>player.package.GetItemCount(n.Key)==0)) return false;
+                buffered && cargo.Any(n=>player.package.GetItemCount(n.Key)==0 &&
+                    ReactorFuel.Room(player.package,LDB.items.Select(n.Key))>0)) return false;
             var target = researchLab.StoragePosition;
             if ((player.position-target).sqrMagnitude > 64)
             {
@@ -5720,13 +6377,25 @@ namespace DspLayoutPlanner
             }
             int delivered = 0;
             var limits=DepotDeliveryLimits();
+            if(limits!=null)
+                for(int i=0;i<limits.Length;i++)
+                {
+                    int units;
+                    cargo.TryGetValue(activeResearch.Items[i],out units);
+                    limits[i]=Math.Min(limits[i],units);
+                }
+            LimitArrival(limits,true);
 
             foreach (var entry in cargo)
             {
                 int left=Math.Min(entry.Value,RemoteIndustry.Spendable(player,entry.Key));
                 if (researchLab.StorageEntity != 0)
                 {
-                    if(limits!=null) left=Math.Min(left,limits[Array.IndexOf(activeResearch.Items,entry.Key)]);
+                    if(limits!=null)
+                    {
+                        int limit=limits[Array.IndexOf(activeResearch.Items,entry.Key)];
+                        left=Math.Min(RemoteIndustry.Spendable(player,entry.Key),limit);
+                    }
                     if (left > 0) delivered += MoveToStorage(researchLab.StorageEntity, entry.Key, left);
                     continue;
                 }
@@ -5763,12 +6432,66 @@ namespace DspLayoutPlanner
             return PayMachine(player,entity,item,requested,ResearchSupply.DeliveryBatch,out receipt);
         }
 
+        // Manual inventory access uses PlayerAction_Inspect's prefab range, even on a tall stack.
+        internal static bool WithinSelectRange(Player actor,int entity)
+        {
+            var f=actor==null ? null : actor.factory;
+            float reach=SelectRange(f,entity);
+            return reach>0 && (actor.position-f.entityPool[entity].pos).sqrMagnitude<=reach*reach;
+        }
+
+        internal static float SelectRange(PlanetFactory f,int entity)
+        {
+            if(f==null || f.entityPool==null || entity<=0 || entity>=f.entityCursor ||
+                entity>=f.entityPool.Length || f.entityPool[entity].id!=entity) return 0;
+            var proto=LDB.items.Select(f.entityPool[entity].protoId);
+            return proto==null || proto.prefabDesc==null ? 35f : proto.prefabDesc.selectDistance;
+        }
+
+        // InsertInto is a sorter primitive. Manual feeding has separate limits in EntityFastFillIn.
+        internal static int ManualRoom(PlanetFactory f,int entity,int item)
+        {
+            if(f==null || f.factorySystem==null || f.entityPool==null || entity<=0 ||
+                entity>=f.entityCursor || entity>=f.entityPool.Length || f.entityPool[entity].id!=entity) return 0;
+            var e=f.entityPool[entity];
+            var sys=f.factorySystem;
+            if(e.assemblerId>0 && e.assemblerId<sys.assemblerCursor)
+            {
+                if(sys.assemblerPool==null || e.assemblerId>=sys.assemblerPool.Length) return 0;
+                var a=sys.assemblerPool[e.assemblerId];
+                var recipe=a.recipeExecuteData;
+                if(a.entityId!=entity || recipe==null || recipe.requires==null || recipe.requireCounts==null || a.served==null) return 0;
+                int i=Array.IndexOf(recipe.requires,item);
+                if(i<0 || i>=recipe.requireCounts.Length || i>=a.served.Length) return 0;
+                return recipe.requireCounts[i]*(a.recipeType==ERecipeType.Smelt ? 50 : 20)-a.served[i];
+            }
+            if(e.labId<=0 || e.labId>=sys.labCursor || sys.labPool==null || e.labId>=sys.labPool.Length) return 0;
+            var lab=sys.labPool[e.labId];
+            if(lab.entityId!=entity) return 0;
+            if(lab.researchMode)
+            {
+                int i=item-6001;
+                return i<0 || i>=6 || lab.matrixServed==null || i>=lab.matrixServed.Length ? 0 : 100-lab.matrixServed[i]/3600;
+            }
+            if(!lab.matrixMode || lab.recipeExecuteData==null || lab.recipeExecuteData.requires==null || lab.served==null) return 0;
+            int slot=Array.IndexOf(lab.recipeExecuteData.requires,item);
+            return slot<0 || slot>=lab.served.Length ? 0 : 100-lab.served[slot];
+        }
+
         internal static int PayMachine(Player player,int entity,int item,int requested,int limit,out CargoReceipt receipt)
         {
             receipt = new CargoReceipt { Requested = requested, Before = player.package.GetItemCount(item) };
             receipt.After = receipt.Before;
             int count = Math.Min(RemoteIndustry.Spendable(player,item),Math.Min(Math.Min(100,limit),requested)), inc;
             if (count <= 0) return 0;
+            if(!WithinSelectRange(player,entity)) return 0;
+            int room=ManualRoom(player.factory,entity,item);
+            if(room<=0) return 0;
+            if(count>room)
+            {
+                Debug.Log("DSP Layout Planner site search: manual cap entity="+entity+" item="+item+" ask="+count+" room="+room);
+                count=room;
+            }
             player.package.TakeTailItems(ref item,ref count,out inc);
             receipt.Taken = count;
             receipt.InputInc = receipt.RemainderInc = inc;
@@ -5814,6 +6537,14 @@ namespace DspLayoutPlanner
         private long benchUntil;
         private bool handKit;
         private int watchItem,watchBox,watchBuffered;
+        private long lineNote;
+        private double HandSeconds(FabricationPlan.Work[] work)
+        {
+            double ticks=0;
+            foreach(var step in work)
+                if(step.Recipe!=null && step.Recipe.Handcraft) ticks+=(double)step.Batches*step.Recipe.Duration;
+            return ticks/60/Math.Max(1,player.mecha.replicateSpeed);
+        }
         private bool WaitForBench(FabricationPlan.Work next,long tick)
         {
             // UseCell also declines a lot with no usable input or output room.
@@ -5862,14 +6593,15 @@ namespace DspLayoutPlanner
             }
             var loose=new Dictionary<int,int>();
             var bag=player.package;
+            var kitParts=LogisticsBench.KitParts(factory,player);
             for(int i=0;i<bag.size-bag.bans;i++)
             {
                 var slot=bag.grids[i];
-                int id=slot.itemId;
+                int id=slot.itemId,kit;
                 if(id<=0 || id==wanted || slot.filter!=0 || slot.count<=0 || id==CompanionLocker.Chest ||
                     reserve.ContainsKey(id) || bill!=null && bill.ContainsKey(id) ||
                     stockBill!=null && stockBill.ContainsKey(id) || mineBeltBill!=null && mineBeltBill.ContainsKey(id) ||
-                    !ByThePiece(id) ||
+                    !ByThePiece(id) || kitParts.TryGetValue(id,out kit) && bag.GetItemCount(id)-slot.count<kit ||
                     RemoteIndustry.Spendable(player,id)<bag.GetItemCount(id) || ReactorFuel.Routine(id)) continue;
                 loose[id]=slot.count;
             }
@@ -5914,6 +6646,29 @@ namespace DspLayoutPlanner
         }
 
         internal RemoteProject FuelTrip;
+        // Do useful work on this same bill while the nearby steel tail refills.
+        // Only reorder a paid raw-material smelt. Leave the normal forge,
+        // capacity checks and the belt's original stall deadline in charge.
+        private FabricationPlan.Work TailSmelt(FabricationPlan.Work[] work,Dictionary<int,int> required,
+            SurfaceOutlet[] sources)
+        {
+            if(!sources.Any(s=>(s.Position-player.position).sqrMagnitude<=64f && !s.HasCargo(factory))) return null;
+            foreach(var step in work)
+            {
+                var r=step.Recipe;
+                if(r==null || !r.Handcraft || r.Inputs.Length!=1 || r.Counts[0]<=0 ||
+                    r.Inputs[0]!=1005 && r.Inputs[0]!=1001 || step.Item!=1108 && step.Item!=1110 && step.Item!=1102) continue;
+                int reserve;
+                required.TryGetValue(r.Inputs[0],out reserve);
+                int batches=Math.Min(step.Batches,EmergencyCraftLimit);
+                if(batches>0 && RemoteIndustry.Spendable(player,r.Inputs[0])-reserve>=batches*r.Counts[0] &&
+                    ReactorFuel.Room(player.package,LDB.items.Select(step.Item))>=batches*r.Output &&
+                    ReactorFuel.Room(player.package,LDB.items.Select(1103))>=work[0].Units &&
+                    StudyCargo.FreeSlots(player.package)>=2) return step;
+            }
+            return null;
+        }
+
         private bool PrepareSupplies(Dictionary<int, int> requirements, long tick)
         {
             var bound=benchBound;
@@ -6046,7 +6801,7 @@ namespace DspLayoutPlanner
             if (relayDestination != null && relayDestination.PerStudyLot > 0 && relayDestination.Upstream != null)
             {
                 int held = RemoteIndustry.Spendable(player,relayDestination.Item);
-                if (held > 0 && (relayDestination.Bill!=null || !relayDestination.Upstream.HasCargo(factory)))
+                if (held > 0 && (relayDestination.Bill!=null || !relayDestination.Upstream.HasCargo(factory) && ParcelDone(tick,held)))
                 {
                     // A last partial pickup at sunset can already keep the
                     // consumer running. Leave the rest on the unpaid balance.
@@ -6102,14 +6857,25 @@ namespace DspLayoutPlanner
             if (bound==null && (relayDestination!=null || requirements==stockBill) && requirements.TryGetValue(1114,out oilBill) &&
                 CollectOilReserve(tick,oilBill-player.package.GetItemCount(1114))) return false;
             long quoteAt=System.Diagnostics.Stopwatch.GetTimestamp();
+            // Reuse only successful checks of the very same outlet in this quote.
+            // An older offer on the same entity can have different cargo or terms.
+            bool sliceKit=BlockKit!=null && PlayerStock.SliceHome(factory);
+            HashSet<SurfaceOutlet> open=null;
             IEnumerable<SurfaceOutlet> outlets = inventorySources;
             if (relayDestination == null || relayDestination.Upstream == null)
             {
-                outlets = outlets.Concat(FactoryStock.In(factory));
+                var live=FactoryStock.In(factory);
+                if(sliceKit)
+                {
+                    BlockKit.TraceDetail(".outlets.live",quoteAt);
+                    open=new HashSet<SurfaceOutlet>(live);
+                }
+                outlets = outlets.Concat(live);
                 if (stockFeeders != null)
                     outlets = outlets.Concat(stockFeeders.Where(feeder => feeder.Upstream != null).Select(feeder => feeder.Upstream));
             }
-            SurfaceOutlet[] known = outlets.Where(source => FactoryStock.Available(factory, source)).GroupBy(source => source.EntityId)
+            SurfaceOutlet[] known = outlets.Where(source => open!=null && open.Contains(source) ||
+                FactoryStock.Available(factory, source)).GroupBy(source => source.EntityId)
                 .Select(group => group.First()).ToArray();
             var available = known.ToLookup(source => source.ItemId);
             var reachable = new Dictionary<int, SurfaceOutlet[]>();
@@ -6122,43 +6888,52 @@ namespace DspLayoutPlanner
             };
             if(BlockKit!=null) BlockKit.TraceDetail(".outlets",quoteAt);
             quoteAt=System.Diagnostics.Stopwatch.GetTimestamp();
-            var warehouses = MallStock.In(factory).Where(b => b.Exports == 0 || b.PickupCount(factory) >= 12);
+            var counts=sliceKit ? new Dictionary<MallStock.Box,int>() : null;
+            Func<MallStock.Box,int> pickupCount=box=>{
+                if(counts==null) return box.PickupCount(factory);
+                int count;
+                if(!counts.TryGetValue(box,out count)) counts[box]=count=box.PickupCount(factory);
+                return count;
+            };
+            var warehouses = MallStock.In(factory).Where(b => b.Exports == 0 || pickupCount(b) >= 12);
             if (requirements.Keys.Any(k => ItemProto.kFuelAutoReplenishIds.Contains(k)))
                 warehouses = warehouses.Concat(FuelDepot.Stores(factory)).GroupBy(b => b.Entity).Select(group => group.First());
             if(NetworkKit) warehouses=BlockKit.KitBoxes(warehouses);
             // Several player towers can offer the same item. Ask once while
             // indexing this quote. RouteKit and pickup still price live slots.
-            var stocked=NetworkKit && PlayerStock.SliceHome(factory) ? new Dictionary<int,bool>() : null;
-            warehouses = warehouses.Concat(PlayerStock.Shelves(factory).Where(b => {
-                if(!NetworkKit || b.Dock==0) return true;
-                if(stocked==null) return BlockKit.Stock(b.Item)==null;
-                bool supplied;
-                if(!stocked.TryGetValue(b.Item,out supplied)) stocked[b.Item]=supplied=BlockKit.Stock(b.Item)!=null;
-                return !supplied;
-            }));
+            var stocked=NetworkKit && sliceKit ? new Dictionary<int,bool>() : null;
+            Func<int,bool> supplied=item=>{
+                if(stocked==null) return BlockKit.Stock(item)!=null;
+                bool found;
+                if(!stocked.TryGetValue(item,out found)) stocked[item]=found=BlockKit.Stock(item)!=null;
+                return found;
+            };
+            bool cells=NetworkKit && BlockKit.CollectorKit && requirements.ContainsKey(2206);
+            warehouses = warehouses.Concat(PlayerStock.Shelves(factory).Where(b => cells || !NetworkKit || b.Dock==0 || !supplied(b.Item)));
             var boxes = warehouses.ToLookup(box => box.Item);
             if(BlockKit!=null) BlockKit.TraceDetail(".warehouses",quoteAt);
             quoteAt=System.Diagnostics.Stopwatch.GetTimestamp();
             var stores = new Dictionary<int, BoxPickup[]>();
             SurfaceWalkMap pickupMap = null;
             Vector3 here = player.position, up = here.normalized;
-            float walkSpeed = Math.Max(0.1f, player.mecha.walkSpeed);
+            float walkSpeed = CompanionTransit.WalkSpeed(player);
             float fastestPickup = AutomationActor.IsCompanion && player.mecha.thrusterLevel > 0 ? 2.5f * walkSpeed : walkSpeed;
+            ILookup<int,MallStock.Box> lent=null;
             Func<int, BoxPickup[]> depots = item =>
             {
                 BoxPickup[] choices;
                 if (stores.TryGetValue(item, out choices)) return choices;
                 var found = new List<BoxPickup>();
-                foreach (var box in boxes[item])
+                foreach (var box in lent==null ? boxes[item] : boxes[item].Concat(lent[item]))
                 {
-                    if (!CanCollectBox(box, tick) || finite && !MallStock.StudySource(factory,box)) continue;
+                    if (!CanCollectBox(box,tick,pickupCount) || finite && !MallStock.StudySource(factory,box)) continue;
                     var position = factory.entityPool[box.Entity].pos;
                     var direction = position.normalized;
                     // Distance to the ray through the box lower-bounds both a surface arc and a
                     // retraced 3-D walk. Allow the full 8 m pickup reach plus 1 m for float rounding.
                     float radius = Math.Min(planet.realRadius, Math.Min(here.magnitude, position.magnitude));
                     float lateral = Vector3.Dot(up, direction) < 0 ? radius : radius * Vector3.Cross(up, direction).magnitude;
-                    found.Add(new BoxPickup { Box = box, Count = finite ? MallStock.StudyPickup(factory,box) : box.PickupCount(factory),
+                    found.Add(new BoxPickup { Box = box, Count = finite ? MallStock.StudyPickup(factory,box) : pickupCount(box),
                         Rate = box.Exports == 0 ? FactoryStock.RefillRate(factory, box.Entity) : 0,
                         WalkSeconds = (position - here).sqrMagnitude > 64f ? -1 : 0,
                         MinimumWalk = Math.Max(0, lateral - 9f) / fastestPickup, Order = found.Count });
@@ -6187,10 +6962,48 @@ namespace DspLayoutPlanner
                 if (!recipes.TryGetValue(item, out choices))
                     recipes.Add(item, choices = ReadFabricationRecipes(item).Where(r=>!finite || r.Handcraft).ToArray());
                 return choices;
-            }, item => warehouse(item) || BlockKit!=null && (BlockKit.Stock(item)!=null ||
+            }, item => warehouse(item) || BlockKit!=null && (supplied(item) ||
                 BlockKit.NetworkPart(item) && !FabricationRecipes(history,item,false).Any()) ||
                 !finite && nearby(item).Length != 0, PrepayEquipment);
             FabricationPlan.Work[] work = KitLots(planner.Build(requirements));
+            if(AutomationActor.IsCompanion && player==AutomationActor.Current && !StockOnly && BlockKit==null && HandSeconds(work)>=10)
+            {
+                // Parts that a cube line has in plenty. Take them when the way
+                // there costs less than the hand work they save.
+                lent=MallStock.LineBoxes(factory).ToLookup(b=>b.Item);
+                var goods=lent.Select(g=>g.Key).ToArray();
+                double byHand=HandSeconds(work),trip=double.PositiveInfinity;
+                FabricationPlan.Work[] other=null;
+                if(work.Any(w=>w.Recipe!=null && lent.Contains(w.Item)))
+                {
+                    foreach(int item in goods) stores.Remove(item);
+                    other=KitLots(planner.Build(requirements));
+                    trip=0;
+                    foreach(var step in other)
+                    {
+                        if(step.Recipe!=null || !lent.Contains(step.Item)) continue;
+                        var offers=depots(step.Item).Where(possible).ToArray();
+                        if(offers.Sum(o=>(long)o.Count)*2<step.Units) { trip=double.PositiveInfinity; break; }
+                        trip+=offers.Min(o=>o.Box.Lent ? 2*o.MinimumWalk+3 : 0);
+                    }
+                }
+                if(other!=null && HandSeconds(other)+trip+5<byHand)
+                {
+                    work=other;
+                    if(tick>=lineNote)
+                    {
+                        lineNote=tick+600;
+                        Debug.Log("DSP Layout Planner site search: line stock tick="+tick+" items="+
+                            string.Join(",",other.Where(w=>w.Recipe==null && lent.Contains(w.Item)).Select(w=>w.Item+"x"+w.Units).ToArray())+
+                            " hand="+byHand.ToString("0")+" then="+HandSeconds(other).ToString("0")+" trip="+trip.ToString("0"));
+                    }
+                }
+                else
+                {
+                    lent=null;
+                    foreach(int item in goods) stores.Remove(item);
+                }
+            }
             if(BlockKit!=null) BlockKit.TraceDetail(".recipes",quoteAt);
             if (BlockKit!=null) NoteCraftFuel(work);
             // Pay for a receiver's alloy in small lots. A single quote for
@@ -6202,32 +7015,37 @@ namespace DspLayoutPlanner
                 requirements.ContainsKey(StationSupply.ShipItem) &&
                 work.Any(w=>w.Item==1107 && w.Recipe!=null && w.Units>20))
                 work=planner.Build(new Dictionary<int,int>{{1107,RemoteIndustry.Spendable(player,1107)+20}});
+            counts=null; stocked=null; // RouteKit and pickup can change live stock.
             if (parkedItem>0 && !work.Any(w=>w.Item==parkedItem))
                 parkedItem=0; // Repriced after a changed requirement or a finished alternative.
             var bench=chosenBench;
             bool atCell=!handKit && CellOrder(work,tick);
+            bool buildSmelters;
+            bool atSmelter=SmeltOrder(work,tick,out buildSmelters);
             // A new offer can turn even the intended product into a pickup. Check the
             // bill and the live bench before giving that walk its one loading attempt.
-            bool arrived=bound!=null && !handKit && bench!=null && tick>=Shops().Retry && bench==chosenBench &&
+            bool arrived=bound!=null && !handKit && bench!=null && tick>=(Smelters(bench) ? Shops().SmeltRetry : Shops().Retry) && bench==chosenBench &&
                 (player.position-CellCenter(bench)).sqrMagnitude<=100f &&
                 priorBill.Count==requirements.Count && priorBill.All(p=>requirements.ContainsKey(p.Key) && requirements[p.Key]==p.Value) &&
                 work.Where(w=>w.Item==bound.Item && (w.Recipe==null || w.Recipe.Id==bound.Recipe.Id))
                     .Sum(w=>(long)w.Units)>(long)(bound.Batches-1)*bound.Recipe.Output;
-            if((atCell || arrived) && RecoverCell(tick)) return false;
             if(arrived && (bound.Item!=ItemProto.stationCollectorId || RemoteGas.CanSubmit(player,LDB.recipes.Select(bound.Recipe.Id))) &&
                 LoadBench(bound,tick,bench,0))
             {
                 benchUntil=0;
+                SmeltOverlap(work,requirements);
                 CellLog("arrival item="+bound.Item);
                 return false;
             }
+            if((atCell || atSmelter || arrived) && RecoverCell(tick)) return false;
             if(NetworkKit)
             {
                 BlockKit.RememberKit(this,requirements,work);
+                if(cells && GatherCells(work,requirements,depots,possible,canReach,tick)) return false;
                 // A funded handcraft can overlap the first leg of the circuit.
                 var ready=ReadyExpeditionStep(work,requirements);
                 quoteAt=System.Diagnostics.Stopwatch.GetTimestamp();
-                bool routed=(atCell || ready.Recipe==null || !ready.Recipe.Handcraft || BenchStep(ready,work)) && RouteKit(work,tick,0);
+                bool routed=(atCell || atSmelter || ready.Recipe==null || !ready.Recipe.Handcraft || BenchStep(ready,work)) && RouteKit(work,tick,0);
                 BlockKit.TraceDetail(".route",quoteAt);
                 if(routed) return false;
             }
@@ -6249,7 +7067,7 @@ namespace DspLayoutPlanner
                 requirements.All(p=>p.Value-RemoteIndustry.Spendable(player,p.Key)<=
                     (p.Key==2301 ? 1 : p.Key==2203 ? HandLimit : 0)))
                 openingKit=true;
-            if(!openingKit && TryFundMixedEquipment(work,known,requirements)) return false;
+            if(!openingKit && !(NetworkKit && BlockKit.ShoppingWish) && TryFundMixedEquipment(work,known,requirements)) return false;
             if (expansionBudget != null && work.Any(step => step.Recipe!=null ?
                 !expansionBudget.PaidCraft(step.Item) : !warehouse(step.Item)))
                 throw new ProductionSiteUnavailable("증설용 여유 설비를 확보할 수 없어 기존 주문을 계속합니다.");
@@ -6259,8 +7077,17 @@ namespace DspLayoutPlanner
             if (AutomationActor.IsCompanion && researchOnly && work.Length>1 && work.Any(s=>s.Recipe!=null))
                 work=planner.Trip(requirements,work,steps=>StudyCargo.FitsPickups(player,steps));
             FabricationPlan.Work next = StockOnly ? work[0] : ReadyExpeditionStep(work,requirements);
-            if(atCell || BenchStep(next,work)) next=GatherFirst(work,next,tick,item=>depots(item).Any(d=>d.Count>0 && possible(d)) ||
+            if((SmeltRecipe(next.Recipe) ? atSmelter : atCell) || BenchStep(next,work)) next=GatherFirst(work,next,tick,item=>depots(item).Any(d=>d.Count>0 && possible(d)) ||
                 BlockKit!=null && BlockKit.Stock(item)!=null);
+            bool tailWork=false;
+            if(AutomationActor.IsCompanion && next==work[0] && next.Item==1103 && next.Recipe==null &&
+                watchItem==1103 && watchBuffered==0 && !warehouse(1103) && !researchOnly && !StockOnly &&
+                !ExpeditionEquipment && relayDestination==null && BlockKit==null && expansionBudget==null &&
+                (requirements.ContainsKey(2308) || requirements.ContainsKey(2307)))
+            {
+                var job=TailSmelt(work,requirements,nearby(1103));
+                if(job!=null) { next=job; tailWork=true; }
+            }
             BoxPickup pickup = null;
             if (next.Recipe == null && warehouse(next.Item) &&
                 !(BlockKit!=null && (NetworkKit || next.Item==2103 || next.Item==5001 || next.Item==1206 || next.Item==1103 ||
@@ -6312,7 +7139,7 @@ namespace DspLayoutPlanner
                 if(AutomationActor.IsCompanion && ReactorFuel.Room(player.package,LDB.items.Select(next.Item))<=0)
                     throw new ProductionSiteUnavailable(itemName+" 수거 공간이 없어 기존 작업부터 마칩니다.") { CargoFull=true };
                 if(!(NetworkKit && BlockKit.Stock(next.Item)!=null) && TryBufferedOre(next.Item,next.Units,tick,pickup==null || pickup.Count<=0
-                    ? 36f : Math.Min(36f,8f+(float)pickup.WalkSeconds*walkSpeed))) return false;
+                    ? finite ? float.PositiveInfinity : 36f : Math.Min(36f,8f+(float)pickup.WalkSeconds*walkSpeed))) return false;
                 if (pickup != null)
                 {
                     var box = pickup.Box;
@@ -6376,7 +7203,7 @@ namespace DspLayoutPlanner
                     if(researchOnly && researchLab==null) request=StudyCargo.Pickup(player,activeResearch,box,request);
                     long pickupAt=System.Diagnostics.Stopwatch.GetTimestamp();
                     int taken = finite && next.Item==ThermalFuelBudget.Coal ?
-                        MallStock.TakeStudyCoal(player,box,Math.Min(150,next.Units)) : MallStock.Take(player, box, request);
+                        MallStock.TakeStudyCoal(player,box,Math.Min(150,next.Units)) : TakeReaderStock(box,request,"supply");
                     if(BlockKit!=null) BlockKit.TraceDetail(".pickup",pickupAt);
                     if (taken > 0)
                     {
@@ -6425,6 +7252,7 @@ namespace DspLayoutPlanner
                     }
                 }
                 if(BlockKit!=null && BlockKit.WaitForStock(next.Item,next.Units)) return false;
+                if(NetworkKit && BlockKit.ShoppingWish) throw new SupplyShortage(next.Item,next.Units);
                 SurfaceOutlet[] candidates = nearby(next.Item);
                 bool canReserve = !StockOnly && stockItem == 0 && !buildingFirstMine && relayDestination == null &&
                     !(AutomationActor.IsCompanion && fabricationPath != null) && StudyFloor()==null;
@@ -6487,8 +7315,13 @@ namespace DspLayoutPlanner
                 RemoteIndustry.Current!=null && RemoteIndustry.Current.Scaling;
             if (collectorKit && !RemoteGas.CanSubmit(player,LDB.recipes.Select(next.Recipe.Id)))
                 throw new ProductionSiteUnavailable("Collector requires one complete recovered kit");
-            if (!next.Recipe.Handcraft)
+            // Splitting a stalled building order into parcels must not reset
+            // the same handcraft allowance used by the bench.
+            bool kitMachine=RemoteProject.BuyingKit!=null && next.Recipe.Handcraft && ByThePiece(next.Item) &&
+                KitAlternative(next.Item) && (long)next.Batches*next.Recipe.Output+RecentlyMade(next.Item)>HandLimit;
+            if (!next.Recipe.Handcraft || kitMachine)
             {
+                if(NetworkKit && BlockKit.ShoppingWish) throw new SupplyShortage(next.Item,next.Units);
                 if(StockOnly) throw new ProductionSiteUnavailable(itemName+" 재고 부족");
                 var path = fabricationPath == null ? new HashSet<int>() : new HashSet<int>(fabricationPath);
                 if (!path.Add(next.Item) && AutomationActor.IsCompanion)
@@ -6496,10 +7329,20 @@ namespace DspLayoutPlanner
                 var process=LDB.recipes.Select(next.Recipe.Id);
                 // Before the first ship can arrive, an alloy smelter must
                 // be allowed to run from the ore this expedition just paid for.
-                if (PrepayEquipment(next.Item))
+                if (PrepayEquipment(next.Item) || kitMachine)
                 {
                     if (!TryReloadWorkshop(next))
-                        fabrication = ProductionChain.EquipmentBatch(process,next.Item,known,next.Units,path);
+                    {
+                        var buyer=RemoteProject.BuyingKit;
+                        bool fresh=buyer!=null && buyer.ChangeRoute(next.Item);
+                        if(fresh && buyer.ChangeRoute(-next.Item))
+                            fabrication=new ProductionChain(Phase,process,next.Item,1,known,next.Units,path);
+                        else
+                        {
+                            fabrication=ProductionChain.EquipmentBatch(process,next.Item,known,next.Units,path);
+                            if(buyer!=null) buyer.OrderedPart(fresh ? -next.Item : next.Item);
+                        }
+                    }
                 }
                 else fabrication = new ProductionChain(Phase, process, next.Item, 1, known, next.Units, path);
                 return false;
@@ -6515,25 +7358,35 @@ namespace DspLayoutPlanner
                 Status=summary+"\n"+itemName+" 기존 조립기에 원료 보충 중";
                 return false;
             }
-            string exception = finite ? "기체 연구분" : openingKit ? (CommissioningPower ? "발전 단지 착공 자재" : "첫 연구 생산망 착공 자재") :
+            string exception = finite ? "기체 연구분" : openingKit ? (ChargeItem==2207 && summary=="궤도 채집기용 축전지 충전 설비" ?
+                "궤도 채집기용 축전지" : BlockKit!=null && BlockKit.CollectorKit ?
+                (requirements.ContainsKey(2206) || requirements.ContainsKey(2207) ? "궤도 채집기용 축전지" : "궤도 채집기 자재") :
+                CommissioningPower ? "발전 단지 착공 자재" : "첫 연구 생산망 착공 자재") :
                 expansionBudget!=null && expansionBudget.PaidCraft(next.Item) ?
                 "증설 자재 선투자" : AutomationActor.IsCompanion ? PlanBeforeForge(next, known) : null;
             if (AutomationActor.IsCompanion && exception == null) return false;
             // A small parcel or a partial load must not turn a bench order into handcrafts.
-            bool benchOnly=StockOnly && ByThePiece(next.Item) && (BenchItem==next.Item ||
+            bool oilLot=CommissioningPower && ByThePiece(next.Item) && this.steps!=null &&
+                this.steps.Any(group=>group.Any(a=>a.filterId==1114 && a.output!=null && a.output.item.ID==2204)) &&
+                work.Where(w=>w.Item==next.Item && w.Recipe!=null).Sum(w=>(long)w.Batches*w.Recipe.Output)>HandLimit;
+            bool benchOnly=oilLot || StockOnly && ByThePiece(next.Item) && (BenchItem==next.Item ||
                 work.Where(w=>w.Item==next.Item && w.Recipe!=null).Sum(w=>(long)w.Batches*w.Recipe.Output)>HandLimit);
             if(!handKit && next.Batches>1)
             {
                 bool bulkKit=benchOnly || ExpeditionEquipment && AutomationActor.IsCompanion && ByThePiece(next.Item) &&
                     work.Where(w=>w.Item==next.Item).Sum(w=>(long)w.Units)>HandLimit;
                 if((!bulkKit || benchUntil==0 || tick<benchUntil) &&
-                    (atCell || bulkKit && !cellKit && history.ItemUnlocked(2303)) && UseCell(next,tick))
+                    (SmeltRecipe(next.Recipe) ? atSmelter && UseSmelters(next,tick,buildSmelters) :
+                    (atCell || bulkKit && !cellKit && history.ItemUnlocked(2303)) && UseCell(next,tick)))
                 {
+                    SmeltOverlap(work,requirements);
+                    if(cellSearch!=null && smeltSearch) CellLog("smelt kit handSeconds="+HandSeconds(work.Where(w=>SmeltRecipe(w.Recipe)).ToArray()).ToString("0"));
                     if(walk!=null) { benchBound=next; benchBill=new Dictionary<int,int>(requirements); }
                     if(bulkKit && cellSearch!=null && benchUntil==0) benchUntil=tick+1800;
                     if(craftLot!=null) benchUntil=0;
                     return false;
                 }
+                if(oilLot && benchUntil>0 && tick>=benchUntil) throw new ProductionSiteUnavailable(itemName+" 작업대 필요") { NoBench=true };
                 if(bulkKit && WaitForBench(next,tick)) return false;
             }
             // The odd one of a bench order is a single craft.
@@ -6576,6 +7429,8 @@ namespace DspLayoutPlanner
                     throw new ProductionSiteUnavailable(itemName+" 만들 준비를 다시 할게");
                 throw new InvalidOperationException(itemName + " 제작 요청이 거절됐습니다.");
             }
+            if(tailWork) Debug.Log("DSP Layout Planner site search: steel overlap tick="+tick+" item="+next.Item+
+                " batches="+batches+" steelDue="+work[0].Units);
             MadeByHand(next.Item,batches*next.Recipe.Output,tick);
             if(StockOnly && ByThePiece(next.Item))
                 Debug.Log("DSP Layout Planner site search: help build forge item="+next.Item+" units="+(batches*next.Recipe.Output));
@@ -6587,9 +7442,12 @@ namespace DspLayoutPlanner
             if (AutomationActor.IsCompanion)
             {
                 Status += " · " + exception;
+                if(next.Units>batches*next.Recipe.Output)
+                    Status+=" · 이번 공정 부족분 "+next.Units+"개 중 "+(batches*next.Recipe.Output)+"개 제작";
+                if(tailWork) Status+=" · "+LayoutPlanner.ItemName(1103)+" 입고 대기 병행";
                     if (Scoped) Phase.Shortage(productId, next.Item, batches * next.Recipe.Output);
                     else if (!StockOnly) FactoryStock.InstallationNeeds(factory).Record(next.Item, batches * next.Recipe.Output);
-                if(BeginCraftPickup(work,next,tick,depots)) return false;
+                if(!cells && BeginCraftPickup(work,next,tick,depots)) return false;
             }
             if (researchOnly && UnlockedMiner() == null && harvests < HarvestLimit)
             {
@@ -6620,6 +7478,76 @@ namespace DspLayoutPlanner
             return exports>0 && item==1205;
         }
 
+        // Compare spendable units, before the ordinary tower circuit can
+        // hide a fuller shelf. Requote the entire unpaid balance on arrival.
+        private bool GatherCells(FabricationPlan.Work[] work,Dictionary<int,int> requirements,Func<int,BoxPickup[]> depots,
+            Func<BoxPickup,bool> possible,Func<BoxPickup,bool> canReach,long tick)
+        {
+            float hand=Math.Min(22,player.mecha.buildArea-2);
+            foreach(var part in work)
+            {
+                if(part.Recipe!=null || part.Units<=0) continue;
+                int id=part.Item,slot;
+                int due=Math.Min(part.Units,StudyCargo.ParcelRoom(player,LDB.items.Select(id)));
+                var tower=BlockKit.KitStop(id,int.MaxValue,player.position);
+                int best=BlockKit.CellStock(tower,id,out slot);
+                // What lies within reach comes first. Two stores of about the same
+                // size would call the worker to and fro without a single pickup.
+                bool here=best>0 && hand>0 && (player.position-factory.entityPool[tower.entityId].pos).sqrMagnitude<=hand*hand;
+                BoxPickup shelf=null;
+                foreach(var box in depots(id))
+                {
+                    bool close=box.Count>0 && (box.Box.Dock>0 ? hand>0 &&
+                        (player.position-factory.entityPool[box.Box.Entity].pos).sqrMagnitude<=hand*hand : box.WalkSeconds==0);
+                    if(box.Count<=0 || (close==here ? box.Count<=best : !close) || !possible(box)) continue;
+                    best=box.Count; shelf=box; here=close;
+                }
+                if(best<=0) continue;
+                if(due<=0)
+                {
+                    // A craft that is ready makes room by itself.
+                    var ready=ReadyExpeditionStep(work,requirements);
+                    if(ready.Recipe!=null && ready.Recipe.Handcraft) return false;
+                    throw new ProductionSiteUnavailable("축전지 자재 수거 공간 부족") { CargoFull=true };
+                }
+                int entity=shelf==null ? tower.entityId : shelf.Box.Entity;
+                var e=factory.entityPool[entity];
+                int take=Math.Min(due,best);
+                Status="궤도 채집기용 축전지 자재 수거 중 · "+LayoutPlanner.ItemName(id);
+                watchBox=entity; watchItem=id;
+                if(shelf==null || shelf.Box.Dock>0)
+                {
+                    float reach=Math.Min(22,player.mecha.buildArea-2);
+                    if(reach<=0) throw new ProductionSiteUnavailable("축전지 자재 수거 거리 확인");
+                    if((player.position-e.pos).sqrMagnitude>reach*reach)
+                    {
+                        walk=SurfaceWalk.BeginApproach(player,e.pos,StationPlacement.ApproachDistance(LDB.items.Select(e.protoId).prefabDesc),reach);
+                        walkingToOutput=entity;
+                        return true;
+                    }
+                }
+                else if(shelf.WalkSeconds!=0)
+                {
+                    if(!canReach(shelf)) { ParkPickup(entity,tick); return true; }
+                    if(double.IsNaN(shelf.WalkSeconds)) { SurveyingPickup(tick); return true; }
+                    if(shelf.WalkSeconds>0)
+                    {
+                        if(shelf.Path==null && !PollCargoPath(e.pos,5f,tick,out shelf.Path)) return true;
+                        if(shelf.Path==null) { ParkPickup(entity,tick); return true; }
+                        walk=new SurfaceWalk(player,shelf.Path,e.pos,5f,8f);
+                        walkingToBox=entity;
+                        return true;
+                    }
+                }
+                int n=shelf==null ? BlockKit.TakeKit(tower,id,take,slot) : MallStock.Take(player,shelf.Box,take);
+                if(n<=0) { ParkPickup(entity,tick); return true; }
+                PlanetaryFreight.BlockWorks.Log("gas pickup item="+id+" n="+n+" best="+best+" due="+due+
+                    " entity="+entity+" source="+(shelf==null ? "tower" : "shelf"));
+                return true;
+            }
+            return false;
+        }
+
         private sealed class BoxPickup
         {
             internal MallStock.Box Box;
@@ -6638,16 +7566,21 @@ namespace DspLayoutPlanner
 
         private bool CanCollectBox(MallStock.Box box, long tick)
         {
+            return CanCollectBox(box,tick,b=>b.PickupCount(factory));
+        }
+
+        private bool CanCollectBox(MallStock.Box box,long tick,Func<MallStock.Box,int> pickupCount)
+        {
             if (researchOnly && deliveryHashLimit > 0 && researchLab != null && box.Entity == researchLab.StorageEntity)
                 return false;
-            if (PickupBlocked(box.Entity, tick) || MatrixBuffers.Reserved(factory,box.Entity) &&
+            if (PickupBlocked(box.Entity, tick) || !box.Lent && MatrixBuffers.Reserved(factory,box.Entity) &&
                 !(researchOnly && box.Item>=6001 && box.Item<=6006)) return false;
-            if (box.Shelf) return box.PickupCount(factory) > 0;
+            if (box.Shelf) return pickupCount(box) > 0;
             var stock = box.Find(factory);
             if (stock == null) return false;
-            if (box.Exports != 0) return box.PickupCount(factory) >= 12;
+            if (box.Exports != 0) return pickupCount(box) >= 12;
             long until;
-            if (box.PickupCount(factory) > 0) return true;
+            if (pickupCount(box) > 0) return true;
             // What is left in somebody else's box is the owner's share.
             if (stock.GetItemCount(box.Item) > 0 && FactoryStock.Foreign(factory,box.Entity)) return false;
             return (!boxWaitUntil.TryGetValue(box.Entity, out until) || tick < until) &&
@@ -6733,6 +7666,7 @@ namespace DspLayoutPlanner
             if (job==null || !AutomationActor.IsCompanion || job.player!=player || job.surveyTick==tick) return;
             if (job.disposed || job.siteSearch==null || GameMain.data!=job.game) { surveying=null; return; }
             if (!job.surveyOpened || job.surveyFailure!=null || job.Complete || job.factory!=player.factory) return;
+            if(MuzzleClearance.WaitForGround(job.factory)) return;
             job.surveyTick=tick;
             // The owner has to receive a failed search on its own turn.
             try { job.RunSurveySlice(); }
@@ -6753,6 +7687,7 @@ namespace DspLayoutPlanner
             surveyOpened=true;
         }
 
+        private string probeStage="init";
         private void RunSurveySlice()
         {
             long allowance=SearchBudget.Ticks(AutomationActor.IsCompanion ? 2 : 5);
@@ -6760,7 +7695,11 @@ namespace DspLayoutPlanner
             long began=System.Diagnostics.Stopwatch.GetTimestamp();
             do
             {
-                if (siteSearch.MoveNext()) continue;
+                long costAt=PlanCost.Start();
+                bool more=siteSearch.MoveNext();
+                PlanCost.End("site",costAt);
+                PlanCost.End(probeStage,costAt);
+                if (more) continue;
                 siteSearch.Dispose();
                 siteSearch = null;
                 surveyReturn = null;
@@ -6780,7 +7719,7 @@ namespace DspLayoutPlanner
                 // Placement still rechecks clearance and the full construction bill.
                 bool packedLot = HoldsStudyInputs();
                 if ((packedLot || CanKeepQuote(previousSources)) &&
-                    ConstructionClearance.Fits(factory, steps.SelectMany(group => group).ToArray()))
+                    LandingGround.Fits(factory, steps.SelectMany(group => group).ToArray()))
                 {
                     // A quote made before the shipment arrived may still mark
                     // its inlet as renewable. This lot is now entirely funded.
@@ -6916,6 +7855,9 @@ namespace DspLayoutPlanner
             var supply = new SurfaceSupply(planet, history, preferredMiner: UnlockedMiner());
             if (!supply.HasOre(item))
                 return false;
+            // The link to a standing miner was refused a moment ago. A new mine is the other way.
+            long refusal;
+            supply.SkipOutlets = outletPause.TryGetValue(item, out refusal) && GameMain.gameTick < refusal;
             SurfaceSupply.MinePlan plan = supply.PlanBootstrapMine(item, Math.Min(missing, Math.Max(12, LDB.items.Select(item).StackSize)), player.position);
             if (plan == null && canImport && RemoteProcurement.CanGet(factory, item))
                 throw OrderSupply(item, missing);
@@ -7034,8 +7976,15 @@ namespace DspLayoutPlanner
 
         internal static int TakeMinedProduct(Player worker, PlanetFactory source, int mineId, int item, int needed)
         {
+            if(worker==null || source==null || source.gameData==null || source.factorySystem==null ||
+                source.factorySystem.minerPool==null || mineId<=0 || mineId>=source.factorySystem.minerPool.Length) return 0;
             var miners = source.factorySystem.minerPool;
             var mine = miners[mineId];
+            // A detached product buffer has no world entity. A placed miner must still match both links.
+            if(mine.entityId<0 || mine.entityId==0 && (mine.type!=0 || worker==source.gameData.mainPlayer)) return 0;
+            if(mine.entityId>0 && (mineId>=source.factorySystem.minerCursor || source.entityPool==null ||
+                mine.entityId>=source.entityCursor || mine.entityId>=source.entityPool.Length ||
+                source.entityPool[mine.entityId].id!=mine.entityId || source.entityPool[mine.entityId].minerId!=mineId)) return 0;
             if (mine.id != mineId || mine.productId != item || mine.productCount <= 0 || needed <= 0) return 0;
             if (worker == source.gameData.mainPlayer)
             {
@@ -7048,10 +7997,18 @@ namespace DspLayoutPlanner
             // EntityFastTakeOut always targets gameData.mainPlayer. Use the same
             // native transfer on the worker and leave any excess in the miner.
             int requested = Math.Min(mine.productCount, needed);
+            bool local=mine.entityId>0 && worker.factory==source;
+            if(local)
+            {
+                if(!WithinSelectRange(worker,mine.entityId)) return 0;
+                requested=Math.Min(requested,PlayerStock.Free(source,mine.entityId,item,mine.productCount));
+                if(requested<=0) return 0;
+            }
             int inc;
             int accepted = worker.package.AddItemStacked(item,requested,0,out inc);
             miners[mineId].productCount -= accepted;
             if (miners[mineId].productCount == 0) miners[mineId].productId = 0;
+            if(local) PlayerStock.Took(source,mine.entityId,item,accepted);
             return accepted;
         }
 
@@ -7099,7 +8056,7 @@ namespace DspLayoutPlanner
             }
             else path = SurfaceWalk.PickupPath(player, map ?? SurfaceGround.Survey(planet,player.position), target, preferred);
             double distance = path == null ? double.PositiveInfinity :
-                reuse && path.FlightSeconds > 0 ? path.FlightSeconds * player.mecha.walkSpeed : path.Length;
+                reuse && path.FlightSeconds > 0 ? path.FlightSeconds * CompanionTransit.WalkSpeed(player) : path.Length;
             if (reuse && path!=null)
                 pickupDistances[key] = new PickupDistanceEntry { Tick=tick, Target=target, Distance=distance };
             return distance;
@@ -7340,7 +8297,10 @@ namespace DspLayoutPlanner
                     pickupProgress.Reset();
                     continue;
                 }
-                Status = summary + "\n생산 벨트에서 " + LayoutPlanner.ItemName(item) + " 일괄 수거 " + buffered + "/" + batch;
+                int held=receiving.GetItemCount(item);
+                Status = summary + "\n생산 벨트에서 " + LayoutPlanner.ItemName(item) + " 일괄 수거 " + held + "/" +
+                    (inventory+requested) + (held>inventory ? " · 방금 "+(held-inventory)+"개 수거" :
+                    " · 입고 대기 · 벨트 "+buffered+"/"+batch);
                 return true;
             }
             return false;
@@ -7375,7 +8335,8 @@ namespace DspLayoutPlanner
                     batch=Math.Min(batch,player.package.GetItemCount(relay.Item)+Math.Max(material.StackSize,room-2*material.StackSize));
                 }
                 SurfaceOutlet source = relay.Upstream;
-                if (relay.PerStudyLot > 0 && source != null && player.package.GetItemCount(relay.Item) > 0)
+                if (relay.PerStudyLot > 0 && source != null && player.package.GetItemCount(relay.Item) >=
+                    (AutomationActor.IsCompanion ? WorthTrip(relay,batch) : 1))
                     return new AutoBuilder(relay, Math.Min(batch, player.package.GetItemCount(relay.Item)));
                 if (source != null)
                 {
@@ -7402,7 +8363,10 @@ namespace DspLayoutPlanner
         {
             int missing = count - player.package.GetItemCount(item);
             if (missing > 0 && MakePickupRoom(item, null, tick)) return true;
-            if (missing <= 0 || ReactorFuel.Room(player.package, LDB.items.Select(item)) < missing) return false;
+            int room=ReactorFuel.Room(player.package,LDB.items.Select(item));
+            if (!reservesOnly && researchOnly && item>=6001 && item<=6005 && AutomationActor.IsCompanion)
+                missing=Math.Min(room,missing);
+            if (missing<=0 || room<missing) return false;
             var here = player.position;
             var export=reservesOnly && relayDestination!=null ? relayDestination.ExportSource : null;
             if(export!=null && !relayDestination.Intact()) return false;
@@ -7413,6 +8377,8 @@ namespace DspLayoutPlanner
                     b.Exports == 0 ? b.PickupCount(factory) > 0 : !reservesOnly && b.PickupCount(factory) >= 12) &&
                 !PickupBlocked(b.Entity, tick) && !SurfaceWalk.UnreachableDepot(factory,b.Entity))
                 .OrderBy(b => (factory.entityPool[b.Entity].pos - here).sqrMagnitude).ToArray();
+            if (!reservesOnly && item>=6001 && item<=6005 && AutomationActor.IsCompanion)
+                options=options.OrderByDescending(b=>Math.Min(missing,b.PickupCount(factory))).ToArray();
             int first=studyPickup.First(tick,item,options.Length);
             for(int i=0;i<options.Length;i++)
             {
@@ -7441,13 +8407,31 @@ namespace DspLayoutPlanner
                 {
                     int take=onlyStudyDelivery && researchOnly && !reservesOnly && researchLab==null ?
                         StudyCargo.Pickup(player,activeResearch,box,missing) : missing;
-                    if((water ? MallStock.TakeAcidWater(player,box,take) : MallStock.Take(player,box,take))==0) continue;
+                    if((water ? MallStock.TakeAcidWater(player,box,take) : TakeReaderStock(box,take,"stock"))==0) continue;
                 }
                 studyPickup.Clear();
                 Status = summary + "\n연구 보충용 " + LayoutPlanner.ItemName(item) + " 재고 수거 중";
                 return true;
             }
             return false;
+        }
+
+        // Stay at the belt end until the parcel is worth the way, but not at a source that has run dry.
+        private int parcelHeld;
+        private long parcelSince,parcelStart;
+        private static int WorthTrip(SurfaceStockRelay relay,int batch)
+        {
+            // One piece for every five metres of the way.
+            long way=relay.Upstream==null ? 40 : (long)((relay.Position-relay.Upstream.Position).magnitude/5);
+            return (int)Math.Max(1L,Math.Min(Math.Min(40L,way),Math.Min((long)batch,relay.Remaining ?? batch)));
+        }
+        private bool ParcelDone(long tick,int held)
+        {
+            if (!AutomationActor.IsCompanion || held>=WorthTrip(relayDestination,relayQuantity) ||
+                (relayDestination.Upstream.Position-player.position).sqrMagnitude>64f) return true;
+            if (parcelStart==0) parcelStart=tick;
+            if (held!=parcelHeld) { parcelHeld=held; parcelSince=tick; }
+            return tick-parcelSince>=600 || tick-parcelStart>=7200;
         }
 
         private bool DeliverRelay(long tick)
@@ -7484,6 +8468,9 @@ namespace DspLayoutPlanner
                 return false;
             }
             int received = MoveToStorage(relayDestination.EntityId, item, units);
+            if (received>0 && relayDestination.Bill!=null && AutomationActor.IsCompanion)
+                Debug.Log("DSP Layout Planner site search: matrix received tick="+tick+" box="+relayDestination.EntityId+
+                    " item="+item+" units="+received);
             if (item==1114 && received>0 && AutomationActor.IsCompanion && history.TechUnlocked(1605))
                 Debug.Log("DSP Layout Planner site search: oil receipt tick="+tick+
                     " inlet="+relayDestination.EntityId+" received="+received+" prior="+relayDestination.Remaining);
@@ -7549,11 +8536,13 @@ namespace DspLayoutPlanner
             var options = from vein in factory.veinPool.Take(factory.veinCursor)
                           where vein.id > 0 && vein.amount > 0 && vein.productId == item && vein.type != EVeinType.Oil &&
                               (position - vein.pos).sqrMagnitude <= radius * radius
+                          where !AutomationActor.IsCompanion || !EnemyGround.Skip(factory,vein.pos,"hand ore")
                           let proto = LDB.veins.Select((int)vein.type)
                           where proto != null
                           let units = Math.Min(quantity, vein.amount)
                           from side in Enumerable.Range(0, 4)
                           let stand = MiningPosition(position, vein.pos, proto.CircleRadius, side)
+                          where !AutomationActor.IsCompanion || !EnemyGround.Skip(factory,stand,"hand stand")
                           where !FailedHarvestStand(vein.id, stand)
                           let lower = SurfaceWalkMap.ArcLength(planet.realRadius, position, stand) / units
                           orderby lower, vein.id, side
@@ -7576,6 +8565,7 @@ namespace DspLayoutPlanner
             if (best == null || factory.veinPool == null || selected >= factory.veinPool.Length) yield break;
             var current = factory.veinPool[selected];
             if (current.id != selected || current.productId != item || current.amount <= 0) yield break;
+            if(AutomationActor.IsCompanion && EnemyGround.Skip(factory,current.pos,"hand recheck")) yield break;
             harvestItem = item;
             lastHarvestCount = startHarvestCount = player.package.GetItemCount(item);
             closestHarvestDistance = best.Length;
@@ -7643,7 +8633,7 @@ namespace DspLayoutPlanner
 
         private long HarvestWalkAllowance(float length)
         {
-            return 1200 + (long)Math.Ceiling(60 * length / Math.Max(0.5f, player.mecha.walkSpeed));
+            return 1200 + (long)Math.Ceiling(60 * length / CompanionTransit.WalkSpeed(player));
         }
 
         private void CancelOwnOrder()
@@ -7663,8 +8653,12 @@ namespace DspLayoutPlanner
         internal PlayerStock.End TailArm;
         private bool BoxLinkAvailable(BuildPreview arm)
         {
+            return BoxLinkAvailable(arm,null);
+        }
+        private bool BoxLinkAvailable(BuildPreview arm,MallStock.Box[] boxes)
+        {
             if(TailArm!=null) return TailArm.CanPick(factory,arm);
-            var box = MallStock.In(factory).FirstOrDefault(b => b.Entity == arm.inputObjId && b.Item == arm.filterId);
+            var box = (boxes ?? MallStock.In(factory)).FirstOrDefault(b => b.Entity == arm.inputObjId && b.Item == arm.filterId);
             if (box == null || box.Find(factory) == null) return MissingExport(arm,"store");
             // The quote counted the inflow of that minute. A full ore belt throttles its own miners and
             // reads as a weak mine. It must not hold up the last sorters of a row that is already paid.
@@ -7672,11 +8666,23 @@ namespace DspLayoutPlanner
             if (SupportExportGeneration>0 && (FactoryStock.Generation(factory,box.Entity)!=SupportExportGeneration ||
                 MatrixBuffers.Reserved(factory,box.Entity))) return MissingExport(arm,"changed");
             if (arm.parameters == null || arm.parameters.Length == 0) return false;
-            if (researchInlet != null && researchInlet.Working() && stockItem == arm.filterId &&
+            if (CheckDedicatedExport==null && researchInlet != null && researchInlet.Working() && stockItem == arm.filterId &&
                 ResearchLab.StoredStudySaving(factory,box) > 0 && ResearchLab.CanShareStockPort(factory,arm)) return true;
             if (CheckDedicatedExport!=null)
             {
-                if (!CheckDedicatedExport(box)) return MissingExport(arm,"dedicated");
+                if (!CheckDedicatedExport(box))
+                {
+                    if (KeepPaidFuel==null || !paidLink || arm.filterId==1802 || box.Find(factory).GetItemCount(box.Item)<=0 ||
+                        !KeepPaidFuel(box,built.Keys.Count(p=>p.desc.isInserter && p.inputObjId==box.Entity)))
+                        return MissingExport(arm,"dedicated");
+                    if (linkNoted!=arm)
+                    {
+                        linkNoted=arm;
+                        Debug.Log("DSP Layout Planner site search: paid fuel row kept tick="+GameMain.gameTick+" item="+arm.filterId+
+                            " box="+box.Entity+" rate="+FactoryStock.RefillRate(factory,box.Entity).ToString("0.##")+
+                            " held="+box.Find(factory).GetItemCount(box.Item));
+                    }
+                }
             }
             else
             {
@@ -7807,6 +8813,10 @@ namespace DspLayoutPlanner
                         !ThermalRetrofit.Free(factory, sorter.outputObjId, sorter.outputToSlot))
                         throw new ProductionSiteUnavailable("기존 발전소의 연료 투입 포트가 바뀌었습니다.");
                 }
+                else if (MatrixInlet!=null)
+                {
+                    if (!MatrixInlet(sorter)) throw new ProductionSiteUnavailable("큐브 원료 보관함의 입고 포트가 바뀌었습니다.");
+                }
                 else if (researchInlet != null)
                 {
                     if (!researchInlet.FreeInlet(sorter.outputObjId, sorter.outputToSlot))
@@ -7893,6 +8903,7 @@ namespace DspLayoutPlanner
                 if (received == 0)
                     throw new ProductionSiteUnavailable("공급 창고가 첫 자재를 받지 못해 입고 경로를 재확인합니다.");
                 if (feeder.Outstanding > 0) return false;
+                FillOreBox(feeder,entity);
             }
             RegisterStockFeeders();
             stockFeedersFilled = true;
@@ -8052,6 +9063,28 @@ namespace DspLayoutPlanner
                 packedBacklog[item] = Math.Max(0, outstanding - amount);
         }
 
+        // One flight brings the ore of many small lots. What the new smelter can use before the
+        // station study goes into its box at once. In the bag it blocks every other job.
+        private void FillOreBox(SurfaceSupply.StockFeeder feeder,int entity)
+        {
+            if(!OpeningYellow || !AutomationActor.IsCompanion || feeder.Upstream!=null || feeder.SplitDelivery ||
+                feeder.Item!=1004 || recipe==null || recipe.ID!=65 || history.TechUnlocked(1605)) return;
+            int k=factory.entityPool[entity].storageId;
+            if(k<=0 || k>=factory.factoryStorage.storageCursor) return;
+            var store=factory.factoryStorage.storagePool[k];
+            if(store==null || store.id!=k) return;
+            long later=0;
+            if(packedBacklog!=null) packedBacklog.TryGetValue(feeder.Item,out later);
+            long spare=RemoteIndustry.Spendable(player,feeder.Item)-RemoteProject.KitReserve(player,feeder.Item)-Math.Max(0L,later);
+            int load=(int)Math.Min(Math.Min(spare,1200-store.GetItemCount(feeder.Item)),
+                ReactorFuel.Room(store,LDB.items.Select(feeder.Item)));
+            if(load<50) return;
+            int moved=MoveToStorage(entity,feeder.Item,load);
+            Debug.Log("DSP Layout Planner site search: ore box filled tick="+GameMain.gameTick+" item="+feeder.Item+" box="+entity+
+                " units="+moved+" stock="+store.GetItemCount(feeder.Item)+" held="+player.package.GetItemCount(feeder.Item)+
+                " free="+StudyCargo.FreeSlots(player.package));
+        }
+
         private int MoveToStorage(int entity, int item, int desired)
         {
             float reach = player.mecha.buildArea;
@@ -8071,6 +9104,44 @@ namespace DspLayoutPlanner
             return inserted;
         }
 
+        private bool RemainingReady(BuildPreview[] parts)
+        {
+            if(reservationPlan!=parts)
+            {
+                reservationPlan=parts;
+                reservations=null;
+                clearanceWarm=0;
+            }
+            if(!ConstructionClearance.Warm(factory))
+            {
+                if(++clearanceWarm>=1800) throw new ProductionSiteUnavailable("row clearance warm timeout");
+                return false;
+            }
+            // Restoration and live sockets need the original one-shot binding
+            // and rollback. No temporary object IDs may span a tick.
+            if(savedWork!=null || built.Count!=0 || parts.Length<16 || reservations==null &&
+                (!parts.Any(p=>p.desc.isInserter) || parts.Any(p=>p.desc.isInserter &&
+                (p.input==null || p.output==null || p.inputObjId!=0 || p.outputObjId!=0))))
+                RequireRemaining(parts);
+            else
+            {
+                if(reservations==null)
+                {
+                    Debug.Log("DSP Layout Planner site search: row reservations parts="+parts.Length);
+                    reservations=ConstructionClearance.RowReservations(factory,parts,built).GetEnumerator();
+                }
+                var cursor=reservations;
+                reservations=null;
+                try
+                {
+                    if(cursor.MoveNext()) { reservations=cursor; return false; }
+                }
+                finally { if(reservations==null) cursor.Dispose(); }
+            }
+            reservationPlan=null;
+            reservations=null;
+            return true;
+        }
         // The overlap test exempts a port only for the building with the linked
         // entity ID. Lend the remaining belts the IDs of finished neighbours for
         // this one test; placement resolves and verifies them again.
@@ -8088,7 +9159,7 @@ namespace DspLayoutPlanner
                     if(p.output!=null && !p.output.desc.isBelt && p.outputObjId==0 && built.TryGetValue(p.output,out id) && id>0)
                     { p.outputObjId=id; tails.Add(p); }
                 }
-                ConstructionClearance.RequireUnpaid(factory,parts,built);
+                LandingGround.RequireUnpaid(factory,parts,built);
             }
             finally
             {
@@ -8388,6 +9459,18 @@ namespace DspLayoutPlanner
             BuildPreview part;
             if (source != factory || !waiting.TryGetValue(prebuildId, out part))
                 return;
+            // The entity already exists. Retire a broken receipt, never interrupt BuildFinally.
+            try { RecordBuiltPart(source,entityId,prebuildId,part); }
+            catch(Exception ex)
+            {
+                if(savedWork!=null) savedWork.Invalidated=true;
+                waiting.Remove(prebuildId);
+                Companion.HookFailure("builder receipt",ex);
+            }
+        }
+
+        private void RecordBuiltPart(PlanetFactory source,int entityId,int prebuildId,BuildPreview part)
+        {
             // An input filter can change between the native spawn and
             // the ownership callback. Record the observed filter on this
             // paid storage arm only. Recheck the original ghost and endpoints.
@@ -8405,12 +9488,20 @@ namespace DspLayoutPlanner
             waiting.Remove(prebuildId);
             if (waiting.Count > 0) deadline = Math.Max(deadline, GameMain.gameTick + ConstructionTimeout);
             built.Add(part, entityId);
-            if(part==newLocker) CompanionLocker.NameNew(source,entityId,part);
-            if (DispenserCharging>0 && part.desc.isDispenser)
-                DepotCourier.ConfigureNew(source,entityId,part,DispenserCharging);
-            if (stockItem == PhotonSupply.Item && part.item.ID == PhotonSupply.Receiver && part.desc.gammaRayReceiver)
-                PhotonSupply.SetMode(source, entityId, part);
             ConstructionRecovery.ChangedOwner(source, savedWork, entityId, prebuildId);
+            // A cosmetic or configuration failure cannot invalidate a paid building.
+            if(existingMiner>0 && part.desc.isBelt)
+                try { SurfaceSupply.WatchBelt(source,existingMiner,entityId); }
+                catch(Exception ex) { Companion.HookFailure("belt observation",ex); }
+            if(part==newLocker)
+                try { CompanionLocker.NameNew(source,entityId,part); }
+                catch(Exception ex) { Companion.HookFailure("locker name",ex); }
+            if (DispenserCharging>0 && part.desc.isDispenser)
+                try { DepotCourier.ConfigureNew(source,entityId,part,DispenserCharging); }
+                catch(Exception ex) { Companion.HookFailure("dispenser setup",ex); }
+            if (stockItem == PhotonSupply.Item && part.item.ID == PhotonSupply.Receiver && part.desc.gammaRayReceiver)
+                try { PhotonSupply.SetMode(source, entityId, part); }
+                catch(Exception ex) { Companion.HookFailure("receiver setup",ex); }
         }
 
         private string BuiltProgress()
@@ -8425,6 +9516,9 @@ namespace DspLayoutPlanner
             if (disposed)
                 return;
             disposed = true;
+            if(craftLot!=null && RemoteIndustry.Visiting(player)) Companion.Cleanup(()=>TakeLot());
+            if(waitingReceipt!=0 && !Complete) Companion.Cleanup(()=>KeepStanding());
+            if(reservations!=null) { reservations.Dispose(); reservations=null; }
             benchBound=null; benchBill=null;
             if(pickupSearch!=null) { pickupSearch.Dispose(); pickupSearch=null; }
             if (harvestSearch != null) harvestSearch.Dispose();
@@ -8462,6 +9556,18 @@ namespace DspLayoutPlanner
                 CancelOwnOrder();
             }
             finally { if (construction != null) construction.Dispose(); }
+        }
+
+        // Only the first piece is missing. What the companion paid for stays its own, so that
+        // the row can be used, extended or taken away later.
+        private void KeepStanding()
+        {
+            if(factory==null || game!=GameMain.data || savedWork==null || !savedWork.ByCompanion ||
+                savedWork.PaidOnly || savedWork.Retiring) return;
+            FactoryStock.RecordOwned(factory,savedWork,MatrixProduction);
+            ConstructionRecovery.Finished(game,savedWork);
+            Debug.Log("DSP Layout Planner site search: standing row kept tick="+GameMain.gameTick+" item="+stockItem+
+                " box="+(stockBox==null ? 0 : GetBuilt(stockBox)));
         }
 
         internal bool TripBusy

@@ -124,7 +124,7 @@ namespace DspLayoutPlanner
                 if(!SurfaceGround.FacilityFits(world,proto.prefabDesc,pos,rot)) continue;
                 var part=CompactWorkshop.Part(proto,pos,rot);
                 if(AutomationActor.Away && !RemoteMineSite.Dry(f,part)) continue;
-                if(ConstructionClearance.Fits(f,new[]{part})) return part;
+                if(LandingGround.Fits(f,new[]{part})) return part;
             }
             return null;
         }
@@ -261,6 +261,7 @@ namespace DspLayoutPlanner
                     return true;
                 }
             }
+            if(MuzzleClearance.WaitForGround(factory)) { nextTick=tick+1; return true; }
             nextLocker=tick+600;
             lockerJob=BuildLocker(player,depot,steps);
             if(lockerJob==null) return false;

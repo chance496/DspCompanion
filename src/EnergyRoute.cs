@@ -113,7 +113,13 @@ namespace DspLayoutPlanner
                 !FreightNetwork.CanWarp(sink,distance,history)) return false;
             long flight=sink.CalcTripEnergyCost(distance,history.logisticShipSailSpeedModified,history.logisticShipWarpDrive);
             count=(int)Math.Max(4,Math.Ceiling(6d*flight/energy));
-            if(count>Math.Min(24,history.logisticShipCarries)) return false;
+            // The game sends a ship only when more than the station's minimum load waits, or more
+            // than the slot limit less one, which the window sets in hundreds. These accumulators
+            // circulate and none is ever added, so a smaller batch would lie there for good.
+            int load=LogisticsSimulation.LoadMinimum(history.logisticShipCarries,sink.deliveryShips);
+            if(count<load) count=load;
+            // The smallest load must still bring home more than its own flight costs.
+            if(count>Math.Min(24,history.logisticShipCarries) || load*(double)energy<2d*flight) return false;
             return true;
         }
 
@@ -161,8 +167,8 @@ namespace DspLayoutPlanner
         private void Enable(StationBranch plan,int[] slots,int exc,bool charge)
         {
             var f=plan.Factory;
-            f.transport.SetStationStorage(plan.Hub.id,slots[0],charge?Empty:Full,batch*2,ELogisticStorage.None,ELogisticStorage.Demand,worker);
-            f.transport.SetStationStorage(plan.Hub.id,slots[1],charge?Full:Empty,batch,ELogisticStorage.None,ELogisticStorage.Supply,worker);
+            f.transport.SetStationStorage(plan.Hub.id,slots[0],charge?Empty:Full,ImportStationPower.SlotLimit(batch*2),ELogisticStorage.None,ELogisticStorage.Demand,worker);
+            f.transport.SetStationStorage(plan.Hub.id,slots[1],charge?Full:Empty,ImportStationPower.SlotLimit(batch),ELogisticStorage.None,ELogisticStorage.Supply,worker);
             lock(plan.Hub.storage) plan.Hub.slots[plan.TakeSlot].storageIdx=slots[0]+1;
             f.powerSystem.excPool[exc].targetState=charge?1:-1;
             FactoryStock.Changed(f);

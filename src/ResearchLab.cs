@@ -111,6 +111,7 @@ namespace DspLayoutPlanner
 
         internal double FeedRate(int matrix)
         {
+            if (factory.cargoTraffic==null || factory.cargoTraffic.beltCursor<=1 || factory.cargoTraffic.pathPool==null) return 0;
             return FactoryStock.ResearchRate(factory, Entity, matrix);
         }
 
@@ -193,7 +194,23 @@ namespace DspLayoutPlanner
             long tick = GameMain.gameTick;
             if (!DirectStudy(tech.ID) && tick==lastMixedTick && tech.ID==lastMixedTech && remaining==lastMixedRemaining) return lastMixedCargo;
             lastMixedTick=tick;lastMixedTech=tech.ID;lastMixedRemaining=remaining;
-            return lastMixedCargo = QuoteMixedCargo(player,tech,remaining,tick);
+            lastMixedCargo=QuoteMixedCargo(player,tech,remaining,tick);
+            // A missing peer can null the bill after the last slot has been taken.
+            if(lastMixedCargo==null && AutomationActor.IsCompanion && remaining>0 && StudyCargo.FreeSlots(player.package)==0 &&
+                GameMain.history.currentTech==tech.ID && (AssignedReader(tech.ID) || ReadyFor(tech.ID) && SharedDepot()))
+            {
+                var held=new Dictionary<int,int>();
+                var store=StorageEntity==0 ? null : factory.factoryStorage.storagePool[factory.entityPool[StorageEntity].storageId];
+                for(int i=0;i<tech.Items.Length;i++)
+                {
+                    int id=tech.Items[i];
+                    int n=(int)Math.Min(RemoteIndustry.Spendable(player,id),ResearchSupply.ItemsNeeded(remaining,tech.ItemPoints[i],Points(id)));
+                    if(n>0 && store!=null) n=Math.Min(n,ReactorFuel.Room(store,LDB.items.Select(id)));
+                    if(n>0) held[id]=n;
+                }
+                if(held.Count>0) lastMixedCargo=held;
+            }
+            return lastMixedCargo;
         }
 
         private Dictionary<int,int> QuoteMixedCargo(Player player, TechProto tech, long remaining, long tick)
@@ -207,10 +224,15 @@ namespace DspLayoutPlanner
             {
                 if (funded>0 || remaining<=0 || !AssignedReader(tech.ID)) return null;
                 if (marginalColor!=0 && GameMain.history.TechState(tech.ID).curLevel!=quoteLevel) return null;
-                return DirectBill(colors,costs,inside,remaining,id=>!matched && marginalColor!=0 && id!=marginalColor && id!=secondColor ? 0 :
+                return DirectBill(colors,costs,InletCoverage(tech,remaining,inside),remaining,id=>!matched && marginalColor!=0 && id!=marginalColor && id!=secondColor ? 0 :
                     player.package.GetItemCount(id)+
                     Math.Min(MallStock.CollectableCount(factory,id),ReactorFuel.Room(player.package,LDB.items.Select(id))));
             }
+            // A small opening tower can own the same unfiltered chest before
+            // there are enough workers to qualify for the bulk reader.
+            if (funded==0 && colors.Length>1 && AutomationActor.IsCompanion &&
+                GameMain.history.currentTech==tech.ID && SharedDepot())
+                return SharedBill(player,tech,remaining);
             if (!inside.Any(p => p > 0) || funded >= remaining) return null;
             if (tech.ID != mixedTech || tick >= nextMixedSurvey)
             {
@@ -355,9 +377,36 @@ namespace DspLayoutPlanner
             return funded / (3600.0 * Math.Max(1,history.techSpeed) * readers * (readers + 1));
         }
 
+        // A live automatic inlet covers its color for pricing only. Never
+        // mix this credit with points that can actually pay for research.
+        internal long[] InletCoverage(TechProto tech,long remaining,long[] physical)
+        {
+            var quote=(long[])physical.Clone();
+            for (int i=0;i<tech.Items.Length;i++)
+                if (LiveStudyInlet(tech.Items[i]))
+                    quote[i]=remaining*tech.ItemPoints[i];
+            return quote;
+        }
+
+        internal bool SharedDepot()
+        {
+            return StorageEntity>0 && Working() && FactoryStock.Generation(factory,StorageEntity)>0 &&
+                FactoryStock.Generation(factory,factory.factorySystem.inserterPool[sorterId].entityId)>0 && SharedWorkers()>0;
+        }
+
+        internal bool LiveStudyInlet(int item)
+        {
+            return DepotInlet(item) || MatrixBuffers.FedLab(factory,Entity,item);
+        }
+
+        internal bool DepotInlet(int item)
+        {
+            return SharedDepot() && MatrixBuffers.FedBox(factory,StorageEntity,item);
+        }
+
         internal bool FreeInlet(int entity, int slot)
         {
-            if (!Working() || entity != Entity) return false;
+            if (!Working() || entity!=Entity && (entity!=StorageEntity || !SharedDepot())) return false;
             bool output; int other, otherSlot;
             factory.ReadObjectConn(entity, slot, out output, out other, out otherSlot);
             return other == 0;
@@ -447,6 +496,14 @@ namespace DspLayoutPlanner
         }
 
         internal int TowerGate { get; private set; }
+        // The next floor has no room: something stands or passes above the tower.
+        internal bool Walled { get; private set; }
+        private void NoteWall(BuildPreview unit, int floor)
+        {
+            Debug.Log("DSP Layout Planner site search: study tower blocked tick=" + GameMain.gameTick + " lab=" + Entity +
+                " floor=" + floor + " at=" + unit.lpos);
+        }
+
         internal AutoBuilder PlanUpperFloor(Player player, TechProto tech, SurfaceOutlet[] sources, double saving,
             bool stocked, out BuildPreview planned)
         {
@@ -468,8 +525,15 @@ namespace DspLayoutPlanner
             unit.inputObjId = top.id;
             unit.inputFromSlot = LabStack.TopSlot;
             unit.inputToSlot = LabStack.BottomSlot;
-            if (!SiteAvailable(factory.planet, position) || !LabStack.SupportAvailable(factory, unit) ||
-                SurfaceGround.LabAt(factory, position, true)) return null;
+            if (!SiteAvailable(factory.planet, position)) { Walled = true; return null; }
+            if (!LabStack.SupportAvailable(factory, unit) || SurfaceGround.LabAt(factory, position, true)) return null;
+            if (!ConstructionClearance.Fits(factory, new[] { unit }))
+            {
+                Walled = true;
+                NoteWall(unit, levels);
+                RejectSite(factory, unit);
+                return null;
+            }
             TowerGate=4;
 
             double hashes = levels * Math.Max(1, history.techSpeed) * item.prefabDesc.labResearchSpeed;

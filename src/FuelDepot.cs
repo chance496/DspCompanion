@@ -10,7 +10,7 @@ namespace DspLayoutPlanner
         internal MallStock.Box Box;
         internal ItemProto Fuel;
         internal int Units;
-        internal double PerMinute;
+        internal double PerMinute, TravelSeconds;
         internal bool EmergencyLoaded, StockedOnly;
         internal SurfaceWalkMap.Path Path;
 
@@ -18,7 +18,7 @@ namespace DspLayoutPlanner
         {
             var known = MallStock.In(factory);
             var used = new HashSet<int>(known.Select(b => b.Entity));
-            foreach (var box in known) if (box.Exports == 0 || box.PickupCount(factory) >= 12) yield return box;
+            foreach (var box in known) if (box.Exports == 0 || box.FuelCount(factory) >= 12) yield return box;
             var sys = factory.factorySystem;
             // An unconnected player chest is also a depot when it contains only one kind of fuel.
             // Leave every box with an outbound sorter or a different material assigned to its own job.
@@ -55,6 +55,7 @@ namespace DspLayoutPlanner
             bool fillChamber = chamberOnly && AutomationActor.IsCompanion;
             SurfaceWalkMap map = null;
             double bestCost = double.PositiveInfinity;
+            double bestTravel=0,bestStock=0;
             foreach (var box in Stores(factory).Where(b => fuels.ContainsKey(b.Item)))
             {
                 if (available != null && !available(box)) continue;
@@ -63,11 +64,13 @@ namespace DspLayoutPlanner
                 if (storage == null) continue;
                 int room = ReactorFuel.Room(chamberOnly ? player.mecha.reactorStorage : player.package, fuel);
                 int needed = stockedOnly ? room : Math.Min(room, FuelBudget.Required(energy, fuel.HeatValue));
-                int stock = Math.Max(0, box.PickupCount(factory) - (reserveItem == null ? 0 : reserveItem(box.Item)));
+                int stock = Math.Max(0, box.FuelCount(factory) - (reserveItem == null ? 0 : reserveItem(box.Item)));
                 if (stockedOnly && stock < needed) continue;
                 // Several small, immediately reachable stocks can cover one stop.
                 if (fillChamber && stock > 0 && (factory.entityPool[box.Entity].pos - player.position).sqrMagnitude <= 64)
                     needed = Math.Min(needed, stock);
+                if(fillChamber && !stockedOnly && box.Item==1109 && stock*(double)fuel.HeatValue>=100e6)
+                    needed=Math.Min(needed,stock);
                 if (needed <= 0 || stock < needed && !urgent) continue;
                 double rate = box.Exports == 0 ? FactoryStock.RefillRate(factory, box.Entity) : 0;
                 if (stock < needed && rate <= 0)
@@ -84,7 +87,7 @@ namespace DspLayoutPlanner
                     if (path == null) continue;
                 }
                 double travel = path == null ? 0 : fillChamber && path.FlightSeconds > 0 ? path.FlightSeconds :
-                    path.Length / Math.Max(1, player.mecha.walkSpeed);
+                    path.Length / CompanionTransit.WalkSpeed(player);
                 double wait = stock >= needed ? 0 : 60 * (needed - stock) / rate;
                 double delivered = fillChamber ? Math.Min(room, Math.Max(needed, stock)) * (double)fuel.HeatValue :
                     Math.Min(energy, needed * (double)fuel.HeatValue);
@@ -93,8 +96,16 @@ namespace DspLayoutPlanner
                 // ReactorInc changes charging power, while heat determines how many units are consumed.
                 double seconds = Math.Max(wait, travel) + Math.Max(travel, charging) + 1;
                 double cost = seconds / delivered;
-                if (cost > bestCost || cost == bestCost && best != null && fuel.HeatValue <= best.Fuel.HeatValue) continue;
+                double load=Math.Min(room,stock)*(double)fuel.HeatValue;
+                if(fillChamber && best!=null && best.Fuel.ID==1109 && box.Item==1006 &&
+                    FuelBudget.PreferGraphite(bestTravel,travel,bestStock)) continue;
+                bool graphite=fillChamber && best!=null && best.Fuel.ID==1006 && box.Item==1109 &&
+                    FuelBudget.PreferGraphite(travel,bestTravel,load);
+                if (!graphite && (cost > bestCost || cost == bestCost && best != null && fuel.HeatValue <= best.Fuel.HeatValue)) continue;
+                bestTravel=travel;
+                bestStock=load;
                 best = new FuelDepot { Box = box, Fuel = fuel, Units = needed, PerMinute = rate, Path = path, StockedOnly = stockedOnly };
+                best.TravelSeconds=travel;
                 bestCost = cost;
             }
             return best;

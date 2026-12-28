@@ -33,7 +33,7 @@ namespace DspLayoutPlanner
                 double mined = ProductionSimulation.MiningPerMinute(miner.prefabDesc.minerPeriod,miningSpeed,group.Key);
                 if (mined <= installed) continue;
                 var site = group.OrderBy(s => s.Distance).FirstOrDefault(s =>
-                    ConstructionClearance.FacilityFits(planet.factory,miner.prefabDesc,s.Position,s.Rotation));
+                    LandingGround.FacilityFits(planet.factory,miner.prefabDesc,s.Position,s.Rotation));
                 if (site == null) continue;
                 // Allow a walk out and back, plus close drone trips along the
                 // feed. The actual site and the bill are checked before payment.
@@ -378,7 +378,7 @@ namespace DspLayoutPlanner
             var power=new SurfacePower(planet,history).Plan(production,mine.Tail.lpos,mine.Stand,reach,out watts,out cost);
             if (power==null) return null;
             var all=power.Concat(production).ToArray();
-            if (!ConstructionClearance.Fits(factory,all)) return null;
+            if (!LandingGround.Fits(factory,all)) return null;
             return new AutoBuilder(all,mine.Stand,LayoutPlanner.ItemName(box.Item)+" 채굴 증설",known,1,
                 existingMiner:mine.ExistingMiner,stockItem:box.Item,stockRate:flow,destination:box);
         }
@@ -393,7 +393,7 @@ namespace DspLayoutPlanner
                 UnityEngine.Debug.Log("DSP Layout Planner site search: expansion bill changed");
                 return false;
             }
-            if(!LeavesRoomFor(candidate) || !ConstructionClearance.Fits(factory,candidate.steps.SelectMany(g=>g).ToArray()))
+            if(!LeavesRoomFor(candidate) || !LandingGround.Fits(factory,candidate.steps.SelectMany(g=>g).ToArray()))
             {
                 UnityEngine.Debug.Log("DSP Layout Planner site search: expansion blocked by reserved space");
                 return false;

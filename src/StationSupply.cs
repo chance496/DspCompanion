@@ -354,6 +354,8 @@ namespace DspLayoutPlanner
                 catch(Exception ex) { BlockRecord.Drop("claims "+ex.Message); }
                 try { ConstructionRecovery.LoadFlights(home.gameData,r.Get("flights")); }
                 catch(Exception ex) { BlockRecord.Drop("flights "+ex.Message); }
+                var flight=FlightReturn.ForPilot(actor);
+                bool pendingFlight=flight.PendingFlight(r);
                 if(r.Get("blocks")!=null) try
                 {
                     var blocks=r.Get("blocks");
@@ -362,7 +364,12 @@ namespace DspLayoutPlanner
                     Blocks=BlockWorks.RestoreBlocks(this,blocks);
                     if(Blocks==null) { parked=r; Note("rows wait for an import tower"); }
                 }
-                catch(Exception ex) { Blocks=null; BlockRecord.Drop("rows "+ex.Message); }
+                catch(Exception ex)
+                {
+                    Blocks=null;
+                    if(pendingFlight && !flight.PendingFlight(r)) flight.CancelFlight(r);
+                    BlockRecord.Drop("rows "+ex.Message);
+                }
                 try { controller.LoadBench(r,Blocks); }
                 catch(Exception ex) { BlockRecord.Drop("bench state "+ex.Message); }
                 Note("restored blocks="+(Blocks!=null)+" lanes closed="+revoked);
@@ -370,12 +377,14 @@ namespace DspLayoutPlanner
                 else PendingBooks(home,r,elapsed);
             }
             catch(Exception ex) { BlockRecord.Drop("bind "+ex); }
+            finally { if(actor!=null) FlightReturn.ForPilot(actor).CheckRestore(r); }
         }
         internal bool DeferredWork
         {
             get
             {
                 if(PendingRecord==null) return false;
+                if(EnemyGround.Active && PendingRecord.Children.Any(c=>c.Key=="blocks" && (c.Get("fogJob")!=null || c.Get("fallenTower")!=null))) return true;
                 return PendingRecord.Children.Any(c=>(c.Key=="blocks" && c.Get("work")!=null &&
                     (c.Get("work").Get("job")!=null || c.Get("imports")!=null && c.Get("imports").Get("orbit")!=null &&
                     c.Get("imports").Get("orbit").Get("charge")!=null)) || c.Key=="bench" && c.Get("job")!=null);
@@ -397,6 +406,7 @@ namespace DspLayoutPlanner
             if(Blocks!=null)
             {
                 if(Blocks.Safe()) { hubLost=0; Blocks.Sample(); return; }
+                if(Blocks.WaitingHub) { hubLost=0; return; }
                 if(!Blocks.Orphaned) return;
                 if(hubLost==0) hubLost=GameMain.gameTick;
                 if(GameMain.gameTick-hubLost<600) return;
@@ -427,18 +437,206 @@ namespace DspLayoutPlanner
             }
         }
         private long hubLost;
+        // A controller can be detached while the player's temporary limit is still in force.
+        internal sealed class Drain
+        {
+            internal int Planet,Station,Entity,Gid,Slot,Item,Old,Limit,Cap;
+            internal string Name="";
+            internal ELogisticStorage Remote;
+            internal Vector3 Position;
+            internal long Until,Changed,Clear;
+            internal int Failures;
+            internal bool Return;
+            internal StationStore[] Stores;
+            internal string Where { get { return (Name.Length>0 ? "'"+Name+"' 물류탑 " : Station+"번 물류탑 ")+(Slot+1)+"번 칸"; } }
+            // The station window shows the person's own name instead of the number.
+            internal void ReadName(PlanetFactory site)
+            {
+                try
+                {
+                    string s=System.Text.RegularExpressions.Regex.Replace(site.ReadExtraInfoOnEntity(Entity) ?? "","<[^>]*>|[\r\n{}]","").Trim();
+                    Name=s.Length>16 ? s.Substring(0,16) : s;
+                }
+                catch(Exception) { Name=""; }
+            }
+            // More station room scales every limit of the game, also the lowered one.
+            private void Rescale(PlanetFactory site,StationComponent h)
+            {
+                var m=GameMain.history==null || LDB.models==null ? null : LDB.models.Select(site.entityPool[Entity].modelIndex);
+                if(m==null || m.prefabDesc==null) return;
+                int room=m.prefabDesc.stationMaxItemCount+
+                    (h.isStellar ? GameMain.history.remoteStationExtraStorage : GameMain.history.localStationExtraStorage);
+                int max=h.storage[Slot].max;
+                if(Limit>0 && Cap>0 && room>Cap && max!=Limit)
+                {
+                    int step=h.isStellar ? 100 : 50;
+                    double k=(double)room/Cap;
+                    if(Math.Abs(max-Limit*k)<=2*step)
+                    {
+                        Old=Math.Min(room,(int)Math.Round(Old*k/step)*step);
+                        BlockWorks.Log("drain rescaled"+Details+" limit="+Limit+"->"+max+" old="+Old);
+                        Limit=max;
+                    }
+                }
+                Cap=room;
+            }
+            internal string Details { get { return " planet="+Planet+" station="+Station+" entity="+Entity+" slot="+Slot+" item="+Item; } }
+
+            internal bool Same(StationComponent h,StationStore s)
+            {
+                return h.id==Station && h.entityId==Entity && h.gid==Gid && (Stores==null || h.storage==Stores) &&
+                    s.itemId==Item && s.max==(Limit>0 ? Limit : Old) && s.localLogic==ELogisticStorage.Demand &&
+                    s.remoteLogic==Remote && (h.isStellar || Remote==ELogisticStorage.None) && s.keepMode==0;
+            }
+            internal StationComponent Find(PlanetFactory site)
+            {
+                if(site==null || site.planet==null || site.planetId!=Planet || site.entityPool==null || Entity>=site.entityCursor ||
+                    Entity>=site.entityPool.Length || site.entityPool[Entity].id!=Entity ||
+                    site.entityPool[Entity].stationId!=Station || !site.entityPool[Entity].pos.Equals(Position) ||
+                    site.transport==null || site.transport.stationPool==null || Station>=site.transport.stationCursor ||
+                    Station>=site.transport.stationPool.Length) return null;
+                var h=site.transport.stationPool[Station];
+                if(h==null || h.isCollector || h.isVeinCollector || h.storage==null || Slot>=h.storage.Length || !OnPlanet(h,Planet)) return null;
+                Rescale(site,h);
+                if(!Same(h,h.storage[Slot]) || !FactoryStock.Foreign(site,Entity)) return null;
+                Stores=h.storage;
+                return h;
+            }
+            internal bool Set(PlanetFactory site,StationComponent h,int max)
+            {
+                if(GameMain.history==null || LDB.items==null || LDB.models==null || LDB.items.Select(Item)==null) return false;
+                var model=LDB.models.Select(site.entityPool[Entity].modelIndex);
+                if(model==null || model.prefabDesc==null || Old>model.prefabDesc.stationMaxItemCount+
+                    (h.isStellar ? GameMain.history.remoteStationExtraStorage : GameMain.history.localStationExtraStorage)) return false;
+                // The same-item path keeps cargo, orders and belts. A max-only edit skips the automatic rematch.
+                site.transport.SetStationStorage(Station,Slot,Item,max,ELogisticStorage.Demand,Remote,null);
+                Limit=h.storage[Slot].max==Old ? 0 : h.storage[Slot].max;
+                try { site.transport.RefreshStationTraffic(Station); }
+                catch(Exception ex) { BlockWorks.Log("drain traffic"+Details+" "+ex.Message); }
+                return h.storage[Slot].max==max;
+            }
+        }
+        private readonly List<Drain> drains=new List<Drain>();
+        private long nextDrain;
+        internal int OriginalLimit(PlanetFactory site,StationComponent h,StationStore s)
+        {
+            foreach(var d in drains)
+                if(d.Limit>0 && d.Planet==site.planetId && d.Same(h,s) && d.Slot<h.storage.Length &&
+                    h.storage[d.Slot].itemId==d.Item) return d.Old;
+            return s.max;
+        }
+        internal bool KeepDrain(Drain d)
+        {
+            if(d==null || d.Limit!=0 || !drains.Contains(d)) return false;
+            d.Until=GameMain.gameTick+2160000;
+            BlockWorks.Log("drain keep"+d.Details+" until="+d.Until);
+            return true;
+        }
+        internal void SaveDrains(BlockRecord root)
+        {
+            if(drains.Count==0) return;
+            var rows=root.Get("blocks");
+            if(rows!=null)
+            {
+                int index=root.Children.IndexOf(rows);
+                rows=rows.Copy();
+                root.Children[index]=rows;
+            }
+            var book=(rows ?? root).Add("drains");
+            foreach(var d in drains)
+            {
+                var a=book.Add("slot",d.Planet,d.Station,d.Entity,d.Gid,d.Slot,d.Item,d.Old,d.Limit,(int)d.Remote,d.Return ? 1 : 0,d.Cap);
+                a.T=new[]{d.Until,d.Changed,d.Clear};
+                a.D=new double[]{d.Position.x,d.Position.y,d.Position.z};
+            }
+        }
+        internal void ReadDrains(BlockRecord root)
+        {
+            var rows=root.Get("blocks") ?? root;
+            var book=rows.Get("drains");
+            if(book==null) return;
+            rows.Children.Remove(book);
+            foreach(var a in book.All("slot").Take(128))
+            {
+                var v=a.I;
+                if(v.Length<10 || a.T.Length!=3 || a.D.Length!=3 || v[0]<=0 || v[1]<=0 || v[2]<=0 ||
+                    v[4]<0 || v[5]<=0 || v[6]<=v[7] || v[7]<0 || a.T[1]<0 || a.T[2]<0) continue;
+                drains.Add(new Drain { Planet=v[0],Station=v[1],Entity=v[2],Gid=v[3],Slot=v[4],Item=v[5],
+                    Old=v[6],Limit=v[7],Remote=(ELogisticStorage)v[8],Return=v[9]!=0,Cap=v.Length>10 ? v[10] : 0,Position=a.Point(),
+                    Until=a.T[0],Changed=a.T[1],Clear=a.T[2] });
+            }
+        }
+        internal void ReturnDrains(GameData world,long now,bool end)
+        {
+            if(drains.Count==0 || !end && now<nextDrain) return;
+            nextDrain=now-now%3600+3600;
+            for(int i=drains.Count-1;i>=0;i--)
+            {
+                var d=drains[i];
+                if(end) d.Return=true;
+                if(d.Limit==0)
+                {
+                    if(now>=d.Until) drains.RemoveAt(i);
+                    continue;
+                }
+                d.Return|=now-d.Changed>=432000;
+                try
+                {
+                    var planet=world==null || world.galaxy==null ? null : world.galaxy.PlanetById(d.Planet);
+                    var site=planet==null ? null : planet.factory;
+                    if(site==null || world!=GameMain.data || site.transport==null || site.transport.stationPool==null ||
+                        site.entityPool==null || GameMain.history==null)
+                    {
+                        nextDrain=Math.Min(nextDrain,d.Return ? now+60 : Math.Min(now+60,d.Changed+432000));
+                        continue;
+                    }
+                    var h=d.Find(site);
+                    if(h==null)
+                    {
+                        BlockWorks.Log("drain changed"+d.Details);
+                        d.Limit=0;
+                        continue;
+                    }
+                    if(!d.Return && Blocks!=null && Blocks.DrainHome(site))
+                    {
+                        if(Blocks.ShortForRows(d.Item,now)) d.Clear=0;
+                        else if(d.Clear==0) d.Clear=now;
+                    }
+                    if(d.Clear>0 && now-d.Clear>=36000) d.Return=true;
+                    if(!d.Return)
+                    {
+                        nextDrain=Math.Min(nextDrain,d.Changed+432000);
+                        if(d.Clear>0) nextDrain=Math.Min(nextDrain,d.Clear+36000);
+                        continue;
+                    }
+                    if(d.Set(site,h,d.Old))
+                    {
+                        BlockWorks.Log("drain back"+d.Details+" max="+d.Old);
+                        d.ReadName(site);
+                        CompanionNews.Report("hint.drain.back",d.Item,d.Old,d.Planet,d.Where);
+                        continue;
+                    }
+                }
+                catch(Exception ex) { BlockWorks.Log("drain unavailable"+d.Details+" "+ex.Message); }
+                d.Return=true;
+                if(++d.Failures<3) nextDrain=Math.Min(nextDrain,now+60);
+                else { d.Limit=0; BlockWorks.Log("drain cannot restore"+d.Details); }
+            }
+        }
+
         internal BlockWorks Blocks;
         internal sealed partial class BlockWorks
         {
             private readonly PlanetaryFreight parent;
             private readonly PlanetFactory f;
             private readonly Player actor;
-            private readonly StationComponent hub;
+            private StationComponent hub;
             private readonly List<StationComponent> owned=new List<StationComponent>();
             private sealed class TowerMark
             {
                 internal int Id,Entity,Gid,Proto;
                 internal bool WasLanding;
+                internal BlockRecord Fall,Refill;
                 internal HashSet<int> Private=new HashSet<int>();
                 internal long Serial;
                 internal Vector3 Position;
@@ -471,6 +669,7 @@ namespace DspLayoutPlanner
                     if(h.storage[i].itemId==item && PrivateSlot(h,i)) return true;
                 return false;
             }
+            private bool yieldingSlot;
             private void YieldSlot(StationComponent h,int[] prior,int offset,int step)
             {
                 TowerMark m;
@@ -489,14 +688,23 @@ namespace DspLayoutPlanner
                 }
                 if(!takeover && sharedSlot) CompanionNews.Tell("slot.shared",place:m.Proto);
                 if(!takeover) { RememberSettings(h); return; }
-                if(h!=hub) DropTower(h,m);
-                else
+                // Keep the usual loss records. Only slot.taken should announce a takeover.
+                foreach(var line in lines)
+                    if(line.I[0]==m.Id && (line.S[0]=="Warp" || line.S[0]=="WarpChem"))
+                        imports.YieldWarp(line.S[0],h);
+                yieldingSlot=true;
+                try
                 {
-                    if(dock==h && Running) End("slot changed");
-                    RememberTowerLoss(m);
-                    ForgetProduction(h,m.Id);
-                    RememberSettings(h);
+                    if(h!=hub) DropTower(h,m);
+                    else
+                    {
+                        if(dock==h && Running) End("slot changed");
+                        RememberTowerLoss(m);
+                        ForgetProduction(h,m.Id);
+                        RememberSettings(h);
+                    }
                 }
+                finally { yieldingSlot=false; }
                 CompanionNews.Tell("slot.taken",place:m.Proto);
             }
             private bool Standing(StationComponent h)
@@ -526,13 +734,13 @@ namespace DspLayoutPlanner
                         else if(ChangedSlot(h,settings[h],7,5)) YieldSlot(h,settings[h],7,5);
                     }
                 }
-                if(lost.Count==0) return;
-                foreach(var h in lost.ToArray())
+                if(lost.Count>0) foreach(var h in lost.ToArray())
                 {
                     lost.Remove(h);
                     TowerMark m;
                     if(towers.TryGetValue(h,out m)) DropTower(h,m);
                 }
+                if(!saving && GameMain.gameTick>=towerReview && EnemyGround.Active) ReviewTowers(GameMain.gameTick);
             }
             private void RememberTowerLoss(TowerMark m)
             {
@@ -550,7 +758,16 @@ namespace DspLayoutPlanner
             }
             private void DropTower(StationComponent h,TowerMark m,bool removed=true)
             {
-                if(removed)
+                if(m.Fall!=null)
+                {
+                    if(fallen.Count>=32) GiveUpTower(fallen[0],"capacity");
+                    var savedParts=m.Fall.Get("parts");
+                    savedParts.I=savedParts.I.Where(Marked).ToArray();
+                    fallen.Add(m.Fall);
+                    lostTowerIds.Remove(m.Entity);
+                    towerReview=0;
+                }
+                else if(removed)
                 {
                     RememberTowerLoss(m);
                     if(h!=hub && m.Gid>0 && PlayerStock.Grown(f) && (m.WasLanding || imports.IsLanding(h)))
@@ -569,6 +786,7 @@ namespace DspLayoutPlanner
                         QueueRemoval(line.S[0],a.I,GameMain.gameTick+(taken*3>total*2 ? 0 : 36000),0,total,taken);
                     }
                 }
+                if(m.Fall!=null && repairing!=null && repairing.I[0]==m.Id) DelayRepair(repairing,"fog");
                 if(Running && (h==hub || h==dock || name=="ImportShips" || orePlan!=null || coatPlan!=null ||
                     windPlan!=null || phase=="limit" && (h==heater || h==valve || h==lean) ||
                     conversion!=null && (conversion.Feed==h || conversion.Buyer==h) ||
@@ -585,7 +803,7 @@ namespace DspLayoutPlanner
                 List<int> ids;
                 if(hardware.TryGetValue(m.Id,out ids))
                 {
-                    foreach(int id in ids) { laneIds.Remove(id); marks.Remove(id); partLines.Remove(id); }
+                    if(m.Fall==null) foreach(int id in ids) { laneIds.Remove(id); marks.Remove(id); partLines.Remove(id); }
                     paidMiners.RemoveAll(p=>ids.Contains(p.Entity));
                     hardware.Remove(m.Id);
                 }
@@ -600,14 +818,23 @@ namespace DspLayoutPlanner
                 if(h==processors) processors=null;
                 if(h==lean) lean=null;
                 if(h==measuredPad) measuredPad=null;
-                if(h==hub) hubReady=false;
-                foreach(var receipt in lines.Where(x=>x.I[0]==m.Id && x.Get("tail")!=null))
+                if(h==hub)
+                {
+                    hubReady=false;
+                    if(m.Fall!=null)
+                    {
+                        hub=null;
+                        if(planning!=null) { planning.Dispose(); planning=null; validPlan=null; }
+                        if(route!=null) { route.Dispose(); route=null; }
+                    }
+                }
+                if(m.Fall==null) foreach(var receipt in lines.Where(x=>x.I[0]==m.Id && x.Get("tail")!=null))
                 {
                     if(receipt.Get("tail").I.Length>0) tapped.Remove(receipt.Get("tail").I[0]);
                     PlayerStock.Release(f,receipt,removed);
                 }
                 ForgetProduction(h,m.Id);
-                Log((removed ? "tower removed id=" : "tower released id=")+m.Id);
+                if(m.Fall==null) Log((removed ? "tower removed id=" : "tower released id=")+m.Id);
             }
             private void ForgetProduction(StationComponent h,int station)
             {
@@ -621,12 +848,27 @@ namespace DspLayoutPlanner
                     sprayRows.Remove(t);
                 }
                 flows.Remove(h);
+                if(wish!=null) wish.Counted.Remove(station);
                 foreach(var line in lines.Where(l=>l.I[0]==station).ToArray())
                 {
-                    lines.Remove(line);
-                    if(!suspended.Remove(line)) AdjustLine(line,-1);
+                    DropLine(line);
                 }
                 halted.Clear(); blockedRates.Clear(); blockedSource.Clear(); hungry.Clear();
+            }
+            private void DropLine(BlockRecord line)
+            {
+                lines.Remove(line);
+                // Gaps and replacements may have erased the old ids from the layout. Parts that still stand
+                // follow in PartGone, which also clears the part list of their tower.
+                List<int> stale=null;
+                foreach(var pair in partLines)
+                    if(pair.Value==line && !marks.ContainsKey(pair.Key))
+                    {
+                        if(stale==null) stale=new List<int>();
+                        stale.Add(pair.Key);
+                    }
+                if(stale!=null) foreach(int id in stale) partLines.Remove(id);
+                if(!suspended.Remove(line)) AdjustLine(line,-1);
             }
             private void AdjustLine(BlockRecord line,int sign)
             {
@@ -670,15 +912,34 @@ namespace DspLayoutPlanner
             private int failures;
             private readonly HashSet<int> feeds=new HashSet<int>();
             private readonly List<Vector3> bad=new List<Vector3>();
+            // Only offer the original, still paid import. The first three
+            // rows keep their turn even when the small starter slot is full.
+            internal StationComponent YellowHub()
+            {
+                return !Revoked && Standing(hub) && StationFeed.Live(f,hub,hub.id,hub.gid,hub.entityId) &&
+                    !PrivateItem(hub,1004) && hub.storage.Any(s=>s.itemId==1004 && s.max>0 &&
+                    s.remoteLogic==ELogisticStorage.Demand) ? hub : null;
+            }
+
+            internal bool YellowGap(bool sustained)
+            {
+                if(Running || Walking || planning!=null || route!=null || suspended.Count!=0 || !ImportStands || !hubReady) return false;
+                bool chips=installed.Contains("Chips") && Standing(processors);
+                return chips ? sustained || hub.idleShipCount+hub.workShipCount>=3 :
+                    sustained && Fed(1104) && !OrderAllowed("Chips");
+            }
+
             internal bool Running { get { return name!=null; } }
             // Taking down a part also needs the body until its own walk ends.
-            internal bool Walking { get { return retireWalk!=null || removalWalk!=null || stowCause!=null || returnManifest; } }
+            internal bool Walking { get { return retireWalk!=null || removalWalk!=null || stowCause!=null || returnManifest || towerTask!=null; } }
             internal bool Repairing { get { return phase=="repair"; } }
+            private string statusName,statusPhase,statusJob,rowText;
             internal int RowRetries;
             internal string Status
             {
                 get
                 {
+                    if(towerTask!=null || WaitingHub) return "물류 기지 복구 중";
                     if(stowing!=null) return "가방 정리 중 · "+LayoutPlanner.ItemName(stowItem)+" 보관";
                     if(suspended.Count==0 && (!Running || name=="Need") && imports.ImportStatus!=null) return imports.ImportStatus;
                     if((!Running || name=="Need") && idleReason!=null && idleSince>0 &&
@@ -686,6 +947,8 @@ namespace DspLayoutPlanner
                     if(name=="Need") return project!=null ? "발전소 자재 확인 중" : "연구 재료 확인 중";
                     if(exportPlan!=null) return "공급 벨트 경로 탐색 중";
                     if(Repairing) return "빠진 설비 복구 중";
+                    if(HandingWish) return "요청 물품 전달 중";
+                    if(collectFor!=null) return "Blocks "+collectFor+(standAt==0 ? " partwalk" : " parts");
                     if(!Running && suspended.Count>0) return "빠진 설비 복구 대기 중";
                     BlockRecord hold=null;
                     for(int i=losses.Count-1;i>=0;i--)
@@ -693,7 +956,14 @@ namespace DspLayoutPlanner
                     if(hold!=null) return (hold.I[1]>0 ? LayoutPlanner.ItemName(hold.I[1]) : "설비")+
                         " 부족 · 생산 라인 건설까지 "+((216000+hold.T[0]-GameMain.gameTick+3599)/3600)+"분";
                     if(name=="공동 자재") return (items!=null && items.Length>0 ? LayoutPlanner.ItemName(items[0]) : "자재")+" "+phase+" 중";
-                    return "Blocks "+name+" "+phase+" "+(job==null ? "" : job.Status);
+                    if(CollectorKit && job==null && imports.ChargeStatus!=null) return imports.ChargeStatus;
+                    string detail=job==null ? "" : job.Status;
+                    if(rowText==null || statusName!=name || statusPhase!=phase || statusJob!=detail)
+                    {
+                        statusName=name; statusPhase=phase; statusJob=detail;
+                        rowText="Blocks "+name+" "+phase+" "+detail;
+                    }
+                    return rowText;
                 }
             }
             internal static void Log(string message)
@@ -714,7 +984,7 @@ namespace DspLayoutPlanner
                 }
                 FactoryStock.WatchRows(f,this);
                 RememberSettings(hub);
-                Log("begin hub="+h.id+" slots="+string.Join(",",h.storage.Select(s=>s.itemId+"/"+s.count+"/"+s.max))+
+                if(h!=null) Log("begin hub="+h.id+" slots="+string.Join(",",h.storage.Select(s=>s.itemId+"/"+s.count+"/"+s.max))+
                     " ports="+string.Join(",",h.slots.Select(s=>s.storageIdx+"/"+s.beltId)));
                 lowRed=MallStock.In(f).Where(x=>x.Item==6002 && x.Find(f)!=null)
                     .Sum(x=>FactoryStock.Generation(f,x.Entity)>0 ? (long)x.Find(f).GetItemCount(6002) : x.PickupCount(f))<5000;
@@ -763,9 +1033,25 @@ namespace DspLayoutPlanner
                     .OrderBy(h=>(actor.position-f.entityPool[h.entityId].pos).sqrMagnitude).FirstOrDefault();
             }
 
+            internal bool CollectorKit { get { return name=="GasFleet" && phase=="orbit" && PlayerStock.Grown(f); } }
+
+            internal int CellStock(StationComponent h,int item,out int slot)
+            {
+                slot=-1;
+                int most=0;
+                if(h!=null && h.storage!=null)
+                    for(int i=0;i<h.storage.Length;i++)
+                        if(h.storage[i].itemId==item)
+                        {
+                            int available=ForKit(h,i);
+                            if(available>most) { most=available; slot=i; }
+                        }
+                return most;
+            }
+
             internal bool BuyingKit
             {
-                get { return HasReader && (phase=="kit" || phase=="lifeline kit" || phase=="manifest" || phase=="orbit" || phase=="fleet"); }
+                get { return ShoppingWish || HasReader && (phase=="kit" || phase=="lifeline kit" || phase=="manifest" || phase=="orbit" || phase=="fleet"); }
             }
 
             // Only the authorised buyer can use a demand bank. Incoming
@@ -799,13 +1085,19 @@ namespace DspLayoutPlanner
             // already waited once, may use what our own rows hold, down to a quarter.
             private bool RowBanks(int item)
             {
-                return HasReader && (item==1303 || item==1107) && PlayerStock.Grown(f) && name!="GasFleet" && name!="Fusion" &&
-                    (imports.QuotingOre || name!=null && (name=="MineFleet" || name=="ImportShips" || name=="Landing" ||
+                // Twenty pieces start a loop row. The supply slots hold only what falls between two drones.
+                if(HasReader && (item==1120 && name=="Crack" || item==1114 && name=="Recycle")) return true;
+                if((item==1125 || item==1205 || item==1123) && HasReader && PlayerStock.Grown(f) && ChainKit(name) &&
+                    postponed.ContainsKey(name) && LaunchWanted) return true;
+                return (HasReader || name=="Wish") && (item==1303 || item==1107) && PlayerStock.Grown(f) && name!="GasFleet" && name!="Fusion" &&
+                    (imports.QuotingOre || name!=null && (name=="Wish" || name=="MineFleet" || name=="ImportShips" || name=="Landing" ||
                     name=="Import2" || name=="Import3" || name.StartsWith("Smelt",StringComparison.Ordinal) || postponed.ContainsKey(name)));
             }
             private int RowBank(StationComponent h,int slot)
             {
                 var s=h.storage[slot];
+                if((s.itemId==1125 || s.itemId==1205 || s.itemId==1123 || s.itemId==1120 || s.itemId==1114) && (!Standing(h) ||
+                    FactoryStock.Foreign(f,h.entityId) || !PlayerStock.Allowed(f,h.entityId,s.itemId))) return 0;
                 return !RowBanks(s.itemId) || s.localLogic!=ELogisticStorage.Demand || s.max<=0 || !owned.Contains(h) ||
                     h==hub || h==depot || h==importBank || h==colliderBank || h==tubeBank || h==imports.AlloyBank || PrivateSlot(h,slot) ||
                     removalStores.ContainsKey(h.entityId) || f.transport.GetStationComponent(h.id)!=h ? 0 :
@@ -854,7 +1146,8 @@ namespace DspLayoutPlanner
                     if(h==null || h.storage==null || h.id<=0 || h.id>=f.transport.stationCursor ||
                         h.id>=f.transport.stationPool.Length || f.transport.GetStationComponent(h.id)!=h ||
                         h.entityId<=0 || h.entityId>=f.entityCursor || h.entityId>=f.entityPool.Length ||
-                        ParkedStore(h.entityId)) continue;
+                        ParkedStore(h.entityId) || due==int.MaxValue && CollectorKit &&
+                        AutoBuilder.PickupParked(f,actor,h.entityId,GameMain.gameTick)) continue;
                     for(int j=0;j<h.storage.Length;j++)
                     {
                         if(h.storage[j].itemId!=item) continue;
@@ -886,6 +1179,7 @@ namespace DspLayoutPlanner
             // A rejected site survey or a repeat quote is not another order.
             internal void RememberKit(AutoBuilder buyer,Dictionary<int,int> bill,FabricationPlan.Work[] work)
             {
+                if(ShoppingWish) return;
                 if(!BuyingKit || buyer!=job || quoted==buyer) return;
                 quoted=buyer;
                 long now=GameMain.gameTick;
@@ -956,6 +1250,7 @@ namespace DspLayoutPlanner
 
             internal int ForgeLot(StationComponent h,int item,int due)
             {
+                if(ShoppingWish) return Math.Min(due,WishRoom(item));
                 if(!BuyingKit || !feeds.Contains(6005) || h==null || h.storage==null) return due;
                 int slot=Array.FindIndex(h.storage,s=>s.itemId==item);
                 if(slot<0) return due;
@@ -974,7 +1269,7 @@ namespace DspLayoutPlanner
                 // Mandatory items first. Only then may a spare slot be used.
                 for(int pass=0;pass<2;pass++)
                 {
-                    if(pass==1 && (!topUp || !loaded)) break;
+                    if(pass==1 && (!topUp || !loaded || name=="Wish")) break;
                     for(int j=0;j<h.storage.Length;j++)
                     {
                         int id=h.storage[j].itemId;
@@ -996,9 +1291,11 @@ namespace DspLayoutPlanner
             internal int TakeKit(StationComponent h,int item,int count,int slot)
             {
                 if(h==null || h.storage==null || slot<0 || slot>=h.storage.Length || h.storage[slot].itemId!=item) return 0;
+                if(towerStock!=null && (item==Planetary || item==Stellar)) count=Math.Min(1,count);
                 bool row=false;
                 if(BuyingKit)
                 {
+                    if(ShoppingWish) count=Math.Min(count,WishRoom(item));
                     count=Math.Min(count,KitPrice(h,slot,out row));
                     if(count<=0) return 0;
                 }
@@ -1028,6 +1325,11 @@ namespace DspLayoutPlanner
             }
             internal StationComponent Stock(int item)
             {
+                if(towerStock!=null)
+                    return owned.Concat(new[]{hub}).FirstOrDefault(h=>h!=null && Standing(h) && !PrivateItem(h,item) &&
+                        !removalStores.ContainsKey(h.entityId) &&
+                        h.storage.Any(s=>s.itemId==item && (h==depot || s.localLogic!=ELogisticStorage.Demand) &&
+                            RemoteOreStation.Unreserved(s)>0));
                 if(BuyingKit) return KitStop(item,1,actor.position);
                 if(!Safe()) return null;
                 if(name=="GasFleet" && item==1206 && imports.Containers!=null && !PrivateItem(imports.Containers,item)) return imports.Containers;
@@ -1080,6 +1382,7 @@ namespace DspLayoutPlanner
             }
             internal void Close()
             {
+                if(towerTask!=null) StopTowerTask();
                 if(retireWalk!=null) { retireWalk.Dispose(); retireWalk=null; }
                 if(removalWalk!=null) { removalWalk.Dispose(); removalWalk=null; }
                 StopStow();
@@ -1116,13 +1419,37 @@ namespace DspLayoutPlanner
             }
             private void End(string reason)
             {
-                if(reason=="done" && name!=null) refusedKit.Remove(name);
+                if(wish!=null && WishRow(name) && reason!="done" && reason!="controller closed")
+                {
+                    if(reason=="power hold") WishReason("전력 부족");
+                    else if(reason=="waiting for parts") WishReason("건설 자재 부족");
+                    else if(reason=="bag") WishReason("동료 가방 공간 부족");
+                    else if(land.ContainsKey(name)) WishReason("건설 부지 확인 대기");
+                }
+                if(name=="Wish" && wish!=null && phase=="fleet" && reason!="done" && reason!="waiting for parts")
+                {
+                    wish.Retry=GameMain.gameTick+7200;
+                    WishReason(reason=="bag" ? "동료 가방 공간 부족" : "물품 준비 재시도 대기");
+                }
+                TrimHeldParts();
+                if(name=="GasFleet" && reason=="returned" && PlayerStock.Grown(f))
+                {
+                    postponed.Remove(name);
+                    fleetPartTries.Remove(name);
+                }
+                bool collecting=phase=="collect" && (collectFor!=null || reason=="silo replan");
+                if(collectFor!=null) FinishPart(GameMain.gameTick);
+                if(!Repairing && (reason=="done" || reason=="already supplied" || reason=="returned" ||
+                    reason=="crewed" || reason=="opened" || reason=="tower ready" || reason=="already staffed" ||
+                    reason=="tower removed" || reason=="slot changed" || reason!=null && reason.StartsWith("staffed ",StringComparison.Ordinal)))
+                    ReleaseParts(name,reason);
+                if(reason=="done" && name!=null) { refusedKit.Remove(name); earlyRefusals.Remove(name); }
                 if(fuelItem>0 && name==fuelRow && (reason=="waiting for parts" || reason=="titanium reserve" ||
                     reason!=null && (reason.StartsWith("failed ",StringComparison.Ordinal) ||
                     reason.StartsWith("setup suspended ",StringComparison.Ordinal))))
                     linkFailures[fuelItem]=Math.Min(2,LinkCount(linkFailures,fuelItem)+1);
                 if(project!=null) EndPowerStep(reason);
-                else if(name!=null && feeds.Contains(6005) && reason!="power hold" && !SurveyReplan(reason))
+                else if(!EnemyGround.FogReason(reason) && !collecting && name!=null && feeds.Contains(6005) && reason!="power hold" && !SurveyReplan(reason))
                 {
                     long now=GameMain.gameTick;
                     bool change=phase=="inlet" || phase=="limit" || phase=="gas inlet" ||
@@ -1130,8 +1457,10 @@ namespace DspLayoutPlanner
                     if(change) next=now+1;
                     if(lastPaid>=jobStamp || job!=null && job.PaidBlockParts>0 || reason=="returned" || reason=="repair.done")
                         smallJobs.Clear();
-                    else if(reason!="controller closed" && reason!="tower removed" && reason!="slot changed" && reason!="bag" &&
-                        !((name=="SiloStock" || name=="GunStock") && PlayerStock.Grown(f))) // Paused per item instead.
+                    else if(name!="Wish" && reason!="controller closed" && reason!="tower removed" && reason!="slot changed" && reason!="bag" &&
+                        !(name=="Cube valve" && reason=="closed" && StudyOver) &&
+                        !(reason!=null && reason.StartsWith("station reserved for ",StringComparison.Ordinal)) &&
+                        !(name=="SiloStock" && PlayerStock.Grown(f))) // Paused per item instead.
                     {
                         string key=name=="GasFleet" && change ? "GasInlet" :
                             name.StartsWith("Tap",StringComparison.Ordinal) ? "Tap" : name;
@@ -1147,10 +1476,14 @@ namespace DspLayoutPlanner
                         }
                     }
                 }
+                if(firstRow!=null && name==firstRow && reason!="waiting for parts" && reason!="controller closed" &&
+                    !(reason!=null && reason.StartsWith("waiting for mall ",StringComparison.Ordinal)))
+                    EndKitFirst(reason);
+                if(phase=="relief" && relief!=null) RefuseRelief(reason);
                 if(reason=="controller closed") imports.CalledHome();
                 if((name=="MineFleet" || name=="GasFleet") && reason!="returned" && reason!="opened" &&
                     (reason!="waiting for parts" && reason!="waiting for collector stock" || actor!=null && actor.package!=null &&
-                    actor.package.grids!=null && StudyCargo.FreeSlots(actor.package)<8))
+                    actor.package.grids!=null && actor.package.size<=actor.package.grids.Length && StudyCargo.FreeSlots(actor.package)<8))
                     returnManifest=true;
                 imports.Release();
                 ClearBlockWork(reason);
@@ -1160,6 +1493,7 @@ namespace DspLayoutPlanner
                 planning=null; validPlan=null;
                 linkingEnd=null; endPlans=null; provenEnds.Clear();
                 signedLayout=null; repairing=null; repairIndices=null; RowRetries=0;
+                if(EnemyGround.Active) { fogPauses=0; fogRetry=0; windRequester=null; windBox=0; }
                 if(exportPlan!=null) { exportPlan.Dispose(); exportPlan=null; }
                 if(orePlan!=null) { orePlan.Dispose(); orePlan=null; }
                 if(windPlan!=null) { windPlan.Dispose(); windPlan=null; }
@@ -1301,7 +1635,7 @@ namespace DspLayoutPlanner
             internal static bool ImportRow(string key) { return ImportScale.IsRow(key); }
             private static int TowerFor(string key)
             {
-                return key=="Study" || key=="Landing" || ImportScale.IsRow(key) ? Stellar : Planetary;
+                return key=="Study" || key=="Landing" || key=="Warp" || key=="WarpChem" || ImportScale.IsRow(key) ? Stellar : Planetary;
             }
             private int Drones
             {
@@ -1319,7 +1653,9 @@ namespace DspLayoutPlanner
                     // each. The buyer's drones fetch every load, so a pad
                     // works without any, and a new row runs far below its
                     // rating. A crew trip fills them up later.
-                    return row==null ? 0 : Math.Min(full,12);
+                    // Leave processors for the next tower. FullCrew remains
+                    // recorded for CrewDue once the drone row is producing.
+                    return row==null ? 0 : Math.Min(full,!HasReader && !Fed(6003) && !PlayerStock.Grown(f) ? 8 : 12);
                 }
             }
             private int FullCrew
@@ -1427,6 +1763,10 @@ namespace DspLayoutPlanner
             private int priorProcessors,receivedProcessors;
             private long lastProcessorSample;
             internal bool Purple { get { return Fed(6004); } }
+            internal bool StudySource(int item)
+            {
+                return item>=6001 && item<=6005 && Fed(item) && (!DryInput(item) || Stored(item)>0);
+            }
             private readonly Dictionary<string,StationComponent> retryPads=new Dictionary<string,StationComponent>();
             private LayoutPlanner.StationRow row;
             private List<Vector3> plots;
@@ -1543,7 +1883,7 @@ namespace DspLayoutPlanner
             {
                 var world=f.planet;
                 bool sliced=landSurvey!=null || windPlan is PlacementCursor;
-                if(name=="Silos" || name=="Silos2")
+                if(name=="Silos" || name=="Silos2" || name=="Silos3")
                 {
                     foreach(var silo in SiloSites()) yield return silo;
                     yield break;
@@ -1582,7 +1922,8 @@ namespace DspLayoutPlanner
                     var shift=new Vector3(Mathf.Cos(angle)*step,0,Mathf.Sin(angle)*step);
                     candidates=plots.Select(p=>world.aux.Snap(p+Maths.SphericalRotation(p,0)*shift,true));
                 }
-                candidates=candidates.Where(p=>bad.All(x=>(x-p).sqrMagnitude>64));
+                bool sliceScores=sliced && PlayerStock.SliceHome(f);
+                if(!sliceScores) candidates=candidates.Where(p=>bad.All(x=>(x-p).sqrMagnitude>64));
                 bool sky=LaunchSchedule.Any(b=>b.Key==name && b.East==2311);
                 bool depot=!sky && name=="Depot" && kits!=null;
                 bool bands=!sky && !depot && failures>0 && HasReader;
@@ -1603,7 +1944,7 @@ namespace DspLayoutPlanner
                             Log("supplemental band plots="+bandPlots.Count);
                         }
                     }
-                    candidates=candidates.Concat(bandPlots.Where(p=>bad.All(x=>(x-p).sqrMagnitude>64))).Distinct();
+                    candidates=candidates.Concat(sliceScores ? bandPlots : bandPlots.Where(p=>bad.All(x=>(x-p).sqrMagnitude>64))).Distinct();
                 }
                 // Preserve OrderBy's stable tie order while inserting a few
                 // scores at a time. Never publish an unfinished plot list.
@@ -1612,6 +1953,7 @@ namespace DspLayoutPlanner
                 foreach(var p in candidates)
                 {
                     if(sliced && n++%32==0) yield return Vector3.zero;
+                    if(sliceScores && !bad.All(x=>(x-p).sqrMagnitude>64)) continue;
                     float score=sky ? centers.Min(x=>(p-x).sqrMagnitude) :
                         depot ? (p-f.entityPool[kits.entityId].pos).sqrMagnitude :
                         centers.Sum(x=>(x-p).magnitude)-(bands && bandPlots.Contains(p) ? 12*centers.Length : 0);
@@ -1661,6 +2003,10 @@ namespace DspLayoutPlanner
                     { arm.item=sorter.item; arm.desc=sorter.desc; arm.filterId=1114; }
                     return true;
                 }
+                // A single lab stack only has the positive titanium-crystal
+                // lane. Keep both assemblers on that face for reduced rows.
+                if(a==26 && b==27 && chain && cb<=LabStack.HeightLimit(LDB.items.Select(2901).prefabDesc,GameMain.history))
+                    single=true;
                 if(a==81 && b==81) return r.Generate(a,ca+cb,0,0,false,true);
                 if(a==b && ChemicalCoat(a)) return r.Generate(a,ca+cb,0,0,false,single);
                 return r.Generate(a,ca,b,cb,chain,single);
@@ -1673,6 +2019,7 @@ namespace DspLayoutPlanner
                 var pos=world.aux.Snap(Vector3.forward*world.realRadius,true);
                 foreach(var b in Schedule.Concat(LaunchSchedule.Concat(LaunchCopies).Where(x=>!PadRecipe(x.East))).Concat(new[]{new Block("Fusion",0,8)}).Where(x=>x.Supply==null))
                 {
+                    if(b.Key=="Component3" && !PlayerStock.Grown(f)) continue;
                     var r=new LayoutPlanner.StationRow(world,pos,TowerFor(b.Key),0,true);
                     int a=b.East;
                     if(a<0)
@@ -1698,7 +2045,7 @@ namespace DspLayoutPlanner
                     bool fits=r.Generate(59,7,65,5,false,false);
                     var layout=r.Layout.ToArray();
                     fits=fits && layout.All(p=>p.desc.isBelt || p.desc.isInserter || SurfaceGround.FacilityFits(world,p.desc,p.lpos,p.lrot)) &&
-                        ConstructionClearance.Fits(world.factory,layout);
+                        LandingGround.Fits(world.factory,layout);
                     var kept=fits ? layout.Where(p=>p!=r.Tower).ToArray() : null;
                     if(fits)
                     {
@@ -1735,14 +2082,14 @@ namespace DspLayoutPlanner
                 {
                     int n=(lo+hi)/2;
                     yield return 1;
-                    if(ConstructionClearance.Fits(f,group.Take(n).ToArray())) lo=n; else hi=n;
+                    if(LandingGround.Fits(f,group.Take(n).ToArray())) lo=n; else hi=n;
                 }
                 var part=group[hi-1];
                 BuildPreview prior=null;
                 foreach(var p in group.Take(hi-1).OrderBy(p=>(p.lpos-part.lpos).sqrMagnitude))
                 {
                     yield return 1;
-                    if(!ConstructionClearance.Fits(f,new[]{p,part})) { prior=p; break; }
+                    if(!LandingGround.Fits(f,new[]{p,part})) { prior=p; break; }
                 }
                 Log(name+" facility clash "+part.item.ID+" at="+part.lpos+" with="+
                     (prior==null ? "layout" : prior.item.ID+" at="+prior.lpos));
@@ -1756,6 +2103,7 @@ namespace DspLayoutPlanner
                 private readonly Action finish;
                 private readonly long began=GameMain.gameTick;
                 private int work;
+                internal int Steps { get { return work; } }
                 private readonly Func<bool> validNeed;
                 internal Func<bool> ValidKit;
                 internal int? PriorAdvances;
@@ -1807,8 +2155,10 @@ namespace DspLayoutPlanner
                         if(need) { owner.pricing=new StockQuote(); owner.choosing=grown; }
                         for(int n=0;n<limit;n++)
                         {
+                            long costAt=PlanCost.Start();
                             long partAt=System.Diagnostics.Stopwatch.GetTimestamp();
                             bool more=steps.MoveNext();
+                            PlanCost.End("placement",costAt);
                             owner.TraceDetail(need ? "plan.walk.next" : ValidKit!=null ? "kit.workshop.next" :
                                 padWorld!=null ? "search.gunPad.next" : "search.next",partAt);
                             if(!more)
@@ -1846,7 +2196,7 @@ namespace DspLayoutPlanner
                             }
                             work++;
                             if(steps.Current==0 || timedSearch && System.Diagnostics.Stopwatch.GetTimestamp()-start>=allowance ||
-                                grown && System.Diagnostics.Stopwatch.GetTimestamp()-start>=System.Diagnostics.Stopwatch.Frequency/250) break;
+                                !timedSearch && System.Diagnostics.Stopwatch.GetTimestamp()-start>=System.Diagnostics.Stopwatch.Frequency/250) break;
                         }
                         if(grown && SearchBudget.HasFrames)
                         {
@@ -1992,6 +2342,10 @@ namespace DspLayoutPlanner
             }
             private bool Row(string key,int a,int ca,int b=0,int cb=0,bool chain=false)
             {
+                // A factory the player asked for is wanted for its own sake.
+                if(!wishOrder && Balancing && LaunchWanted && (finishingRockets && (a==83 || a==81 || a==80 || key=="LaunchTubes" || key=="Silos3") ||
+                    key=="Component3" && !ThirdComponentDue() || key=="Silos3" && !ThirdPairDue()))
+                { name=null; return false; }
                 if(HeldRow(key) || key=="Rod" && RodStocked())
                 { name=null; return false; }
                 if(key=="Crack" && PlayerStock.Grown(f))
@@ -2020,7 +2374,8 @@ namespace DspLayoutPlanner
                 }
                 // The ingots of the player come out of a heap that ends. A row for landed ore keeps its size.
                 bool landed=(a==59 || a==65) && PlayerStock.Grown(f) && key.StartsWith("Smelt",StringComparison.Ordinal);
-                if(PlayerStock.Active(f) && a>0 && !landed && !PadRecipe(a) && (b==0 || chain || a==b))
+                bool requested=wishOrder && (WishRow(key) || landed || key=="Import2" || key=="Import3");
+                if(!requested && PlayerStock.Active(f) && a>0 && !landed && !PadRecipe(a) && (b==0 || chain || a==b))
                 {
                     var recipe=LDB.recipes.Select(chain ? b : a);
                     if(recipe!=null && recipe.Results!=null && recipe.Results.Length==1)
@@ -2053,7 +2408,7 @@ namespace DspLayoutPlanner
                         }
                     }
                 }
-                if(a>0 && !PadRecipe(a) && Balancing && !ColdStart(key,powerMain) && !RowReady(new Block(key,a,ca,b,cb,chain)))
+                if(!requested && a>0 && !PadRecipe(a) && Balancing && !ColdStart(key,powerMain) && !RowReady(new Block(key,a,ca,b,cb,chain)))
                 {
                     if(BalanceNote("refused/"+key,"inputs")) Log("row refused key="+key+" cause=inputs");
                     name=null; return false;
@@ -2102,16 +2457,25 @@ namespace DspLayoutPlanner
                 internal bool Single;
                 internal string Label { get { return Left+"+"+Right+(Single ? "s" : "d"); } }
             }
+            private bool SingleBuyer(int a,int ca,int b,int cb)
+            {
+                var producer=LDB.recipes.Select(a);
+                var buyer=LDB.recipes.Select(b);
+                if(producer==null || buyer==null || cb<=0) return false;
+                int height=LabStack.HeightLimit(LDB.items.Select(2901).prefabDesc,GameMain.history);
+                return cb<=(buyer.Type==ERecipeType.Research ? height : 1) &&
+                    ca>(producer.Type==ERecipeType.Research ? height : 1);
+            }
             private List<RowShape> Shapes(string key,int a,int ca,int b,int cb,bool chain,Land memory)
             {
-                bool single=failures%3==1 || key=="Drones" || key=="Yellow";
+                bool single=Misses(key)%3==1 || key=="Drones" || key=="Yellow";
                 var result=new List<RowShape>();
                 int total=ca+cb;
                 int minimum=key=="Fusion" || key=="Heat" || key=="Heat2" ? 4 : 2;
                 if(memory==null || total<minimum || PadRecipe(a) ||
                     a!=0 && LDB.recipes.Select(a)==null || b>0 && LDB.recipes.Select(b)==null)
                 {
-                    result.Add(new RowShape { Left=ca,Right=cb,Single=single });
+                    result.Add(new RowShape { Left=ca,Right=cb,Single=single || chain && SingleBuyer(a,ca,b,cb) });
                     return result;
                 }
                 bool saved=memory!=null && memory.Until>GameMain.gameTick && memory.East==a && memory.West==b;
@@ -2125,7 +2489,7 @@ namespace DspLayoutPlanner
                     int left=cb==0 ? n : Math.Max(1,Math.Min(n-1,(ca*n+total/2)/total));
                     bool side=fixedSide && !generator;
                     // Uneven faces of a cut cascade leave one lane without a buyer.
-                    if(chain && !side && n<total && (left%2!=0 || (n-left)%2!=0))
+                    if(chain && (SingleBuyer(a,left,b,n-left) || !side && n<total && (left%2!=0 || (n-left)%2!=0)))
                     { result.Add(new RowShape { Left=left,Right=n-left,Single=true }); continue; }
                     result.Add(new RowShape { Left=left,Right=n-left,Single=side });
                     if(!fixedSide || key=="Fusion")
@@ -2194,7 +2558,9 @@ namespace DspLayoutPlanner
                 var power=QuotedGrid();
                 int main=power.BlockGrid();
                 TraceDetail("search.grid",gridAt);
+                bool slice=PlayerStock.SliceHome(f);
                 int generated=0,fit=0,dry=0,clear=0;
+                bool fogSkipped=false;
                 int water=0,occupied=0,plants=0,beltHits=0,siteHits=0,ownHits=0,muzzle=0;
                 var clearance=MuzzleClearance.For(f);
                 var original=f.entityPool[hub.entityId].pos;
@@ -2211,7 +2577,7 @@ namespace DspLayoutPlanner
                     var recipe=a>0 ? LDB.recipes.Select(chain ? b : a) : null;
                     memory.Product=recipe!=null && recipe.Results!=null ? recipe.Results.FirstOrDefault() : 0;
                 }
-                var shapes=Shapes(key,a,ca,b,cb,chain,memory);
+                var shapes=Shapes(key,a,ca,b,cb,chain,memory ?? (ShortPower(key) ? new Land() : null));
                 var open=new List<Vector3>();
                 var places=(key=="Import" && hub.storage.Any(s=>s.itemId==1003) && hub.storage.Any(s=>s.itemId==1004) ? new[]{original} : new Vector3[0]).Concat(SpacedRows(key));
                 if(a==2311)
@@ -2221,6 +2587,7 @@ namespace DspLayoutPlanner
                     {
                         yield return 1;
                         if(point==Vector3.zero) continue;
+                        if(EnemyGround.Skip(f,point,"gun pad")) { fogSkipped=true; continue; }
                         ranked.Add(point);
                         if(ranked.Count==(key=="Import" ? 2501 : 2500)) break;
                     }
@@ -2248,6 +2615,7 @@ namespace DspLayoutPlanner
                     if(pos==Vector3.zero || losses.Count>0 && losses.Any(x=>(x.Get("at").Point()-pos).sqrMagnitude<=
                         (x.S[0]==key && x.Get("radius")!=null && x.Get("radius").D.Length>0 ? x.Get("radius").D[0] :
                             key=="Landing" && x.S[0]==key && power.PlannedWindOnly ? 900 : 64))) continue;
+                    if(EnemyGround.Skip(f,pos,"row")) { fogSkipped=true; continue; }
                     if(remaining--==0) break;
                     int beforeMuzzle=clearance.Refusals;
                     try
@@ -2259,13 +2627,17 @@ namespace DspLayoutPlanner
                     if(++clear>(infill ? 420 : pass==0 ? 1050 : open.Count) || fit>=25) break;
                     if((pass==0 || infill) && shapes.Count>1) open.Add(pos);
                     bool oneSide=shape.Single;
+                    if(slice && a!=2311) yield return 1;
                     if(a==2311)
                     {
                         yield return 1;
                         foreach(int step in r.GunPadSteps(least>0 ? ca : shape.Left,least>0 ? least : shape.Left,
                             least==0 && oneSide,null)) yield return step;
                     }
-                    if(!(a==2311 ? r.PadReady : Generate(r,key,a,shape.Left,other,shape.Right,chain,oneSide)))
+                    long rowAt=System.Diagnostics.Stopwatch.GetTimestamp();
+                    bool ready=a==2311 ? r.PadReady : Generate(r,key,a,shape.Left,other,shape.Right,chain,oneSide);
+                    TraceDetail("search.row.generate",rowAt);
+                    if(!ready)
                     {
                         string why=r.Diagnostic;
                         if(thrifty && feeds.Contains(1303) && feeds.Contains(1123))
@@ -2273,12 +2645,15 @@ namespace DspLayoutPlanner
                             r=new LayoutPlanner.StationRow(world,pos,onHub ? Stellar : TowerItem,onHub ? hub.entityId : 0);
                             if(a==2311)
                                 foreach(int step in r.GunPadSteps(shape.Left,shape.Left,oneSide,null)) yield return step;
+                            if(slice && a!=2311) yield return 1;
+                            rowAt=System.Diagnostics.Stopwatch.GetTimestamp();
                             if(a==2311 ? r.PadReady : Generate(r,key,a,shape.Left,other,shape.Right,chain,oneSide)) why=null;
+                            TraceDetail("search.row.generate",rowAt);
                         }
                         if(why!=null) { if(clear<=2) Log("geometry "+why); continue; }
                     }
                     generated++;
-                    if(a==2311) yield return 1;
+                    if(a==2311 || slice) yield return 1;
                     beforeMuzzle=clearance.Refusals;
                     var layout=r.Layout.ToArray();
                     if(!MuzzleClearance.Layout(f,layout) || HitsPlot(key,layout) || !onHub && HitsWell(layout)) continue;
@@ -2286,42 +2661,46 @@ namespace DspLayoutPlanner
                     foreach(var p in layout)
                     {
                         if(p.desc.isBelt || p.desc.isInserter || LabStack.IsUpper(p)) continue;
-                        if(a==2311) yield return 1;
+                        if(a==2311 || slice) yield return 1;
                         if(!SurfaceGround.FacilityFits(world,p.desc,p.lpos,p.lrot)) { blocked=p; break; }
                     }
                     if(blocked!=null)
                     {
                         if(!SurfaceGround.SupportsFacility(world,blocked.desc,blocked.lpos,blocked.lrot)) water++;
-                        else if(!ConstructionClearance.FacilityFits(f,blocked.desc,blocked.lpos,blocked.lrot)) occupied++;
+                        else if(!LandingGround.FacilityFits(f,blocked.desc,blocked.lpos,blocked.lrot)) { occupied++; LegacyCleanup.WantedGround(f,blocked.lpos); }
                         else plants++;
                         continue;
                     }
                     dry++;
-                    if(a==2311) yield return 1;
-                    if(!ConstructionClearance.Fits(f,layout))
+                    if(a==2311 || slice) yield return 1;
+                    rowAt=System.Diagnostics.Stopwatch.GetTimestamp();
+                    bool clearRow=LandingGround.Fits(f,layout);
+                    TraceDetail("search.row.clearance",rowAt);
+                    if(!clearRow)
                     {
                         BuildPreview hit=null;
                         foreach(var p in layout)
                         {
                             if(p.desc.isInserter) continue;
-                            if(a==2311) yield return 1;
-                            if(!ConstructionClearance.Fits(f,new[]{p})) { hit=p; break; }
+                            if(a==2311 || slice) yield return 1;
+                            if(!LandingGround.Fits(f,new[]{p})) { hit=p; break; }
                         }
+                        if(hit!=null) LegacyCleanup.WantedGround(f,hit.lpos);
                         if(hit==null) ownHits++; else if(hit.desc.isBelt) beltHits++; else siteHits++;
                         if(dry==1)
                         {
                             var baseParts=layout.Where(p=>!p.desc.isInserter).ToList();
-                            if(a==2311) yield return 1;
-                            if(!ConstructionClearance.Fits(f,baseParts.ToArray()))
+                            if(a==2311 || slice) yield return 1;
+                            if(!LandingGround.Fits(f,baseParts.ToArray()))
                             {
-                                if(a!=2311) Clash(baseParts,hit);
+                                if(a!=2311 && !slice) Clash(baseParts,hit);
                                 else foreach(int step in ClashSteps(baseParts,hit)) yield return step;
                             }
                             else foreach(var arm in layout.Where(p=>p.desc.isInserter))
                             {
-                                if(a==2311) yield return 1;
+                                if(a==2311 || slice) yield return 1;
                                 baseParts.Add(arm);
-                                if(ConstructionClearance.Fits(f,baseParts.ToArray())) continue;
+                                if(LandingGround.Fits(f,baseParts.ToArray())) continue;
                                 int span;
                                 Log(name+" arm clash item="+arm.filterId+" at="+arm.inputFromSlot+"/"+arm.outputToSlot+
                                     " span="+arm.parameters[0]+" geometry="+SorterPlacement.Geometry(f,arm,out span));
@@ -2330,9 +2709,12 @@ namespace DspLayoutPlanner
                         }
                         continue;
                     }
-                    if(a==2311) yield return 1;
-                    if(!StationPlacement.TryApproach(world,actor.position,pos,r.Tower.desc,out stand)) continue;
-                    if(a==2311) yield return 1;
+                    if(a==2311 || slice) yield return 1;
+                    rowAt=System.Diagnostics.Stopwatch.GetTimestamp();
+                    bool approach=StationPlacement.TryApproach(world,actor.position,pos,r.Tower.desc,out stand);
+                    TraceDetail("search.row.approach",rowAt);
+                    if(!approach) continue;
+                    if(a==2311 || slice) yield return 1;
                     if(a==2311)
                     {
                         long reachAt=System.Diagnostics.Stopwatch.GetTimestamp();
@@ -2344,12 +2726,17 @@ namespace DspLayoutPlanner
                     {
                         if(!r.HydrogenTanks()) continue;
                         layout=r.Layout.ToArray();
-                        if(!ConstructionClearance.Fits(f,layout)) continue;
+                        if(!LandingGround.Fits(f,layout)) continue;
                     }
+                    if(EnemyGround.Active && (CompanionConstruction.Unsafe(f,layout) || CompanionConstruction.Unsafe(f,stand))) { fogSkipped=true; continue; }
                     fit++;
                     bestFit=Math.Max(bestFit,layout.Count(p=>p.recipeId>0 || p.desc.isPowerGen));
-                    long work;
+                    long work=0;
                     long required=PadReserve(key)+(onHub ? 0L : ImportStationPower.MinimumCharge(r.Tower.desc))+layout.Where(p=>p.desc.isPowerConsumer && !p.desc.isStation).Sum(p=>(long)p.desc.workEnergyPerTick);
+                    BuildPreview[] poles=null;
+                    // One new quote at this site if a grid changed between slices.
+                    for(int attempt=0;attempt<2;attempt++)
+                    {
                     long spare=power.BlockReserve(main);
                     if(fit==1) Log("grid="+main+" marginMW="+spare*.00006+" needMW="+required*.00006);
                     bool generator=GeneratorRow(key) || ColdStart(key,main) || FuelChain(main);
@@ -2363,21 +2750,56 @@ namespace DspLayoutPlanner
                         QueryWind(power,main,layout,pos,"wind sites",false);
                         yield break;
                     }
-                    if(a==2311) yield return 1;
-                    long polesAt=System.Diagnostics.Stopwatch.GetTimestamp();
-                    var poles=power.BlockPoles(layout,pos,stand,actor.mecha.buildArea-2,main,out work);
-                    TraceDetail("search.poles",polesAt);
-                    if(generator && poles==null && spare<work)
-                        poles=power.Link(main,layout,pos,stand,actor.mecha.buildArea-2);
+                    // The second look runs in one go. A person who places power nodes
+                    // without a break must not cost the search a fitting site.
+                    if((a==2311 || slice) && attempt==0) yield return 1;
+                    if(slice && !PadLive(world)) throw new ProductionSiteUnavailable("pole world changed");
+                    if(!slice || attempt!=0)
+                    {
+                        long polesAt=System.Diagnostics.Stopwatch.GetTimestamp();
+                        poles=power.BlockPoles(layout,pos,stand,actor.mecha.buildArea-2,main,out work);
+                        TraceDetail("search.poles",polesAt);
+                        if(generator && poles==null && spare<work)
+                            poles=power.Link(main,layout,pos,stand,actor.mecha.buildArea-2);
+                        if(poles!=null && a==2311 && !slice) yield return 1;
+                        break;
+                    }
+                    var quote=new SurfacePower.PoleQuote();
+                    int slices=0;
+                    var route=power.PoleSteps(layout,null,pos,stand,actor.mecha.buildArea-2,main,quote,generator);
+                    foreach(int step in TraceSearch("search.poles",route))
+                    {
+                        slices++;
+                        yield return step;
+                        if(!PadLive(world)) throw new ProductionSiteUnavailable("pole world changed");
+                    }
+                    poles=quote.Parts; work=quote.Work;
+                    if(fit==1) Log("pole slices="+slices+" grid="+main+" parts="+layout.Length);
+                    yield return 1;
+                    if(!PadLive(world)) throw new ProductionSiteUnavailable("pole world changed");
+                    gridAt=System.Diagnostics.Stopwatch.GetTimestamp();
+                    bool same=power.SamePoleGrid(main);
+                    TraceDetail("search.grid.verify",gridAt);
+                    if(same) break;
+                    Log("pole grid changed="+main+" retry="+(attempt==0));
+                    yield return 1;
+                    if(!PadLive(world)) throw new ProductionSiteUnavailable("pole world changed");
+                    power=QuotedGrid(); main=power.BlockGrid();
+                    slice=PlayerStock.SliceHome(f);
+                    }
                     if(poles==null) continue;
-                    if(a==2311) yield return 1;
                     beforeMuzzle=clearance.Refusals;
-                    if(HitsPlot(key,poles)) continue;
+                    if(HitsPlot(key,poles) || slice && HitsPlot(key,layout)) continue;
                     var complete=poles.Concat(layout).ToArray();
-                    if(!MuzzleClearance.Layout(f,complete) || !ConstructionClearance.Fits(f,complete)) continue;
+                    if(EnemyGround.Active && CompanionConstruction.Unsafe(f,complete)) { fit--; fogSkipped=true; continue; }
+                    long completeAt=System.Diagnostics.Stopwatch.GetTimestamp();
+                    bool fits=MuzzleClearance.Layout(f,complete) && LandingGround.Fits(f,complete);
+                    TraceDetail("search.complete",completeAt);
+                    if(!fits) continue;
                     if(a==2311) Log(r.PadShape());
                     row=r; parts=complete;
                     items=onHub ? r.Products.Keys.ToArray() : r.Inputs.Keys.Union(r.Products.Keys).ToArray();
+                    if(chain) shape.Single=r.OneFace;
                     LandFit(key,memory,a,b,shape,pos);
                     Log(key+" candidate="+clear+"/"+generated+"/"+dry+"/"+fit+" count="+layout.Length+" power="+work+
                         " lost water="+water+" occupied="+occupied+" plants="+plants+" belts="+beltHits+" parts="+siteHits+" own="+ownHits+" muzzle="+muzzle);
@@ -2394,7 +2816,8 @@ namespace DspLayoutPlanner
                     " lost water="+water+" occupied="+occupied+" plants="+plants+" belts="+beltHits+" parts="+siteHits+" own="+ownHits+" muzzle="+muzzle;
                 lost+=" shapes="+string.Join(",",shapes.Select(s=>s.Label))+" bestFit="+bestFit;
                 if(memory!=null && bestFit>0) { memory.Misses=0; memory.Retry=0; lost="row link "+lost; }
-                if(main>0 && (a==2311 || feeds.Contains(6005) && !PadRecipe(a) || key=="Recycle" || ImportScale.IsRow(key) || key=="Crack" ||
+                if(EnemyGround.Active && fogSkipped && CompanionConstruction.Zone(f)) lost=EnemyGround.Refusal;
+                if(main>0 && (a==2311 || (feeds.Contains(6005) || fusionRows.Count>0) && !PadRecipe(a) || key=="Recycle" || ImportScale.IsRow(key) || key=="Crack" ||
                     key=="RefineMore" || key=="Plastic" || key=="Plastic2" || key=="Circuit" || key=="Steel"))
                 {
                     onHub=false; recovered=null;
@@ -2416,6 +2839,25 @@ namespace DspLayoutPlanner
                     key=="Fusion" ? "핵융합 발전" : key=="Heat" || key=="Heat2" ? "화력 발전" :
                     CompanionActivity.ItemName(v.Product) ?? "생산 설비";
                 return kind+" "+v.Requested+"대 줄";
+            }
+            // A young home keeps no land memory. Once its full power row found
+            // no site, a shorter row is better than waiting without power.
+            private bool ShortPower(string key)
+            {
+                return Misses(key)>0 && (key=="Fusion" || key=="Heat" || key=="Heat2") && !PlayerStock.Grown(f);
+            }
+            private PlanetData DiamondPlanet(Dictionary<int,long> retry)
+            {
+                var home=f.planet;
+                // Use surveyed factories only. Actual ground and fog clearance
+                // are checked on the selected planet before departure.
+                return home.star.planets.Where(p=>p!=null && p!=home && p.factory!=null && p.type!=EPlanetType.Gas &&
+                    p.windStrength>=.5f && RemoteTerrain.Idle(p) && !CompanionConstruction.Recent(p.factory) &&
+                    (!retry.ContainsKey(p.id) || GameMain.gameTick>=retry[p.id]) &&
+                    (!EnemyGround.Active || EnemyGround.Bases(p.factory)==0))
+                    .OrderByDescending(p=>p.landPercent+p.windStrength+
+                        (p.veinGroups!=null && p.veinGroups.Any(g=>g.type==EVeinType.Coal && g.amount>0) ? .1 : 0)-
+                        (p.uPosition-home.uPosition).magnitude/400000d).FirstOrDefault();
             }
             private long LandFailure(string key,long retry)
             {
@@ -2522,6 +2964,22 @@ namespace DspLayoutPlanner
                 SiteRecovery view=null;
                 foreach(int step in RecoveryView(main,v=>view=v)) yield return step;
                 var sites=new List<Vector3>();
+                // Room surveys reject occupied plots. After ordinary sites
+                // fail, also try the exact ground of paid, removable wind.
+                if(fusionRows.Count>0 && !PlayerStock.SharedHome(f) && !PadRecipe(a) && FuelMinutes()>=8)
+                {
+                    int checkedWind=0;
+                    foreach(int id in view.Possible)
+                    {
+                        if(++checkedWind%32==0) yield return 1;
+                        if(id<=0 || id>=f.entityCursor || f.entityPool[id].id!=id || f.entityPool[id].protoId!=2203) continue;
+                        var at=f.entityPool[id].pos;
+                        if(NaturalPower.Water(world,at)) continue;
+                        sites.Add(at);
+                        if(sites.Count>=256) break;
+                    }
+                    Log(key+" wind recovery candidates="+sites.Count);
+                }
                 foreach(var point in SpacedRows(key))
                 {
                     if(point==Vector3.zero) { yield return 1; continue; }
@@ -2533,17 +2991,21 @@ namespace DspLayoutPlanner
                 // when the ordinary search remembered a smaller footprint.
                 Land memory=null;
                 if(PlayerStock.Grown(f) && ca+cb>0 && !PadRecipe(a)) land.TryGetValue(key,out memory);
+                if(memory==null && ShortPower(key)) memory=new Land();
                 var choices=memory!=null ? Shapes(key,a,ca,b,cb,chain,new Land()) :
-                    new List<RowShape> { key=="Recycle" && failures>0 ? new RowShape { Left=Math.Min(2,ca) } :
-                        new RowShape { Left=ca,Right=cb,Single=failures%3==1 || key=="Drones" || key=="Yellow" } };
+                    new List<RowShape> { key=="Recycle" && Misses(key)>0 ? new RowShape { Left=Math.Min(2,ca) } :
+                        new RowShape { Left=ca,Right=cb,Single=Misses(key)%3==1 || key=="Drones" || key=="Yellow" ||
+                             chain && SingleBuyer(a,ca,b,cb) } };
                 var open=new List<Vector3>();
                 int best=0;
                 foreach(var shape in choices)
                 {
                 int tested=0,clear=0,checkedSites=0;
+                int generated=0,ground=0,facilitiesFit=0,quotedSites=0;
                 foreach(var pos in shape==choices[0] ? sites : open)
                 {
                     if(a==2311 || ++checkedSites%8==0) yield return 1;
+                    if(EnemyGround.Skip(f,pos,"recovery row")) continue;
                     var r=new LayoutPlanner.StationRow(world,pos,TowerItem,0) {
                         Basic=basic || !feeds.Contains(1303) || !feeds.Contains(1123) };
                     if(!StationPlacement.Spaced(world,r.Tower.desc,pos,r.Tower.lrot) ||
@@ -2553,14 +3015,16 @@ namespace DspLayoutPlanner
                     yield return 1;
                     if(a==2311)
                     {
-                        foreach(int step in r.GunPadSteps(ca,3,failures%3==1,view)) yield return step;
+                        foreach(int step in r.GunPadSteps(ca,3,Misses(key)%3==1,view)) yield return step;
                         if(!r.PadReady) continue;
                         yield return 1;
                     }
                     else if(!Generate(r,key,a,shape.Left,shape.Right==0 ? 0 : b,shape.Right,chain,shape.Single)) continue;
                     if(key=="RefineMore" && !r.HydrogenTanks()) continue;
                     var layout=r.Layout.ToArray();
+                    generated++;
                     if(HitsPlot(key,layout) || HitsWell(layout) || !view.Fits(layout)) continue;
+                    ground++;
                     bool blocked=false;
                     int facilities=0;
                     foreach(var p in layout)
@@ -2570,17 +3034,19 @@ namespace DspLayoutPlanner
                         if(!view.Facility(p.desc,p.lpos,p.lrot)) { blocked=true; break; }
                     }
                     if(blocked) continue;
+                    facilitiesFit++;
                     if(a==2311) yield return 1;
                     Vector3 approach;
                     if(!StationPlacement.TryApproach(world,actor.position,pos,r.Tower.desc,out approach)) continue;
                     if(a==2311) yield return 1;
                     if(a==2311 && !PadReach(layout,approach)) continue;
+                    if(EnemyGround.Active && (CompanionConstruction.Unsafe(f,layout) || CompanionConstruction.Unsafe(f,approach))) continue;
                     clear++;
                     best=Math.Max(best,layout.Count(p=>p.recipeId>0 || p.desc.isPowerGen));
                     yield return 0;
                     int[] ids=null;
                     BuildPreview[] plan=null;
-                    if(a==2311)
+                    if(a==2311 || fusionRows.Count>0)
                     {
                         if(!view.CurrentPad(main,null,null)) continue;
                         foreach(int step in view.QuoteSteps(layout,approach,actor.mecha.buildArea-2,
@@ -2591,9 +3057,30 @@ namespace DspLayoutPlanner
                         }
                         if(plan==null || !view.CurrentPad(main,plan,ids)) continue;
                     }
-                    else plan=view.Quote(layout,approach,actor.mecha.buildArea-2,out ids);
-                    if(plan==null || HitsPlot(key,plan) || recovered!=null && ids.Length>=recovered.Ids.Length ||
+                    else
+                    {
+                        long began=System.Diagnostics.Stopwatch.GetTimestamp();
+                        foreach(int step in view.QuoteSteps(layout,approach,actor.mecha.buildArea-2,
+                            (quoted,remove)=>{ plan=quoted; ids=remove; }))
+                        {
+                            if(System.Diagnostics.Stopwatch.GetTimestamp()-began<System.Diagnostics.Stopwatch.Frequency/500) continue;
+                            yield return 0;
+                            if(!view.CurrentPad(main,null,null)) break;
+                            began=System.Diagnostics.Stopwatch.GetTimestamp();
+                        }
+                        if(plan==null || !view.CurrentPad(main,plan,ids)) continue;
+                    }
+                    if(plan==null || EnemyGround.Active && CompanionConstruction.Unsafe(f,plan)) continue;
+                    quotedSites++;
+                    if(HitsPlot(key,plan) || recovered!=null && ids.Length>=recovered.Ids.Length ||
                         !MuzzleClearance.Layout(f,plan,new HashSet<int>(ids))) continue;
+                    if(ids.Any(i=>f.entityPool[i].protoId==2203))
+                    {
+                        yield return 1;
+                        if(!view.CurrentPad(main,plan,ids)) continue;
+                        bool unstable;
+                        if(!ClearingPower(view,ids,QuotedGrid(),key,ClearingWork(key,plan),false,out unstable)) continue;
+                    }
                     recovered=new RowChoice {Row=r,Parts=plan,Stand=approach,View=view,Ids=ids};
                     if(ids.Length==1 || clear>=6) break;
                 }
@@ -2605,9 +3092,11 @@ namespace DspLayoutPlanner
                     else Log(recovered.Row.PadShape());
                 }
                 Log(name+" reclaim rows="+tested+"/"+clear+" removals="+(recovered==null ? 0 : recovered.Ids.Length)+
-                    " shape="+shape.Label);
+                    " shape="+shape.Label+" passed layout/ground/facility/approach/quote="+
+                    generated+"/"+ground+"/"+facilitiesFit+"/"+clear+"/"+quotedSites);
                 if(recovered!=null)
                 {
+                    if(chain) shape.Single=recovered.Row.OneFace;
                     LandFit(key,memory,a,b,shape,recovered.Row.Tower.lpos);
                     yield break;
                 }
@@ -2713,6 +3202,9 @@ namespace DspLayoutPlanner
             internal void PartGone(PlanetFactory at,int id)
             {
                 if(at!=f || id<=0) return;
+                if(EnemyGround.Active && fogJobs!=null)
+                    try { foreach(var pause in fogJobs) ForgetFogPart(pause,id); }
+                    catch(Exception ex) { CampaignSave.Warn("fog part",ex); }
                 foreach(var r in removals)
                 {
                     int k=Array.IndexOf(r.I,id,1);
@@ -2735,6 +3227,12 @@ namespace DspLayoutPlanner
                 }
                 laneIds.Remove(id);
                 if(!marks.Remove(id)) return;
+                if(fallen.Count>0) foreach(var entry in fallen)
+                {
+                    var parts=entry.Get("parts").I;
+                    int atPart=Array.IndexOf(parts,id);
+                    if(atPart>=0) parts[atPart]=0;
+                }
                 // Mark before a same-tick allocation can reuse this id.
                 BlockRecord line;
                 if(partLines.TryGetValue(id,out line))
@@ -2744,7 +3242,8 @@ namespace DspLayoutPlanner
                     if(i>=0) plan.I[i]=-id-1;
                     List<int> ids;
                     if(hardware.TryGetValue(line.I[0],out ids)) ids.RemoveAll(x=>x==id);
-                    urgent.Add(line);
+                    if(lines.Contains(line)) urgent.Add(line);
+                    else partLines.Remove(id);
                 }
                 else if(signedLayout!=null && dock!=null)
                 {
@@ -2814,6 +3313,7 @@ namespace DspLayoutPlanner
                         linkedAt[id]=GameMain.gameTick;
                         OpenSource(id,export ? "tap" : "pad");
                     }
+                if(!Repairing) ReleaseParts(name,"built");
                 if(name!=null && refusedKit.Remove(name)) Log("bag kit cleared row="+name);
                 smallJobs.Clear(); lastPaid=GameMain.gameTick;
                 if(!export) { lastRow=GameMain.gameTick; marginAt=0; powerWait.Remove(name); powerNeed.Remove(name); }
@@ -3035,6 +3535,7 @@ namespace DspLayoutPlanner
                 foreach(var h in fusionRows) r.Add("fusion",Id(h));
                 if(fusionEntities!=null) r.Add("plants",fusionEntities);
                 foreach(var p in postponed) { var a=r.Add("delay"); a.S=new[]{p.Key}; a.T=new[]{p.Value}; }
+                foreach(var p in fleetPartTries) r.Add("fleetPartTries",p.Value).S=new[]{p.Key};
                 foreach(var p in kitNeeds) { r.Counts("kit",p.Value); r.Children.Last().S=new[]{p.Key}; }
                 foreach(var p in kitHistory) { r.Counts("history",p.Value); r.Children.Last().T=new[]{p.Key}; }
                 if(job!=null && quoted==job) r.Add("quoted");
@@ -3182,6 +3683,9 @@ namespace DspLayoutPlanner
                 }
                 failedSurveys.UnionWith(r.Get("surveys").S);
                 foreach(var a in r.All("delay")) postponed[a.S[0]]=a.T[0];
+                foreach(var a in r.All("fleetPartTries"))
+                    if(a.S.Length==1 && FleetKit(a.S[0]) && a.I.Length==1 && a.I[0]>0)
+                        fleetPartTries[a.S[0]]=Math.Min(2,a.I[0]);
                 foreach(var a in r.All("kit")) a.Restore(kitNeeds[a.S[0]]=new Dictionary<int,int>());
                 foreach(var a in r.All("history"))
                 {
@@ -3189,6 +3693,10 @@ namespace DspLayoutPlanner
                     kitHistory.Enqueue(new KeyValuePair<long,Dictionary<int,int>>(a.T[0],bill));
                     foreach(var p in bill) { int n; recent.TryGetValue(p.Key,out n); recent[p.Key]=n+p.Value; }
                 }
+                LoadTowerEconomy(r,null);
+            }
+            private void LoadTowerEconomy(BlockRecord r,List<int> returning)
+            {
                 foreach(var a in r.All("inlet"))
                 {
                     var h=Station(a.I[0]);
@@ -3222,13 +3730,13 @@ namespace DspLayoutPlanner
                 }
                 if(r.Get("plants")!=null) fusionEntities=r.Get("plants").I;
                 foreach(var a in r.All("retry")) if(Station(a.I[0])!=null) minerRetry[Station(a.I[0])]=a.T[0];
-                var accepted=new HashSet<int>(hardware.Values.SelectMany(x=>x));
+                var accepted=new HashSet<int>(returning==null ? hardware.Values.SelectMany(x=>x) : returning);
                 foreach(var a in r.All("miner"))
                 {
                     int id=a.I[0]; long stamp=FactoryStock.Generation(f,id);
                     if(accepted.Contains(id) && stamp>0) paidMiners.Add(new PaidMiner { Entity=id,Item=a.I[1],Generation=stamp,Rate=a.D[0] });
                 }
-                foreach(var g in paidMiners.GroupBy(m=>m.Item))
+                if(returning==null) foreach(var g in paidMiners.GroupBy(m=>m.Item))
                     if(!lines.Any(l=>l.Get("made").I.Contains(g.Key) && l.Get("layout")!=null &&
                         (l.Get("layout").T[0]>0 || l.Get("layout").I.Any(id=>id<-1 || id>0 && !accepted.Contains(id) && !byEntity.ContainsKey(id)))))
                         made[g.Key]=g.Sum(m=>m.Rate);
@@ -3285,6 +3793,7 @@ namespace DspLayoutPlanner
                     int crew;
                     crews.TryGetValue(h,out crew);
                     var station=r.Add("station",h.id,h.entityId,h.gid,crew);
+                    if(towers[h].Refill!=null) station.Children.Add(towers[h].Refill);
                     if(h!=hub && towers[h].Private.Count>0) station.Add("private",towers[h].Private.ToArray());
                     var proof=station.Add("proof",LiveParts(h));
                     if(h.id>0 && f.transport!=null && f.transport.stationPool!=null && h.id<f.transport.stationCursor &&
@@ -3295,6 +3804,18 @@ namespace DspLayoutPlanner
                     station.S=retryPads.Where(x=>x.Value==h).Select(x=>x.Key).ToArray();
                     station.Add("slots",h.storage.SelectMany(s=>new[]{s.itemId,s.max}).ToArray());
                     station.Point("position",f.entityPool[h.entityId].pos);
+                }
+                if(EnemyGround.Active)
+                {
+                    if(fallen.Count>0) r.Children.AddRange(fallen);
+                    if(fogJobs!=null) r.Children.AddRange(fogJobs);
+                    foreach(var line in lines)
+                    {
+                        var a=line.Get("layout");
+                        var loss=a==null ? null : a.Get("fogLoss");
+                        if(loss!=null && (loss.T.Length<2 || GameMain.gameTick-loss.T[loss.T.Length-1]>=216000))
+                            a.Children.Remove(loss);
+                    }
                 }
                 r.Children.AddRange(lines);
                 r.Children.AddRange(losses);
@@ -3310,10 +3831,14 @@ namespace DspLayoutPlanner
                 PlayerStock.SaveEnds(f,r);
                 r.Section("land",SaveLand);
                 r.Times("low",lowSince); r.Times("tapped",tapped); r.Times("wait",waiting);
+                r.Section("kit aid",SaveKitAid);
                 r.Section("economy",x=>SaveEconomy(x.Add("economy")));
                 r.Section("production",x=>SaveM54(x.Add("production")));
+                if(wish!=null) r.Section("wish",wish.Save);
+                r.Section("collection",SaveParts);
+                r.Section("rocketStage",SaveRocketStage);
                 r.Section("imports",x=>imports.SaveImports(x.Add("imports")));
-                if(Running && name!="Need" && name!="LandingSlot" && !(phase=="wind" && endPlans!=null && dock==null && job==null))
+                if(Running && collectFor==null && name!="Need" && name!="LandingSlot" && !(phase=="wind" && endPlans!=null && dock==null && job==null))
                     r.Section("work",SaveWork);
             }
             private void SaveWork(BlockRecord r)
@@ -3325,6 +3850,7 @@ namespace DspLayoutPlanner
                 if(repairing!=null) w.Add("repair",repairing.I[0],repairing.I[1]).Add("indices",repairIndices);
                 if(project!=null && phase!="wind") w.Add("powerProject").S=new[]{project};
                 w.S=new[]{name,phase}; w.T=new[]{start,resumeSetup,GameMain.gameTick,jobStamp,lastPaid}; w.Point("stand",stand);
+                if(EnemyGround.Active && fogPauses>0) w.Add("fogPauses",fogPauses);
                 w.Add("items",items ?? new int[0]); w.Add("crew",crewStops.Select(Id).ToArray());
                 if(taps!=null) foreach(var p in taps) w.Add("tap",p.Key,p.Value);
                 if(linkingEnd!=null) linkingEnd.Save(w.Add("endLink"));
@@ -3339,6 +3865,7 @@ namespace DspLayoutPlanner
                     catch(Exception ex) { CampaignSave.Warn("end path",ex); }
                 }
                 var layout=job==null ? null : job.SaveBlockJob(w.Add("job"));
+                if(ShoppingWish && job!=null) w.Section("wishLot",job.SaveWishLot);
                 if(job!=null && loggedRemoval) w.Add("kitRemovalLogged");
                 if(conversion!=null && conversion.PaidRail!=null) return;
                 if(parts==null || parts.Length==0 || phase=="export" || phase=="visit" ||
@@ -3395,6 +3922,8 @@ namespace DspLayoutPlanner
                 }
                 StationComponent first;
                 bool moved=!valid.TryGetValue(r.I[0],out first) || !p.owner.Owns(f.planet,first);
+                if(moved && EnemyGround.Active && r.All("fallenTower").Any(a=>ValidFall(a) && a.Get("hub")!=null))
+                { first=null; moved=false; }
                 if(moved && (first=p.ImportTower())==null) return null;
                 var b=new BlockWorks(p,first);
                 var earlyShips=r.Get("earlyShips");
@@ -3413,6 +3942,9 @@ namespace DspLayoutPlanner
                     b.RememberSettings(h);
                     if(s.Get("private")!=null) b.towers[h].Private.UnionWith(s.Get("private").I);
                     if(s.I[3]>0) b.crews.Add(h,s.I[3]);
+                    var refill=EnemyGround.Active ? s.Get("fogCrew") : null;
+                    if(refill!=null && refill.I.Length==4 && refill.T.Length==2 && refill.I[0]==h.id)
+                        b.towers[h].Refill=refill;
                     b.hardware[h.id]=s.Get("proof").I.Skip(1).Where(i=>!former.Contains(i) && FactoryStock.Generation(f,i)>0).ToList();
                     foreach(int id in b.hardware[h.id]) b.marks[id]=FactoryStock.Generation(f,id);
                     foreach(var key in s.S) if(!b.retryPads.ContainsKey(key)) b.retryPads.Add(key,h);
@@ -3589,6 +4121,14 @@ namespace DspLayoutPlanner
                         if(!lanes.ContainsKey(belts.I[i])) lanes.Add(belts.I[i],cargo[i]);
                 }
                 var accepted=new HashSet<int>(hardware.Values.SelectMany(x=>x));
+                if(EnemyGround.Active) foreach(var entry in r.All("fallenTower").Where(ValidFall).Take(32))
+                {
+                    fallen.Add(entry);
+                    var parts=entry.Get("parts");
+                    parts.I=parts.I.Where(i=>!former.Contains(i) && FactoryStock.Generation(f,i)>0 && accepted.Add(i)).ToArray();
+                    foreach(int id in parts.I) marks[id]=FactoryStock.Generation(f,id);
+                    foreach(var line in entry.All("line")) IndexLine(line);
+                }
                 foreach(var pair in lanes) if(accepted.Contains(pair.Key)) laneIds.Add(pair.Key,pair.Value);
                 foreach(var line in lines.Where(l=>l.Get("layout")==null))
                 {
@@ -3606,8 +4146,30 @@ namespace DspLayoutPlanner
                     tapped.Remove(missing.Get("tail").I[0]);
                     PlayerStock.Release(f,missing,true);
                 }
+                if(EnemyGround.Active && r.Get("fogJob")!=null)
+                    fogJobs=r.All("fogJob").Where(p=>p.T.Length>0 && p.T[0]-GameMain.gameTick<=32400 &&
+                        p.Get("work")!=null && p.Get("work").S.Length>=2).ToList();
+                if(EnemyGround.Active && fogJobs!=null) foreach(var pause in fogJobs)
+                {
+                    var tower=pause.Get("fogTower");
+                    if(tower!=null && tower.I.Length>0 && tower.T.Length>0 && tower.T[0]>0 && !former.Contains(tower.I[0]) &&
+                        FactoryStock.ValidProof(f,tower)) tower.T[0]=FactoryStock.Generation(f,tower.I[0]);
+                    else if(tower!=null) tower.T=new[]{-1L};
+                    foreach(int id in former) if(id>0) ForgetFogPart(pause,id);
+                }
+                LoadKitAid(r);
                 try { LoadEconomy(r.Get("economy")); }
                 catch(Exception ex) { BlockRecord.Drop("economy "+ex.Message); }
+                try { LoadRocketStage(r.Get("rocketStage")); }
+                catch(Exception ex) { BlockRecord.Drop("rocketStage "+ex.Message); }
+                try { LoadParts(r.Get("collection")); }
+                catch(Exception ex) { BlockRecord.Drop("collection "+ex.Message); }
+                wish=Wish.Read(r.Get("wish"));
+                if(wish!=null)
+                {
+                    Catalogue();
+                    Log("wish restored item="+wish.Item+" given="+wish.Given+" held="+wish.Held+" retry="+wish.Retry);
+                }
                 try { LoadM54(r.Get("production")); }
                 catch(Exception ex) { BlockRecord.Drop("production "+ex.Message); }
                 try { imports.LoadImports(r.Get("imports")); }
@@ -3615,7 +4177,8 @@ namespace DspLayoutPlanner
                 try
                 {
                     var w=r.Get("work");
-                    if(w!=null)
+                    if(w!=null && (w.S[0]!="Wish" || wish!=null && wish.Kind==CompanionGoal.Supply &&
+                        (w.S[1]=="delivery" ? wish.Held>0 : w.S[1]=="fleet" && w.Get("job")!=null)))
                     {
                         LoadWork(w);
                         var saved=w.Get("powerProject");
@@ -3640,6 +4203,8 @@ namespace DspLayoutPlanner
                 if(w.T.Length>3) jobStamp=w.T[3];
                 if(w.T.Length>4) lastPaid=w.T[4];
                 if(w.T.Length>2) HoldClock(GameMain.gameTick-w.T[2]);
+                if(EnemyGround.Active && w.Get("fogPauses")!=null && w.Get("fogPauses").I.Length>0)
+                    fogPauses=Math.Min(3,Math.Max(0,w.Get("fogPauses").I[0]));
                 if(w.Get("rowRetries")!=null) RowRetries=w.Get("rowRetries").I[0];
                 if(w.Get("unpoweredBoxes")!=null) unpoweredBoxes.UnionWith(w.Get("unpoweredBoxes").I);
                 signedLayout=w.Get("layout");
@@ -3679,6 +4244,7 @@ namespace DspLayoutPlanner
                     catch(Exception ex) { BlockRecord.Drop("end path "+ex.Message); }
                 }
                 if(w.Get("job")!=null) Start(AutoBuilder.LoadBlockJob(f,w.Get("job"),out layout),phase);
+                if(ShoppingWish && job!=null) job.LoadWishLot(w.Get("wishLot"));
                 loggedRemoval=w.Get("kitRemovalLogged")!=null;
                 if(w.Get("endLink")!=null)
                 {
@@ -3740,8 +4306,11 @@ namespace DspLayoutPlanner
                 if(name=="ImportReserve") importBank=dock;
                 if(name=="Chips") processors=dock;
                 installed.Add(name);
+                if(Misses(name)>0) Log("row size back key="+name+" misses="+Misses(name));
+                cramped.Remove(name); attempts.Remove(name);
                 if(name==quantumJob) quantumPaid.Add(name);
                 RegisterProducer();
+                if(wish!=null) WishBuilt();
                 if(name=="Fusion") CommissionFusion();
                 if((feeds.Contains(6005) || project=="thermal") && (name=="Heat" || name=="Heat2"))
                 {
@@ -3753,11 +4322,16 @@ namespace DspLayoutPlanner
                 FinishReceipt(row.Products.Keys);
                 if(name=="Yellow" && yellow==null) { yellow=dock; yellowStarted=GameMain.gameTick; }
                 foreach(var id in row.Products.Keys) AddFeed(id);
+                if(name=="Diamond") imports.DiamondAtHome();
                 Log(name+" active "+string.Join(",",row.Products.Select(p=>p.Key+"@"+p.Value))+" drones="+drones);
             }
             private long forecastDue=-1;
             internal void Sample()
             {
+                // TickOnSurface can be skipped by whole construction and
+                // freight turns. ObserveStudyPower deduplicates each second.
+                if(GameMain.gameTick%60==0 && owned.Count>=12 && !PlayerStock.SharedHome(f))
+                    SurfacePower.ObserveStudyPower(f,GameMain.gameTick);
                 imports.Sample();
                 if(GameMain.gameTick%36000==0 && feeds.Contains(1802)) ReportFusion();
                 if(GameMain.gameTick%600==0 && fusionRows.Count>0) SampleRods(GameMain.gameTick);
@@ -3815,9 +4389,10 @@ namespace DspLayoutPlanner
                     int belt=f.entityPool[pair.Key].beltId;
                     if(belt<=0 || !paths.Add(f.cargoTraffic.beltPool[belt].segPathId)) continue;
                     var path=f.cargoTraffic.GetCargoPath(f.cargoTraffic.beltPool[belt].segPathId);
-                    if(path==null) continue;
+                    if(path==null || path.buffer==null) continue;
                     for(int i=0;i<path.pathLength;i++)
                     {
+                        if(path.buffer[i]!=CargoPath.kCargoSign) continue;
                         Cargo c; int index,offset;
                         if(!path.GetCargoAtIndex(i,out c,out index,out offset) || offset!=CargoPath.kCargoLeftMargin) continue;
                         total+=c.stack;
@@ -3867,7 +4442,7 @@ namespace DspLayoutPlanner
                 new Block("Yellow",26,2,27,4,true),new Block(6001,6002),new Block("Study",0,0),
                 new Block("ImportReserve",0,0),new Block("Blue",-6001,3),
                 // Yellow decides the hour of the collectors and of Green.
-                new Block("Plastic2",23,4),new Block("Organic2",25,3),new Block("Yellow2",26,2,27,4,true),
+                new Block("Plastic2",23,7),new Block("Organic2",25,6),new Block("Yellow2",26,4,27,8,true),
                 new Block("Glass",57,4),new Block("Prisms",-1111,2),new Block("Exciters",-1401,2),
                 new Block("Bricks",-1108,2),new Block("RefineryKits",-2308,1),new Block("Boosters",-1406,2),
                 new Block("GraphitePad",0,0){Supply=new[]{1109}},
@@ -3882,10 +4457,18 @@ namespace DspLayoutPlanner
                 new Block("Coil",-1202,4),new Block("Gear",-1201,3),
                 new Block("Circuit",-1301,4),new Block("Crack",58,4),new Block("Recycle",121,4,121,4)
             };
-            internal bool Pending { get { return !feeds.Contains(6005) || LaunchPending || !GameMain.history.TechUnlocked(1523) &&
+            internal bool Pending { get { return fallen.Count>0 || imports.RackWaiting || !feeds.Contains(6005) || LaunchPending || !GameMain.history.TechUnlocked(1523) &&
                 GameMain.history.TechState(1523).curLevel<=1; } }
             private readonly Dictionary<string,long> cooldown=new Dictionary<string,long>();
             private readonly Dictionary<string,int> attempts=new Dictionary<string,int>();
+            // How often ground or power was missing since the last finished row of a kind.
+            // A kit that could not be collected says nothing about the size of the row.
+            private readonly Dictionary<string,int> cramped=new Dictionary<string,int>();
+            private int Misses(string key)
+            {
+                int n;
+                return failures>0 && key!=null && cramped.TryGetValue(key,out n) ? n : 0;
+            }
             private double SharedTarget(int item)
             {
                 double target=PlayerStock.Grown(f) && !needLaunchDuty ?
@@ -3912,6 +4495,11 @@ namespace DspLayoutPlanner
             private bool Skip(string key,string cause)
             {
                 if(skipped.Add(key)) Log("row not needed "+key+" cause="+cause);
+                if(heldParts.Count>0 && heldParts.Values.Any(p=>p.Row==key))
+                {
+                    ReleaseParts(key,"not needed");
+                    kitNeeds.Remove(key);
+                }
                 return true;
             }
             private bool WorkshopCovered(string key)
@@ -4055,6 +4643,11 @@ namespace DspLayoutPlanner
                 int output=b.Cascade ? w.Results[0] : e.Results[0];
                 if(b.Key=="Import" && w!=null && feeds.Contains(output) && !feeds.Contains(w.Results[0]))
                     output=w.Results[0];
+                // The small smelter at home feeds one row of laboratories. The real one has to stand before
+                // the second row, not when the ledger finds the gap hours later.
+                if(b.Key=="Diamond" && feeds.Contains(1112) && !installed.Contains("Diamond") && made.At(1112)<=0 &&
+                    tappedRate.At(1112)>0 && !Covered(1112) && Produced("Yellow") && (Produced("Organic2") || DryInput(1112)))
+                    return Fed(1109);
                 if(feeds.Contains(output) && !(sharedFeeds.Contains(output) && made.At(output)<=0 &&
                     (!Covered(output) || b.Key=="Import" && !ImportStands))) return false;
                 if(b.Key=="Import")
@@ -4098,7 +4691,7 @@ namespace DspLayoutPlanner
                 return !Boxes(1114).Any() && !Surplus(1114).Any(o=>
                     SurfaceSupply.ForLink(f.planet,o,false).TailOpen(o));
             }
-            private int Fleet { get { return hub.idleShipCount+hub.workShipCount; } }
+            private int Fleet { get { return hub==null ? 0 : hub.idleShipCount+hub.workShipCount; } }
             internal int StaffedShips { get { return Fleet; } }
             // OpenBlocks binds the paid import hub. A replacement starts its own clock.
             internal long EarlyShipAt=GameMain.gameTick+216000,EarlyShipUntil;
@@ -4253,6 +4846,7 @@ namespace DspLayoutPlanner
                 internal int Missing,Full;
                 internal double RefineryHydrogen;
                 internal long Since,Online;
+                internal long LoadRetry;
                 internal readonly Dictionary<int,long> Empty=new Dictionary<int,long>();
                 internal readonly Rates Rated=new Rates();
                 // Running share of the last minutes spent waiting for each
@@ -4294,6 +4888,645 @@ namespace DspLayoutPlanner
             // Only the human dismantle event counts. Combat, salvage and id reuse also
             // invalidate receipts but never contribute to the player's decision.
             private readonly HashSet<int> lostTowerIds=new HashSet<int>();
+            // Keep the original receipts off the live lists. Station, entity and global ids can all be reused.
+            // I = item, native ghost, failures, drone target. T = loss tick, next attempt.
+            private readonly List<BlockRecord> fallen=new List<BlockRecord>();
+            internal bool WaitingHub { get { return hub==null && fallen.Count>0 && fallen.Any(x=>x.Get("hub")!=null); } }
+            private static bool ValidFall(BlockRecord r)
+            {
+                return r.I.Length==4 && (r.I[0]==Planetary || r.I[0]==Stellar) && r.T.Length==2 && r.D.Length==3 &&
+                    r.S.Length>0 && r.Get("parts")!=null && r.Get("private")!=null && r.Get("roles")!=null &&
+                    r.Get("settings")!=null && r.Get("settings").I.Length>=7 && r.Get("economy")!=null &&
+                    r.All("line").All(l=>l.I.Length>=3 && l.S.Length>0 && l.Get("feeds")!=null &&
+                        l.Get("made")!=null && l.Get("used")!=null && l.Get("tap")!=null);
+            }
+            private void CaptureTower(StationComponent h,TowerMark m)
+            {
+                if(m.Fall!=null || !Standing(h) || m.Proto!=Planetary && m.Proto!=Stellar) return;
+                int crew; crews.TryGetValue(h,out crew);
+                var r=new BlockRecord { Key="fallenTower",I=new[]{m.Proto,0,0,crew},
+                    T=new[]{GameMain.gameTick,GameMain.gameTick+36000},D=new double[]{m.Position.x,m.Position.y,m.Position.z} };
+                r.Children.AddRange(lines.Where(l=>l.I[0]==m.Id));
+                if(h==hub) r.Add("hub",hubReady ? 1 : 0);
+                if(m.WasLanding || imports.IsLanding(h)) r.Add("landing");
+                r.S=new[]{r.All("line").Select(l=>l.S[0]).FirstOrDefault() ?? (h==hub ? "Import" : "Landing")};
+                r.Add("settings",Settings(h));
+                if(m.Refill!=null) r.Add("ships",m.Refill.I[3]);
+                r.Add("private",Enumerable.Range(0,h.storage.Length).Where(i=>PrivateSlot(h,i)).ToArray());
+                r.Add("parts",LiveParts(h).Skip(1).ToArray());
+                r.Add("retry").S=retryPads.Where(p=>p.Value==h).Select(p=>p.Key).ToArray();
+                var roles=r.Add("roles");
+                if(h==kits) roles.Add("kits");
+                if(h==depot) roles.Add("depot");
+                if(h==importBank) roles.Add("importBank");
+                if(h==colliderBank) roles.Add("colliderBank");
+                if(h==tubeBank) roles.Add("tubeBank");
+                if(h==heater) roles.Add("heater",trimmed ? 1 : 0);
+                if(h==valve) roles.Add("valve");
+                if(h==yellow) roles.Add("yellow");
+                if(h==processors) roles.Add("processors");
+                if(h==lean) roles.Add("lean");
+                if(h==measuredPad) roles.Add("measured");
+                if(heldBuyers.Contains(h)) roles.Add("held");
+                var economy=r.Add("economy");
+                Flow v;
+                if(!flows.TryGetValue(h,out v)) v=suspended.Where(p=>p.Key.I[0]==m.Id).Select(p=>p.Value).FirstOrDefault(x=>x!=null);
+                if(v!=null)
+                {
+                    var a=economy.Add("flow",m.Id,0,0);
+                    a.S=new[]{v.Key}; a.T=new[]{v.Since,0L,v.Online}; a.D=new[]{v.RefineryHydrogen};
+                    a.Add("in",v.In); a.Add("out",v.Out); a.Rates("rated",v.Rated);
+                    a.Add("hunger"); a.Add("idle"); a.Add("halt");
+                }
+                foreach(var p in launchInlets) if(p.Key==h) economy.Add("inlet",m.Id,p.Value,InletSetting(p));
+                if(fusionRows.Contains(h)) economy.Add("fusion",m.Id);
+                var paid=new HashSet<int>(r.Get("parts").I);
+                foreach(var miner in paidMiners) if(paid.Contains(miner.Entity))
+                    economy.Add("miner",miner.Entity,miner.Item).D=new[]{miner.Rate};
+                foreach(var lane in oreLanes.Where(l=>l.Pad==h))
+                {
+                    var a=economy.Add("lane",m.Id,lane.Port,lane.Item);
+                    a.Point("stand",lane.Stand); a.Add("pieces",lane.Ids);
+                }
+                m.Fall=r;
+                Log("fog tower lost row="+r.S[0]+" id="+m.Id+" item="+m.Proto+" hub="+(h==hub)+" lines="+r.All("line").Count());
+            }
+            internal void BindTowerGhost(int old,int ghost)
+            {
+                StationComponent h;
+                var r=byEntity.TryGetValue(old,out h) ? towers[h].Fall :
+                    fallen.LastOrDefault(x=>x.I[1]==0 && x.Get("settings").I[1]==old);
+                if(r!=null) r.I[1]=ghost;
+            }
+            private void GiveUpTower(BlockRecord r,string reason)
+            {
+                if(towerTask==r) StopTowerTask();
+                fallen.Remove(r);
+                foreach(var line in r.All("line"))
+                    if(line.Get("tail")!=null && line.Get("tail").I.Length>0)
+                    {
+                        tapped.Remove(line.Get("tail").I[0]);
+                        PlayerStock.Release(f,line,true);
+                    }
+                QueueRemoval(r.S[0],r.Get("parts").I,GameMain.gameTick);
+                Log("fog tower given up row="+r.S[0]+" reason="+reason);
+            }
+            private void ReturnTower(BlockRecord r,StationComponent h,long now)
+            {
+                var e=f.entityPool[h.entityId];
+                var item=LDB.items.Select(r.I[0]);
+                if(item==null || item.prefabDesc==null || e.modelIndex!=item.ModelIndex || byStation.ContainsKey(h.id)) return;
+                if(FactoryStock.Generation(f,e.id)<=0)
+                {
+                    var part=new BuildPreview { item=item,desc=item.prefabDesc,lpos=e.pos,lrot=e.rot };
+                    FactoryStock.RecordOwned(f,new SavedWork { ByCompanion=true,Planet=f.planet.id,
+                        Parts=new[]{part},Issued=new[]{true},Owners=new[]{e.id} });
+                    if(FactoryStock.Generation(f,e.id)<=0) return;
+                    FactoryStock.Rejoined(f,e.id);
+                }
+                if(h.isStellar) parent.owner.RegisterHub(f,h);
+                if(towerTask==r) StopTowerTask();
+                // Dispatch's Import branch only registers the landing. Do this before rebinding the hub.
+                if(r.Get("landing")!=null && !imports.IsLanding(h))
+                {
+                    var prior=dock; string key=name;
+                    try { dock=h; name="Import"; imports.Dispatch(); }
+                    finally { dock=prior; name=key; }
+                }
+                if(r.Get("hub")!=null) { hub=h; hubReady=r.Get("hub").I.FirstOrDefault()!=0; }
+                else owned.Add(h);
+                RememberSettings(h);
+                var m=towers[h]; var saved=r.Get("settings").I;
+                m.Private.UnionWith(r.Get("private").I);
+                for(int i=0;i<h.storage.Length;i++)
+                    for(int k=7+5*i;k<12+5*i && k<saved.Length;k++)
+                        if(saved[k]!=settings[h][k]) m.Private.Add(i);
+                int drones=Math.Max(saved[3],r.I[3]);
+                if(drones>0) crews[h]=drones;
+                int ships=r.Get("ships")==null ? saved[4] : Math.Max(saved[4],r.Get("ships").I.FirstOrDefault());
+                if(drones>0 || ships>0)
+                    m.Refill=new BlockRecord { Key="fogCrew",I=new[]{h.id,drones,0,ships},T=new[]{now,now} };
+                var roles=r.Get("roles");
+                if(roles.Get("kits")!=null) kits=h;
+                if(roles.Get("depot")!=null) depot=h;
+                if(roles.Get("importBank")!=null) importBank=h;
+                if(roles.Get("colliderBank")!=null) colliderBank=h;
+                if(roles.Get("tubeBank")!=null) tubeBank=h;
+                if(roles.Get("heater")!=null) { heater=h; trimmed=roles.Get("heater").I.FirstOrDefault()!=0; }
+                if(roles.Get("valve")!=null) valve=h;
+                if(roles.Get("yellow")!=null) yellow=h;
+                if(roles.Get("processors")!=null) processors=h;
+                if(roles.Get("lean")!=null) lean=h;
+                if(roles.Get("measured")!=null) measuredPad=h;
+                if(roles.Get("held")!=null) heldBuyers.Add(h);
+                if(r.Get("retry")!=null) foreach(string key in r.Get("retry").S) retryPads[key]=h;
+                var ids=hardware[h.id]=r.Get("parts").I.Where(Marked).ToList();
+                marks[e.id]=m.Serial; ids.Add(e.id);
+                fallen.Remove(r);
+                foreach(var line in r.All("line"))
+                {
+                    line.I[0]=h.id;
+                    var a=line.Get("layout");
+                    if(a!=null)
+                    {
+                        var types=a.Get("types");
+                        if(types!=null) for(int i=0;i<a.I.Length && i<types.I.Length;i++)
+                            if(types.I[i]==m.Proto && (a.I[i]==saved[1] || a.I[i]==-saved[1]-1)) a.I[i]=e.id;
+                        // An import row built against a standing hub has external belt ends.
+                        if(e.id!=saved[1] && a.Bytes.Length>0) try
+                        {
+                            var plan=ConstructionLedger.Read(a.Bytes).Single();
+                            foreach(var p in plan.Parts)
+                            {
+                                if(p.inputObjId==saved[1]) p.inputObjId=e.id;
+                                if(p.outputObjId==saved[1]) p.outputObjId=e.id;
+                            }
+                            a.Bytes=ConstructionLedger.Write(new[]{plan});
+                        }
+                        catch(Exception ex) { BlockRecord.Drop("tower links "+ex.Message); }
+                        var pause=a.Get("pausedRepair");
+                        var work=pause==null ? null : pause.Get("work");
+                        if(work!=null && work.I.Length>0 && work.Get("repair")!=null && work.Get("repair").I.Length>0)
+                            work.I[0]=work.Get("repair").I[0]=h.id;
+                    }
+                    lines.Add(line); IndexLine(line); AdjustLine(line,1); urgent.Add(line);
+                    var tail=line.Get("tail");
+                    if(tail!=null && tail.I.Length>=10)
+                    {
+                        tail.I[6]=h.id; tail.I[7]=e.id;
+                        PlayerStock.Track(f,line,h,null);
+                    }
+                }
+                var economy=r.Get("economy");
+                foreach(var a in economy.Children) if(a.Key!="miner") a.I[0]=h.id;
+                LoadTowerEconomy(economy,ids);
+                Log("fog tower back row="+r.S[0]+" id="+h.id+" entity="+e.id+" gid="+h.gid+" ticks="+(now-r.T[0]));
+                if(r.Get("paid")!=null) CompanionNews.Tell("fog.mended",m.Proto,1,f.planetId);
+            }
+            private BlockRecord towerTask,towerDue;
+            private AutoBuilder towerStock;
+            private SurfaceWalk towerWalk;
+            private long towerReview,towerUntil,towerLast;
+            private bool towerFetched;
+            private bool TowerGhost(BlockRecord r)
+            {
+                int g=r.I[1];
+                return g>0 && g<f.prebuildCursor && GroundNews.Live(f,-g) && f.prebuildPool[g].protoId==r.I[0] &&
+                    (f.prebuildPool[g].pos-r.Point()).sqrMagnitude<.01f;
+            }
+            private static bool SameGoods(BlockRecord r,StationComponent h)
+            {
+                var saved=r.Get("settings").I;
+                for(int i=0;i<h.storage.Length;i++)
+                    if((7+5*i<saved.Length ? saved[7+5*i] : 0)!=h.storage[i].itemId) return false;
+                return true;
+            }
+            private void ReviewTowers(long now)
+            {
+                towerReview=now+60;
+                towerDue=null;
+                if(f.entityPool==null || f.prebuildPool==null || f.hashSystemStatic==null || actor==null || actor.factory!=f || actor.sailing ||
+                    f.planet==null || f.planet.factory!=f || f.transport==null || f.transport.stationPool==null ||
+                    parent.owner==null || RemoteIndustry.Current!=parent.owner) return;
+                bool waiting=WaitingHub;
+                if(waiting && towerTask!=null && towerTask.Get("hub")==null) StopTowerTask();
+                BlockRecord due=null;
+                foreach(var r in fallen.ToArray())
+                {
+                    if(now==r.T[0]) continue; // OnKillObject publishes the ghost after entity removal.
+                    if(!TowerGhost(r) || r.Get("removed")!=null)
+                    {
+                        int id=AtGap(new BuildPreview { lpos=r.Point() }).FirstOrDefault();
+                        bool theirs=false;
+                        if(id>0 && f.entityPool[id].protoId==r.I[0])
+                        {
+                            int station=f.entityPool[id].stationId;
+                            var h=station>0 && station<f.transport.stationCursor && station<f.transport.stationPool.Length ?
+                                f.transport.stationPool[station] : null;
+                            if(h!=null && h.id==station && h.entityId==id && h.storage!=null && h.slots!=null &&
+                                (!h.isStellar || h.gid>0))
+                            {
+                                // Ours comes back from the ruin with the goods of its row. A
+                                // station with other goods belongs to the person who set it up.
+                                if(FactoryStock.Generation(f,id)>0 || SameGoods(r,h)) ReturnTower(r,h,now);
+                                else theirs=true;
+                            }
+                            if(!fallen.Contains(r)) continue;
+                        }
+                        if((id==0 || theirs) && now-r.T[0]<432000 && r.I[2]<6)
+                        {
+                            if(towerTask==r) StopTowerTask();
+                            var removed=r.Get("removed");
+                            if(removed==null)
+                            {
+                                removed=r.Add("removed");
+                                removed.T=new[]{now+36000};
+                                Log("fog tower missing row="+r.S[0]+" until="+removed.T[0]);
+                            }
+                            if(removed.T.Length>0 && now<removed.T[0]) continue;
+                        }
+                        GiveUpTower(r,id==0 ? "ruin removed" : "occupied");
+                        continue;
+                    }
+                    // A paid station only needs its drones. Failed walks do not count against it.
+                    var paid=r.Get("paid");
+                    if(paid==null ? now-r.T[0]>=432000 || r.I[2]>=6 :
+                        now-(paid.T.Length>0 ? paid.T[0] : r.T[0])>=432000)
+                    { GiveUpTower(r,paid==null && r.I[2]>=6 ? "attempts" : "expired"); continue; }
+                    if(now>=r.T[1] && due==null && (!waiting || r.Get("hub")!=null) && !CompanionConstruction.Unsafe(f,r.Point()) &&
+                        !r.All("line").Any(l=>Resting(l.Get("layout"),now)) &&
+                        (CompanionConstruction.Unpaid(f,r.I[1]) || r.Get("paid")!=null)) due=r;
+                }
+                if(towerTask!=null || CompanionConstruction.AttackRunning(f,now) ||
+                    !AutomationActor.IsCompanion || actor!=AutomationActor.Current) return;
+                if(waiting)
+                {
+                    if(due==null || Running || parent.Busy || actor.mecha==null || actor.mecha.forge==null ||
+                        actor.mecha.forge.tasks==null || actor.mecha.forge.tasks.Count!=0 || !AutoBuilder.CanStartSurfaceOrder(actor)) return;
+                    var campaign=parent.owner.Campaign;
+                    var boundary=due.Get("boundary");
+                    if(campaign==null || campaign.Controller==null || !campaign.Controller.HelpBoundary())
+                    {
+                        if(boundary==null) { due.Add("boundary").T=new[]{now+7200}; return; }
+                        if(boundary.T.Length>0 && now<boundary.T[0]) return;
+                        Log("fog tower hub boundary elapsed row="+due.S[0]);
+                    }
+                    if(boundary!=null) due.Children.Remove(boundary);
+                    StartTowerTask(due,now);
+                    return;
+                }
+                if(due==null) foreach(var m in towers.Values)
+                {
+                    var crew=m.Refill;
+                    if(crew==null) continue;
+                    if(now-crew.T[0]>=432000 || crew.I[2]>=6) { m.Refill=null; continue; }
+                    if(now>=crew.T[1] && !CompanionConstruction.Unsafe(f,m.Position)) { due=crew; break; }
+                }
+                if(Standing(hub)) towerDue=due;
+            }
+            private void StartTowerTask(BlockRecord r,long now)
+            {
+                towerDue=null;
+                towerTask=r; towerLast=now; towerUntil=now+10800; towerFetched=false;
+            }
+            private void StopTowerTask()
+            {
+                towerTask=null;
+                if(towerStock!=null) { towerStock.Dispose(); towerStock=null; }
+                if(towerWalk!=null) { towerWalk.Dispose(); towerWalk=null; }
+            }
+            private void FailTowerTask(long now)
+            {
+                towerTask.Children.Remove(towerTask.Get("shortage"));
+                towerTask.I[2]++;
+                towerTask.T[1]=now+(towerTask.Get("paid")==null ? 3600L : 3600L<<Math.Min(4,towerTask.I[2]));
+                StopTowerTask();
+            }
+            private bool TowerBlocked(BlockRecord r,string why)
+            {
+                Log("fog tower blocked row="+r.S[0]+" item="+r.I[0]+" why="+why+" try="+(r.I[2]+1));
+                return false;
+            }
+            private void TowerShortage(BlockRecord r,long now)
+            {
+                if(r.Get("hub")!=null)
+                {
+                    TowerBlocked(r,"stock");
+                    FailTowerTask(now);
+                    return;
+                }
+                var shortage=r.Get("shortage") ?? r.Add("shortage",0);
+                int n=Math.Max(0,Math.Min(2,shortage.I.FirstOrDefault()));
+                shortage.I=new[]{Math.Min(2,n+1)};
+                r.T[1]=now+(3600L<<n);
+                Log("fog tower blocked row="+r.S[0]+" item="+r.I[0]+" why=stock try="+r.I[2]+" until="+r.T[1]);
+                StopTowerTask();
+            }
+            private bool TowerTurn(long now)
+            {
+                var r=towerTask;
+                if(actor.sailing || actor.factory!=f || GameMain.isPaused || MuzzleClearance.WaitForGround(f)) return true;
+                if(now-towerLast>60) towerUntil+=now-towerLast;
+                towerLast=now;
+                bool crew=r.Key=="fogCrew";
+                var h=crew ? Station(r.I[0]) : null;
+                if(crew ? h==null || towers[h].Refill!=r : !TowerGhost(r))
+                { StopTowerTask(); towerReview=0; return true; }
+                if(!crew && r.Get("paid")==null && !CompanionConstruction.Unpaid(f,r.I[1]))
+                { StopTowerTask(); return true; }
+                var point=crew ? towers[h].Position : r.Point();
+                if(CompanionConstruction.AttackRunning(f,now) || CompanionConstruction.Unsafe(f,point) ||
+                    !crew && r.All("line").Any(l=>Resting(l.Get("layout"),now)))
+                { StopTowerTask(); return true; }
+                if(now>=towerUntil || f.gameData==null || f.gameData.mainPlayer==null || actor==f.gameData.mainPlayer ||
+                    actor.mecha==null || actor.package==null || actor.package.grids==null ||
+                    actor.package==f.gameData.mainPlayer.package) { FailTowerTask(now); return true; }
+                try
+                {
+                    if(towerStock!=null)
+                    {
+                        towerStock.Tick();
+                        if(!towerStock.Complete) return true;
+                        towerStock.Dispose(); towerStock=null;
+                        towerFetched=true;
+                    }
+                    if(SurfaceWalk.Pending(ref towerWalk,now)) return true;
+                    var kit=new Dictionary<int,int>();
+                    if(crew)
+                    {
+                        int drones=r.I[1]-h.workDroneCount-h.idleDroneCount, ships=r.I[3]-h.workShipCount-h.idleShipCount;
+                        if(drones<=0 && ships<=0) { towers[h].Refill=null; StopTowerTask(); return true; }
+                        if(drones>0) kit[Drone]=drones;
+                        if(ships>0) kit[StationSupply.ShipItem]=ships;
+                        // One kind per errand, turn about. Missing ships must not keep the drones away.
+                        if(kit.Count>1)
+                        {
+                            int later=r.I[2]%2==0 ? StationSupply.ShipItem : Drone;
+                            if(RemoteIndustry.Spendable(actor,later)<=0) kit.Remove(later);
+                        }
+                    }
+                    else if(r.Get("paid")==null)
+                        kit[r.I[0]]=1;
+                    bool some=kit.Any(p=>RemoteIndustry.Spendable(actor,p.Key)>0);
+                    if(kit.Count>0 && !towerFetched && !(crew ? kit.All(p=>RemoteIndustry.Spendable(actor,p.Key)>=p.Value) : some))
+                    {
+                        towerStock=new AutoBuilder(kit,"파손 설비 복구 자재",FactoryStock.In(f))
+                            { StockOnly=true,ExpeditionEquipment=true,BlockKit=this };
+                        return true;
+                    }
+                    if(kit.Count>0 && !some)
+                    {
+                        if(crew) FailTowerTask(now); else TowerShortage(r,now);
+                        return true;
+                    }
+                    if(!crew && kit.Count>0) r.Children.Remove(r.Get("shortage"));
+                    float reach=Math.Min(22,actor.mecha.buildArea-2);
+                    if(reach<=0) { FailTowerTask(now); return true; }
+                    if((actor.position-point).sqrMagnitude>reach*reach)
+                    {
+                        towerWalk=SurfaceWalk.BeginApproach(actor,point,Math.Min(5,reach/2),reach);
+                        return true;
+                    }
+                    if(crew)
+                    {
+                        int loaded=Load(actor,h,LDB.items.Select(towers[h].Proto).prefabDesc.stationMaxDroneCount,r.I[1]);
+                        int have=h.idleShipCount+h.workShipCount;
+                        StationSupply.SupplyCompanionShips(actor,h,Math.Min(r.I[3],have+RemoteIndustry.Spendable(actor,StationSupply.ShipItem)));
+                        Log("fog tower crew id="+h.id+" drones="+loaded+" ships="+(h.idleShipCount+h.workShipCount-have));
+                        FactoryStock.Changed(f);
+                        if(h.idleShipCount+h.workShipCount>=r.I[3] && h.idleDroneCount+h.workDroneCount>=r.I[1])
+                        { towers[h].Refill=null; StopTowerTask(); }
+                        else FailTowerTask(now);
+                    }
+                    else if(r.Get("paid")==null)
+                    {
+                        if(!PayTower(r)) FailTowerTask(now);
+                    }
+                    else if(now%60==0 && actor.mecha.coreEnergy<actor.mecha.coreEnergyCap*.3) ReactorFuel.LoadForTravel(actor);
+                }
+                catch(InvalidOperationException ex)
+                {
+                    // StockOnly reports missing stock and unrelated site failures through the same exception type.
+                    if(!crew && towerStock!=null && (ex is SupplyShortage ||
+                        ex is ProductionSiteUnavailable && ex.Message.EndsWith(" 재고 부족",StringComparison.Ordinal)))
+                        TowerShortage(r,now);
+                    else if(crew && towerStock!=null)
+                    {
+                        // Part of the crew is better than none. The next turn takes what the bag holds.
+                        towerStock.Dispose(); towerStock=null; towerFetched=true;
+                        Log("fog tower crew short id="+h.id+" reason="+ex.Message);
+                    }
+                    else
+                    {
+                        Log("fog tower retry item="+r.I[0]+" reason="+ex.Message);
+                        FailTowerTask(now);
+                    }
+                }
+                return true;
+            }
+            private bool PayTower(BlockRecord r)
+            {
+                int g=r.I[1];
+                var a=f.prebuildPool[g];
+                var item=LDB.items.Select(r.I[0]);
+                var module=actor.mecha.constructionModule;
+                if(module==null || !module.droneEnabled || !module.droneConstructEnabled || module.droneAliveCount<=0)
+                    return TowerBlocked(r,"drones");
+                if(item==null || item.prefabDesc==null || !item.prefabDesc.isStation || a.modelIndex!=item.ModelIndex ||
+                    a.paramCount<0 || a.paramCount>0 && (a.parameters==null || a.parameters.Length<a.paramCount))
+                    return TowerBlocked(r,"shape");
+                if(!CompanionConstruction.Unpaid(f,g) || CompanionConstruction.Owned(f,g)) return TowerBlocked(r,"paid");
+                if(a.builderLaunched || a.builderModuleId!=0) return TowerBlocked(r,"foreign");
+                if(f.prebuildConnPool==null || g>=f.prebuildConnPool.Length/16) return TowerBlocked(r,"ports");
+                if(f.HasDestroyedPrebuildUnder(-g) || f.HasEnemyBuildingNear(-g) || !MuzzleClearance.Ready(f))
+                    return TowerBlocked(r,"ground");
+                var part=new BuildPreview { item=item,desc=item.prefabDesc,lpos=a.pos,lpos2=a.pos2,lrot=a.rot,lrot2=a.rot2,
+                    parameters=a.parameters,paramCount=a.paramCount };
+                if(!ConstructionRecovery.Eligible(f,-g,part)) return TowerBlocked(r,"clearance");
+                if(!CompanionConstruction.PayRuin(f,actor,g,part,actor.position,FogMending.Receipt))
+                    return TowerBlocked(r,"payment");
+                r.Add("paid").T=new[]{GameMain.gameTick};
+                r.I[2]=0;
+                towerUntil=GameMain.gameTick+5400;
+                Log("fog tower paid row="+r.S[0]+" ghost="+g+" item="+item.ID);
+                CompanionNews.Tell("fog.mend",item.ID,1,f.planetId);
+                f.DeterminePrebuildWarning(g);
+                f.NotifyPrebuildChange(g,3);
+                if(f.planet.factoryLoaded && GroundNews.Live(f,-g)) f.AlterPrebuildModelState(g);
+                return true;
+            }
+
+            // BeforeKillObject still has the live receipt. Dismantles and
+            // recycled ids must never enter this history.
+            internal void EnemyLoss(PlanetFactory at,int id)
+            {
+                BlockRecord line;
+                StationComponent station=null;
+                if(at==f && EnemyGround.Active && byEntity.TryGetValue(id,out station))
+                    CaptureTower(station,towers[station]);
+                if(at!=f || !Marked(id)) return;
+                if(!partLines.TryGetValue(id,out line) || !lines.Contains(line) &&
+                    !(fallen.Count>0 && fallen.Any(x=>x.Children.Contains(line))))
+                {
+                    if(EnemyGround.Active && fogJobs!=null) foreach(var pause in fogJobs)
+                    {
+                        var work=pause.Get("work");
+                        var layout=work==null ? null : work.Get("layout");
+                        int part=layout==null ? -1 : Array.IndexOf(layout.I,id);
+                        if(part>=0) layout.Add("fogGhost",part,0,0).T=new[]{GameMain.gameTick+36000};
+                    }
+                    return;
+                }
+                var a=line.Get("layout");
+                int index=a==null ? -1 : Array.IndexOf(a.I,id);
+                if(index<0) return;
+                long now=GameMain.gameTick;
+                var loss=a.Get("fogLoss") ?? a.Add("fogLoss");
+                long prior=loss.T.Length>0 ? loss.T[0] : 0;
+                int total=a.I.Count(x=>x!=-1);
+                loss.T=FogLimits.Record(loss.T,now,total);
+                // Anchor the grace period to the kill, even across the initial stop.
+                var priorGhost=a.All("fogGhost").FirstOrDefault(c=>c.I.Length>0 && c.I[0]==index);
+                if(priorGhost!=null) a.Children.Remove(priorGhost);
+                if(station==null) a.Add("fogGhost",index,0,0).T=new[]{now+36000};
+                if(loss.T[0]<=prior) return;
+                Log("fog rest row="+line.S[0]+" lost="+(loss.T.Length-1)+" parts="+total+" until="+loss.T[0]);
+                CompanionNews.Tell("fog.rest",place:f.planetId);
+            }
+
+            private static bool Resting(BlockRecord a,long now)
+            {
+                var loss=a==null ? null : a.Get("fogLoss");
+                return loss!=null && loss.T.Length>1 && now<loss.T[0] && loss.T[0]-now<=108000;
+            }
+
+            // A recorded loss of this row that nobody has paid yet, whatever the ghost looks like by now.
+            private bool FallenPart(BlockRecord a,SavedWork plan,int g)
+            {
+                if(f.prebuildPool[g].isDestroyed) return true;
+                if(!EnemyGround.Active || !CompanionConstruction.Unpaid(f,g)) return false;
+                foreach(var loss in a.All("fogGhost"))
+                    if(loss.I.Length>2 && loss.I[2]<6 && loss.I[0]>=0 && loss.I[0]<a.I.Length && a.I[loss.I[0]]==0 &&
+                        (plan.Parts[loss.I[0]].lpos-f.prebuildPool[g].pos).sqrMagnitude<.04f &&
+                        ConstructionRecovery.Matches(f,-g,plan.Parts[loss.I[0]])) return true;
+                return false;
+            }
+            private bool AwaitDestroyed(BlockRecord line,BlockRecord a,SavedWork plan,long now)
+            {
+                // PlayerPlan explicitly excludes isDestroyed and ruinId.
+                // Never pay these through the ordinary build-together queue.
+                long until=0;
+                foreach(int g in gapGhosts)
+                {
+                    if(!GroundNews.Live(f,-g) || !FallenPart(a,plan,g)) continue;
+                    var pos=f.prebuildPool[g].pos;
+                    for(int i=0;i<a.I.Length;i++)
+                    {
+                        if(a.I[i]!=0 || (plan.Parts[i].lpos-pos).sqrMagnitude>=.04f) continue;
+                        var wait=a.All("fogGhost").FirstOrDefault(c=>c.I.Length>0 && c.I[0]==i);
+                        if(wait==null)
+                        {
+                            wait=a.Add("fogGhost",i,0);
+                            wait.T=new[]{now+36000};
+                        }
+                        // Older records used two entries for both observed kills
+                        // and incidental ruins. Only upgrade a dated kill.
+                        if(wait.I.Length==2 && wait.T.Length==1 && a.Get("fogLoss")!=null &&
+                            a.Get("fogLoss").T.Skip(1).Contains(wait.T[0]-36000)) Array.Resize(ref wait.I,3);
+                        if(wait.I.Length>1 && wait.I[1]==0 && wait.T.Length>0 && ConstructionRecovery.Matches(f,-g,plan.Parts[i]))
+                        {
+                            wait.I[1]=g;
+                            Log("fog ghost row="+line.S[0]+" part="+i+" ghost="+g+" until="+wait.T[0]);
+                        }
+                        if(wait.T.Length>0 && wait.T[0]>now && wait.T[0]-now<=36000)
+                            until=until==0 ? wait.T[0] : Math.Min(until,wait.T[0]);
+                    }
+                }
+                if(until==0) return false;
+                a.T[0]=Math.Min(now+1800,until);
+                return true;
+            }
+
+            // Only a recorded loss is ours to pay. The scan also sees unrelated
+            // ruins, and a destroyed ghost can disappear while fetching its kit.
+            private bool RebuildLoss(BlockRecord line,BlockRecord a,SavedWork plan,long now)
+            {
+                if(a.Get("fogGhost")==null || f.gameData==null || f.gameData.mainPlayer==null || actor==f.gameData.mainPlayer ||
+                    f.prebuildConnPool==null || f.hashSystemStatic==null) return false;
+                foreach(var wait in a.All("fogGhost").OrderBy(w=>w.I.Length>0 && w.I[0]>=0 && w.I[0]<plan.Parts.Length &&
+                    plan.Parts[w.I[0]].desc.isInserter ? 1 : 0)
+                    // The lower floor first.
+                    .ThenBy(w=>w.I.Length>0 && w.I[0]>=0 && w.I[0]<plan.Parts.Length &&
+                        plan.Parts[w.I[0]].desc.isLab ? plan.Parts[w.I[0]].lpos.sqrMagnitude : 0f).ToArray())
+                {
+                    if(wait.I.Length<3 || wait.T.Length==0 || now<wait.T[0]) continue;
+                    int i=wait.I[0],g=wait.I[1];
+                    if(i<0 || i>=a.I.Length || a.I[i]!=0 || g<=0 || g>=f.prebuildConnPool.Length/16 || !GroundNews.Live(f,-g)) continue;
+                    var part=plan.Parts[i];
+                    var ghost=f.prebuildPool[g];
+                    if(!ConstructionRecovery.Matches(f,-g,part) || ghost.modelIndex!=part.item.ModelIndex ||
+                        (ghost.pos-part.lpos).sqrMagnitude>.01f || part.desc.isStation) continue;
+                    if(!CompanionConstruction.Unpaid(f,g))
+                    {
+                        if(!CompanionConstruction.Owned(f,g) || wait.T.Length<2 || now>=wait.T[1]) continue;
+                        a.T[0]=now+300;
+                        return true;
+                    }
+                    if(wait.I[2]>=6 || ghost.itemRequired!=1 || f.HasDestroyedPrebuildUnder(-g) || actor.mecha==null ||
+                        actor.package==null || actor.package.grids==null || actor.package==f.gameData.mainPlayer.package ||
+                        CompanionConstruction.Owned(f,g) || CompanionConstruction.Unsafe(f,part)) continue;
+                    if(ghost.builderLaunched || ghost.builderModuleId!=0 || f.HasEnemyBuildingNear(-g))
+                    { wait.I[2]++; a.T[0]=now+1800; return true; }
+                    int item=part.item.ID;
+                    if(RemoteIndustry.Spendable(actor,item)<1)
+                    {
+                        wait.I[2]++;
+                        a.T[0]=now+600;
+                        name="FogRepair"; start=now; failures=0;
+                        // The builder counts free parts only. One is enough.
+                        Start(new AutoBuilder(new Dictionary<int,int>{{item,1}},
+                            "파손 설비 복구 자재",FactoryStock.In(f)),"fog stock");
+                        Log("fog ghost stock row="+line.S[0]+" item="+item+" attempt="+wait.I[2]);
+                        return true;
+                    }
+                    float reach=Math.Min(40,actor.mecha.buildArea-2);
+                    if(reach<=0) continue;
+                    if((actor.position-ghost.pos).sqrMagnitude>reach*reach)
+                    {
+                        wait.I[2]++;
+                        try { removalWalk=SurfaceWalk.BeginApproach(actor,ghost.pos,Math.Min(5,reach/2),reach); }
+                        catch(ProductionSiteUnavailable) { a.T[0]=now+1800; return true; }
+                        walkOwner=line; walkIndex=i;
+                        return true;
+                    }
+                    if(!MuzzleClearance.Ready(f)) { a.T[0]=now+300; wait.I[2]++; return true; }
+                    // A single-part receipt cannot refer to the rest of the
+                    // layout by preview index. Resolve its actual native ends.
+                    bool output; int slot;
+                    if(part.desc.isBelt) part.inputObjId=part.outputObjId=0;
+                    else if(part.input!=null && part.inputToSlot>=0 && part.inputToSlot<16) f.ReadObjectConn(-g,part.inputToSlot,out output,out part.inputObjId,out slot);
+                    if(!part.desc.isBelt && part.output!=null && part.outputFromSlot>=0 && part.outputFromSlot<16) f.ReadObjectConn(-g,part.outputFromSlot,out output,out part.outputObjId,out slot);
+                    part.input=part.output=part.coverbp=part.addonbp=null;
+                    // The ordinary test knows only sorters and labs that are paid already.
+                    string cause="";
+                    if(part.desc.isInserter) FogMending.ReadArm(f,g,part,out cause);
+                    else if(part.inputObjId<0 || part.outputObjId<0) cause="ends "+part.inputObjId+" "+part.outputObjId;
+                    else if(part.desc.isLab ?
+                        !CompanionConstruction.CheckLab(f,part,1,-g,true) || !ConstructionClearance.RuinFits(f,-g,part) :
+                        !ConstructionRecovery.Eligible(f,-g,part)) cause="clearance";
+                    if(cause=="" && !CompanionConstruction.PayRuin(f,actor,g,part,plan.Stand,line.S[0])) cause="payment";
+                    if(cause!="")
+                    {
+                        a.T[0]=now+(600L<<Math.Min(4,wait.I[2]));
+                        wait.I[2]++;
+                        Log("fog ghost blocked row="+line.S[0]+" part="+i+" item="+item+" why="+cause+" try="+wait.I[2]);
+                        return true;
+                    }
+                    if(part.desc.isInserter) FogMending.FinishArm(f,g,part);
+                    wait.T=new[]{wait.T[0],now+5400};
+                    a.T[0]=now+300;
+                    f.DeterminePrebuildWarning(g);
+                    f.NotifyPrebuildChange(g,3);
+                    if(f.planet.factoryLoaded && GroundNews.Live(f,-g)) f.AlterPrebuildModelState(g);
+                    Log("fog ghost paid row="+line.S[0]+" ghost="+g+" item="+item+" count=1");
+                    return true;
+                }
+                return false;
+            }
+
+            private bool AvoidGaps(BlockRecord a,SavedWork plan,long now)
+            {
+                if(!CompanionConstruction.Zone(f)) return false;
+                for(int i=0;i<a.I.Length;i++)
+                    if(a.I[i]==0 && CompanionConstruction.Unsafe(f,plan.Parts[i]))
+                    {
+                        a.T[0]=now+600;
+                        EnemyGround.Note(f,"far","repair deferred");
+                        return true;
+                    }
+                return false;
+            }
+
             internal void PlayerRemoval(PlanetFactory at,int id)
             {
                 if(at!=f || id<=0) return;
@@ -4531,6 +5764,8 @@ namespace DspLayoutPlanner
                 {
                     bool output; int other,slot;
                     f.ReadObjectConn(id,k,out output,out other,out slot);
+                    if(EnemyGround.Active && other<0 && other!=int.MinValue && GroundNews.Live(f,other) &&
+                        f.prebuildPool[-other].isDestroyed) continue;
                     if(other<0 || other>0 && FactoryStock.Foreign(f,other)) return true;
                 }
                 var e=f.entityPool[id];
@@ -4558,6 +5793,7 @@ namespace DspLayoutPlanner
                 walking=false; refundFree=-2;
                 if(AutomationActor.Away || actor.package==null || actor.mecha==null || f.factorySystem==null ||
                     f.factoryStorage==null || f.cargoTraffic==null || f.powerSystem==null || FactoryStock.Generation(f,id)<=0) return false;
+                if(FactoryStock.ReservedCell(f,id)) return false;
                 var e=f.entityPool[id];
                 bool far=farParts.Contains(id);
                 float reach=Math.Min(far ? 60 : 8,actor.mecha.buildArea-2);
@@ -4725,7 +5961,7 @@ namespace DspLayoutPlanner
                         int p=7+5*k;
                         var s=h.storage[k];
                         if(s.itemId>0 && s.itemId==old.I[p] && s.max==0 && old.I[p+1]>0)
-                            f.transport.SetStationStorage(h.id,k,s.itemId,old.I[p+1],(ELogisticStorage)old.I[p+2],(ELogisticStorage)old.I[p+3],actor);
+                            f.transport.SetStationStorage(h.id,k,s.itemId,ImportStationPower.SlotLimit(old.I[p+1]),(ELogisticStorage)old.I[p+2],(ELogisticStorage)old.I[p+3],actor);
                     }
                 if(r.I[0]==0) FactoryStock.HandOver(f,r.I);
                 DropRemoval(r);
@@ -4880,6 +6116,10 @@ namespace DspLayoutPlanner
                 if((key=="Refine" || key=="Reform") && PlayerStock.Grown(f) &&
                     imports.AwaitingGas && !DryInput(1114)) return true;
                 Land v;
+                long fogUntil;
+                if(fallen.Count>0 && fallen.Any(x=>x.S[0]==key || x.All("line").Any(l=>l.S[0]==key))) return true;
+                if(EnemyGround.Active && cooldown.TryGetValue("fog/"+key,out fogUntil) && GameMain.gameTick<fogUntil) return true;
+                if(EnemyGround.Active && fogJobs!=null && fogJobs.Any(p=>p.Get("work").S[0]==key)) return true;
                 return land.TryGetValue(key,out v) && v.Retry>GameMain.gameTick && PlayerStock.Grown(f) ||
                     PausedJob(key) || PowerBlocked(key) || LostRow(key);
             }
@@ -4956,7 +6196,7 @@ namespace DspLayoutPlanner
                 cooldown[kind]=Math.Max(until,now+(count>=2 ? 216000 : 7200));
                 bad.Add(point);
                 if(bad.Count>64) bad.RemoveAt(0);
-                if(handed || a!=null && a.Get("keep")!=null) return;
+                if(yieldingSlot || handed || a!=null && a.Get("keep")!=null) return;
                 Log("repair.yield "+kind+" count="+count+" place="+proto);
                 CompanionNews.Tell("repair.yield",place:proto);
             }
@@ -4990,8 +6230,7 @@ namespace DspLayoutPlanner
                 if(h!=hub && !lines.Any(l=>l!=line && l.I[0]==h.id)) DropTower(h,towers[h],false);
                 else
                 {
-                    lines.Remove(line);
-                    if(!suspended.Remove(line)) AdjustLine(line,-1);
+                    DropLine(line);
                     Flow flow;
                     if(flows.TryGetValue(h,out flow) && flow.Key==line.S[0]) flows.Remove(h);
                 }
@@ -5481,7 +6720,8 @@ namespace DspLayoutPlanner
                         job.ConstructionWork.Resume=false; job.ConstructionWork.Retiring=true;
                     }
                 }
-                End(reason=="refund" ? "bag" : "repair paused");
+                End(EnemyGround.Active && (reason=="fog" || reason=="fog rest") ? "fog site paused" :
+                    reason=="refund" ? "bag" : "repair paused");
             }
             internal bool RejoinedArm(int id,int from,int to)
             {
@@ -5849,7 +7089,7 @@ namespace DspLayoutPlanner
             {
                 foreach(int g in gapGhosts)
                 {
-                    if(!GroundNews.Live(f,-g) || f.prebuildPool[g].isDestroyed || CompanionConstruction.Owned(f,g)) continue;
+                    if(!GroundNews.Live(f,-g) || FallenPart(a,plan,g) || CompanionConstruction.Owned(f,g)) continue;
                     for(int i=0;i<a.I.Length;i++)
                         if(a.I[i]==0 && (plan.Parts[i].lpos-f.prebuildPool[g].pos).sqrMagnitude<.04f) return g;
                 }
@@ -5891,7 +7131,8 @@ namespace DspLayoutPlanner
                         var fit=FitsGap(p,id);
                         if(fit==GapFit.None || fit==GapFit.Ready || marks.ContainsKey(id) ||
                             removals.Any(r=>Array.IndexOf(r.I,id,1)>0) || !FactoryStock.Foreign(f,id)) continue;
-                        if(fit==GapFit.Changed || a.All("setupDone").Any(v=>v.I.Length==2 && v.I[0]==i && v.I[1]==id))
+                        // A blank replacement still belongs to the person. Sharing items grants no setup permission.
+                    if(fit==GapFit.Blank || fit==GapFit.Changed || a.All("setupDone").Any(v=>v.I.Length==2 && v.I[0]==i && v.I[1]==id))
                         {
                             Log("repair player setting row="+line.S[0]+" part="+i+" entity="+id);
                             GiveWay(line,true);
@@ -5983,6 +7224,7 @@ namespace DspLayoutPlanner
                     // must not throw away its half finished scan meanwhile.
                     if(gapScan!=null && scanLayout==a && (inspecting==line || urgent.Contains(line))) return true;
                     if(now<a.T[0] || inspecting==line || urgent.Contains(line)) continue;
+                    if(EnemyGround.Active && Resting(a,now) && a.Get("keep")==null) continue;
                     var pause=a.Get("pausedRepair");
                     // Reattach a paid wave before cancelling it through the running repair path.
                     if(a.Get("keep")!=null)
@@ -6001,8 +7243,10 @@ namespace DspLayoutPlanner
                     gapScan.Dispose(); gapScan=null; scanLayout=null; scanPlan=null; scanBytes=null;
                     if(a.Get("keep")==null)
                     {
+                        if(EnemyGround.Active && (AwaitDestroyed(line,a,plan,now) || AvoidGaps(a,plan,now))) continue;
                         if(AwaitPlayerPlan(line,a,plan,now)) continue;
                         if(PlayerBuilding(line)) { DelayRepair(line,"player"); continue; }
+                        if(EnemyGround.Active && pause==null && RebuildLoss(line,a,plan,now)) return true;
                     }
                     a.Children.RemoveAll(c=>c.Key=="playerWait");
                     var room=a.Get("roomWait");
@@ -6157,7 +7401,7 @@ namespace DspLayoutPlanner
                     }
                     return true;
                 }
-                try { ConstructionClearance.RequireUnpaid(f,subset); }
+                try { LandingGround.RequireUnpaid(f,subset); }
                 catch(RejectedSorterSite ex) { return GapRefused(plan,ex.Arm,ex.Message); }
                 catch(RejectedPowerSite ex) { return GapRefused(plan,ex.Node,ex.Message); }
                 catch(RejectedMineSite ex) { return GapRefused(plan,ex.Mine,ex.Message); }
@@ -6170,6 +7414,7 @@ namespace DspLayoutPlanner
             }
             private void FillGap(BlockRecord line,BlockRecord a,BuildPreview part,int i,int id,StationComponent h)
             {
+                if(EnemyGround.Active) a.Children.RemoveAll(c=>c.Key=="fogGhost" && c.I.Length>0 && c.I[0]==i);
                 var gone=a.Get("missing");
                 int prior=gone==null ? 0 : gone.I[i];
                 a.I[i]=id;
@@ -6499,7 +7744,7 @@ namespace DspLayoutPlanner
                     var slot=dock.storage[i];
                     if(slot.localLogic==(buy ? ELogisticStorage.None : ELogisticStorage.Demand))
                     {
-                        f.transport.SetStationStorage(dock.id,i,1303,slot.max,buy ?
+                        f.transport.SetStationStorage(dock.id,i,1303,ImportStationPower.SlotLimit(slot.max),buy ?
                             ELogisticStorage.Demand : ELogisticStorage.None,slot.remoteLogic,actor);
                         RememberSettings(dock);
                 if(buy) heldBuyers.Remove(dock);
@@ -6580,7 +7825,7 @@ namespace DspLayoutPlanner
                             !line.SprayLine(-shift,-sign,dist+2) || HitsPlot(key,line.Layout) || HitsWell(line.Layout))
                             continue;
                         var plan=layout.Concat(line.Layout).ToArray();
-                        if(ConstructionClearance.Fits(f,plan)) return plan;
+                        if(LandingGround.Fits(f,plan)) return plan;
                     }
                 }
                 return null;
@@ -6593,11 +7838,21 @@ namespace DspLayoutPlanner
                     LDB.items.Select(1143).HpMax;
             }
             private double sprayGoal;
+            // A proliferator line fills its stock first and takes every diamond in reach. It gets a row
+            // of its own, unless there is no graphite or no site for it.
+            private Block GemsFirst(Block spray)
+            {
+                if(spray==null || spray.Key!="SprayBase" || Covered(1112) || !Fed(1109) || DryInput(1109)) return spray;
+                int gems=flows.Values.Count(x=>x.Key=="Diamond"), lines=flows.Values.Count(x=>x.Key=="SprayBase");
+                if(gems>=2+lines || !OrderAllowed("Diamond")) return spray;
+                if(skipped.Add("gems "+gems+"/"+lines)) Log("diamonds before spray rows="+gems+" sprays="+lines);
+                return Schedule.First(b=>b.Key=="Diamond");
+            }
             private Block SpraySupply()
             {
                 if(!feeds.Contains(6005) || !DysonResearch.HasCoater()) return null;
                 if(!feeds.Contains(1143))
-                    return Schedule.FirstOrDefault(b=>(b.Key=="SprayBase" || b.Key=="Spray") && Choose(b));
+                    return GemsFirst(Schedule.FirstOrDefault(b=>(b.Key=="SprayBase" || b.Key=="Spray") && Choose(b)));
                 // Repeat both paid templates. A faster final assembler alone
                 // cannot raise supply above half of the available Mk.II rate.
                 string nextPart=2*sprayGoal>made.At(1142)+.001 ? "SprayBase" :
@@ -6605,7 +7860,7 @@ namespace DspLayoutPlanner
                 if(nextPart==null || !OrderAllowed(nextPart)) return null;
                 Log("spray expand "+nextPart+" need="+sprayGoal.ToString("0.##")+
                     " ratedII="+made.At(1142)+" ratedIII="+made.At(1143));
-                return Schedule.First(b=>b.Key==nextPart);
+                return GemsFirst(Schedule.First(b=>b.Key==nextPart));
             }
             // A paid upper belt is a durable checkpoint for this job.
             // Never order spray for a partial set. Use only paid heads
@@ -6785,12 +8040,12 @@ namespace DspLayoutPlanner
                         var r=new LayoutPlanner.StationRow(f.planet,pos,Planetary,feed==null ? 0 : feed.entityId,false,true);
                         if(!r.SprayBranch(port,front,back,tools)) continue;
                         var layout=r.Layout.ToArray();
-                        if(HitsPlot(key,layout) || HitsWell(layout) || !ConstructionClearance.Fits(f,layout) ||
+                        if(HitsPlot(key,layout) || HitsWell(layout) || !LandingGround.Fits(f,layout) ||
                             !StationPlacement.TryApproach(f.planet,actor.position,pos,r.Tower.desc,out stand)) continue;
                         long work;
                         var poles=power.SprayPoles(layout,tools,pos,stand,actor.mecha.buildArea-2,main,out work);
                         if(poles==null || power.BlockReserve(main)<reserve+work || HitsPlot(key,poles) ||
-                            !ConstructionClearance.Fits(f,poles.Concat(layout).ToArray())) continue;
+                            !LandingGround.Fits(f,poles.Concat(layout).ToArray())) continue;
                         target.Addons=tools; target.Feed=feed;
                         row=r; parts=poles.Concat(layout).ToArray(); onHub=feed!=null;
                         Log(key+" planned buyer="+target.Buyer.id+" count="+tools.Length+(onHub ? " shared="+feed.id : " routed")+
@@ -6862,13 +8117,13 @@ namespace DspLayoutPlanner
                                 if(!r.SprayLine(-shift,-sign,dist-to)) continue;
                                 var layout=r.Layout.ToArray();
                                 if(!ConstructionClearance.SprayRail(f,layout,tools)) continue;
-                                if(HitsPlot(key,layout) || HitsWell(layout) || !ConstructionClearance.Fits(f,layout)) continue;
+                                if(HitsPlot(key,layout) || HitsWell(layout) || !LandingGround.Fits(f,layout)) continue;
                                 paths++;
                                 if(!StationPlacement.TryApproach(f.planet,actor.position,point,r.Tower.desc,out stand)) continue;
                                 long work;
                                 var poles=power.SprayPoles(layout,tools,point,stand,actor.mecha.buildArea-2,main,out work);
                                 if(poles==null || power.BlockReserve(main)<work+reserve ||
-                                    HitsPlot(key,poles) || !ConstructionClearance.Fits(f,poles.Concat(layout).ToArray())) continue;
+                                    HitsPlot(key,poles) || !LandingGround.Fits(f,poles.Concat(layout).ToArray())) continue;
                                 row=r; parts=poles.Concat(layout).ToArray();
                                 target.Addons=tools; target.Feed=null;
                                 Log(key+" planned buyer="+target.Buyer.id+" count="+tools.Length+" x="+x+" distance="+dist+
@@ -7034,6 +8289,8 @@ namespace DspLayoutPlanner
             private StockQuote pricing;
             private double Delivery(int item)
             {
+                if(WarpPlan.Rare(item) && imports!=null && installed.Contains("WarpChem"))
+                    return PlayerStock.Delivered(f,item)+imports.RareRate(item);
                 if(pricing==null) return PlayerStock.Delivered(f,item);
                 double rate;
                 if(!pricing.Delivered.TryGetValue(item,out rate))
@@ -7056,6 +8313,16 @@ namespace DspLayoutPlanner
                     if(rate<=0) return;
                 }
                 if(item<1100 || item==1114 || item==1120) return;
+                if(item==1124 && used.At(1015)>0 && imports.RareRate(1015)>0)
+                {
+                    var rare=LDB.recipes.Select(35);
+                    double spin=Math.Min(used.At(1015),imports.RareRate(1015))-plan.At(1015);
+                    double ratio=rare.ItemCounts[0]/(double)rare.ResultCounts[0];
+                    double amount=Math.Min(rate,Math.Max(0,spin)/ratio);
+                    Budget(plan,1015,amount*ratio,depth+1);
+                    rate-=amount;
+                    if(rate<=0) return;
+                }
                 if(item==1123 && imports.IceRate>0)
                 {
                     // Allocate the hourly supply once across all graphene buyers.
@@ -7105,7 +8372,7 @@ namespace DspLayoutPlanner
                 Budget(plan,1204,10,0);
                 if(launch)
                 {
-                    if(RocketsDue()>0) Budget(plan,1503,7.5,0);
+                    if(RocketsDue()>0) Budget(plan,1503,PlayerStock.Grown(f) && LaunchWanted ? RocketGoal() : BankRate(7.5),0);
                     Budget(plan,1501,80,0);
                     if(fusionRows.Count>0) Budget(plan,1802,FusionBurn(),0);
                 }
@@ -7140,7 +8407,7 @@ namespace DspLayoutPlanner
                 // The refineries cannot outrun the wells.
                 if(item==1114) return Math.Min(made.At(1114),made.At(1007)+Delivery(1007)+recycled)+tappedRate.At(1114)+Delivery(item);
                 // Ships bring ore to the same slots as the lanes at home.
-                return made.At(item)+tappedRate.At(item)+Delivery(item)+(item==1120 ? Gas : item==1011 ? imports.IceRate : item==1001 || item==1002 ? imports.Landed(item) : 0);
+                return made.At(item)+tappedRate.At(item)+Delivery(item)+(imports==null ? 0 : imports.SuppliedProduct(item))+(item==1120 ? Gas : item==1011 ? imports.IceRate : item==1001 || item==1002 ? imports.Landed(item) : 0);
             }
             private double Flowing(int item)
             {
@@ -7238,6 +8505,7 @@ namespace DspLayoutPlanner
                 Catalogue();
                 ReviewSpray();
                 SurveyRows();
+                WatchDrains();
                 TraceStep("plan.rows",surveyAt);
                 if(gasSupply>0 && imports.UnreceivedCollectors) gasSupply=0;
                 // The ordinary freight graph omits our privately managed
@@ -7256,7 +8524,7 @@ namespace DspLayoutPlanner
                         rate+=30d*GameMain.history.miningSpeedScale*
                             ImportLane.ContactsAt(planet.factory,claim,id).Values.Sum();
                     }
-                    made[id]=rate+parent.owner.OtherRate(f.planet,id);
+                    made[id]=Math.Max(0,rate+parent.owner.OtherRate(f.planet,id)-2*imports.ImportedBars(id+102));
                 }
                 // Keep the half-hour launch report on its exact clock edge.
                 if(GameMain.gameTick%108000!=0 && PlayerStock.SliceHome(f)) forecastDue=GameMain.gameTick;
@@ -7268,6 +8536,7 @@ namespace DspLayoutPlanner
                 pricing=new StockQuote();
                 try
                 {
+                    if(PlayerStock.Grown(f) && LaunchWanted) CheckRocketStage(observed);
                     Forecast(studyNeed,false);
                     Forecast(totalNeed,LaunchWanted || installed.Contains("Rocket"));
                     LaunchRates();
@@ -7466,12 +8735,16 @@ namespace DspLayoutPlanner
             // LabY ended at 560 oil a minute beside 6,900 idle hydrogen and
             // flew a third of the rockets of its sister run. Build the rows of
             // the last hours while there is room, whatever the valves say now.
+            // The first fleet is enough for that: a run that waited for the
+            // second one started at hour 24.3, found no ground for a full row
+            // and ended with 92 crude a minute.
             private bool OilAhead()
             {
                 long since;
-                return installed.Contains("Rocket") && imports.Collectors>=10 && Available(1120)>=2500 && RocketsDue()>0 &&
-                    !(addedAt.TryGetValue(1114,out since) && GameMain.gameTick-since<54000) &&
-                    .55*made.At(1007)+recycled<Required(totalNeed,1114);
+                if(!installed.Contains("Rocket") || imports.Collectors<5 || Available(1120)<2500 || RocketsDue()<=0 ||
+                    addedAt.TryGetValue(1114,out since) && GameMain.gameTick-since<54000) return false;
+                double hours=Math.Min(6,HoursFor(RocketsDue(),1503));
+                return Math.Pow(.857,hours)*made.At(1007)+recycled<Required(totalNeed,1114);
             }
             // It burns as much coal as hydrogen.
             private Block Reform(Rates duty,HashSet<int> seen)
@@ -7638,23 +8911,35 @@ namespace DspLayoutPlanner
             // Scale counts buyers and put them last: in T88 the rods waited
             // from hour 21 to 25 beside 4,700 idle hydrogen, the plants went
             // cold and eight fields of turbines followed.
+            private bool Uncarried(string key,int item,long stock)
+            {
+                Flow line;
+                return hungry.TryGetValue(key,out line) && line.Missing==item && Available(item)>=stock;
+            }
             private bool FusionDeuteriumDue()
             {
                 long since;
+                bool distant=Uncarried("Deuterium",1120,2400);
                 if(!feeds.Contains(1120) || !GameMain.history.RecipeUnlocked(40) || !GameMain.history.ItemUnlocked(2310) ||
-                    !Produced("Frame") || !Produced("Ring") || !OrderAllowed("Deuterium") || hungry.ContainsKey("Deuterium") ||
+                    !Produced("Frame") || !Produced("Ring") || !OrderAllowed("Deuterium") || hungry.ContainsKey("Deuterium") && !distant ||
                     Available(1120)<600 ||
                     addedAt.TryGetValue(1121,out since) && GameMain.gameTick-since<7200) return false;
                 double burn=FusionBurn();
-                bool expand=fusionRows.Count==0 || margin<900000L && GameMain.gameTick-lastFusion>=10800 &&
-                    burn<(GasIdle ? 5 : 3)*RowBurn();
-                bool pair=Supply(1802)<RocketRods()+burn+(expand ? RowBurn() : 0) &&
+                bool expand=ExpandFusion(margin,burn);
+                bool pair=Supply(1802)<DistrictRods()+burn+(expand ? RowBurn() : 0) &&
                     (expand && fusionRows.Count>0 || RodRoom());
                 double need=Math.Max(used.At(1121)+(pair ? 450 : 0),totalNeed.At(1121));
-                double live=Supply(1121)-blockedRates.At(1121);
+                // Size conversion for the plants and rocket lines we mean
+                // to run. A whole extra rod line need not run at 45/min.
+                if(!PlayerStock.SharedHome(f))
+                {
+                    double planned=DistrictRods()+burn+(expand ? RowBurn() : 0);
+                    need=Math.Max(0,used.At(1121)-10*made.At(1802))+10*planned;
+                }
+                double live=Supply(1121)-(distant ? 0 : blockedRates.At(1121));
                 if(feeds.Contains(1121) && live+.01>=need) return false;
                 Log("fusion deuterium request supply="+live+"/"+need+" gas="+Available(1120)+" rows="+fusionRows.Count+
-                    " D="+Available(1121)+" pair="+pair+" burn="+burn+" expand="+expand);
+                    " D="+Available(1121)+" pair="+pair+" burn="+burn+" expand="+expand+(distant ? " distant" : ""));
                 return true;
             }
             private Block DeuteriumDue()
@@ -7765,6 +9050,13 @@ namespace DspLayoutPlanner
                     GameMain.history.RecipeUnlocked(16) && !halted.ContainsKey(1120))
                     return Schedule.First(b=>b.Key=="Refine");
                 return DryInput(1114) ? Reform(studyNeed,new HashSet<int>()) : null;
+            }
+
+            private Block StudyCapacity()
+            {
+                if(!HasReader || installed.Contains("Yellow2") || PlayerStock.Grown(f)) return null;
+                return Schedule.FirstOrDefault(b=>(b.Key=="Plastic2" || b.Key=="Organic2" || b.Key=="Yellow2") &&
+                    Choose(b) && Possible(b));
             }
 
             private Block StudySupply()
@@ -8012,8 +9304,11 @@ namespace DspLayoutPlanner
             {
                 long now=GameMain.gameTick;
                 var open=Untapped();
+                if(EnemyGround.Active && CompanionConstruction.Zone(f))
+                    open=open.Where(b=>FogBox(b.Entity,At(b),now)).ToArray();
                 if(Balancing) open=open.Where(b=>Settling(b.Item)<=now).ToArray();
-                var boxes=open.Where(b=>Array.IndexOf(wanted,b.Item)>=0).ToArray();
+                var boxes=open.Where(b=>Array.IndexOf(wanted,b.Item)>=0 &&
+                    (probing.YellowInput==0 || FactoryStock.BoxRate(f,b.Entity)>0)).ToArray();
                 Log("taps wanted="+string.Join(",",wanted.Select(i=>i.ToString()).ToArray())+" open="+
                     string.Join(",",boxes.Select(b=>b.Entity+"/"+b.Item+"/"+b.Exports+"/"+FactoryStock.BoxRate(f,b.Entity)).ToArray())+
                     " closed="+string.Join(",",MallStock.In(f).Where(b=>Array.IndexOf(wanted,b.Item)>=0 && !boxes.Contains(b))
@@ -8061,9 +9356,10 @@ namespace DspLayoutPlanner
                     SurfacePower power; long work;
                     if(!ProbeBoxPower(at,out power,out work))
                     {
-                        tapped[anchor.Entity]=now+216000;
+                        bool dark=power.BlockReserve(power.BlockGrid())<work;
+                        tapped[anchor.Entity]=now+(dark ? 36000 : 216000);
                         // Entity IDs are positive. Keep the item deadline in the same saved clock.
-                        if(power.BlockReserve(power.BlockGrid())<work)
+                        if(dark)
                         {
                             tapped[-anchor.Item]=tapped[anchor.Entity];
                             Log("tap box without power="+anchor.Entity+"/"+anchor.Item+" until="+tapped[anchor.Entity]);
@@ -8219,6 +9515,8 @@ namespace DspLayoutPlanner
             private sealed class Need
             {
                 internal readonly HashSet<int> Seen=new HashSet<int>();
+                internal int Force;
+                internal Block Direct;
                 internal Block Order;
                 internal PlayerStock.End[] Ends;
                 internal int RodTower;
@@ -8281,7 +9579,7 @@ namespace DspLayoutPlanner
                     case "ImportFe": return "Iron";
                     case "ImportCu": return "Copper";
                     case "Yellow2": case "Plastic2": case "Organic2":
-                    case "Component2": case "Sail2": case "Rocket2": return key.Substring(0,key.Length-1);
+                    case "Component2": case "Component3": case "Sail2": case "Rocket2": return key.Substring(0,key.Length-1);
                     default: return key;
                 }
             }
@@ -8515,7 +9813,8 @@ namespace DspLayoutPlanner
                 }
                 if(CopyWait(block.Key,inputs)!=0) return false;
                 foreach(var p in inputs)
-                    if(starved.ContainsKey(p.Key) || (SpentSource(p.Key) || Drawing(p.Key)>.01 ||
+                    if(starved.ContainsKey(p.Key) || Balancing && CopyShort(block.Key,p.Key,p.Value) ||
+                        (SpentSource(p.Key) || Drawing(p.Key)>.01 ||
                         copies.ContainsKey(RowKind(block.Key))) && !Served(p.Key,p.Value)) return false;
                 return true;
             }
@@ -8558,6 +9857,161 @@ namespace DspLayoutPlanner
                     b.OpenSource(id,"miner");
                 }
                 catch(Exception) { } // The expiry still applies if the miner is not bound yet.
+            }
+            private sealed class DrainSample
+            {
+                internal Drain Target;
+                internal readonly Queue<KeyValuePair<long,int>> Stock=new Queue<KeyValuePair<long,int>>();
+            }
+            private Dictionary<long,DrainSample> drainSamples=new Dictionary<long,DrainSample>();
+            private Drain offer;
+            private long drainScan,nextOffer;
+            internal bool DrainHome(PlanetFactory site) { return site!=null && site==f; }
+            internal bool ShortForRows(int item,long now)
+            {
+                // A drone can arrive between the minute survey and the answer.
+                bool waiting=starved.ContainsKey(item);
+                foreach(var p in flows)
+                {
+                    long since;
+                    if((waiting || p.Value.Empty.TryGetValue(item,out since) && now-since>=7200) &&
+                        p.Value.In.Contains(item) && Standing(p.Key) && p.Key.storage.Any(s=>s.itemId==item &&
+                        s.localLogic==ELogisticStorage.Demand && s.count<Math.Max(1,Math.Min(s.max/10,60)))) return true;
+                }
+                return false;
+            }
+            private bool LocalTower(StationComponent h,int i)
+            {
+                return h!=null && h.id==i && h.storage!=null && OnPlanet(h,f.planetId) && h.entityId>0 &&
+                    h.entityId<f.entityCursor && h.entityId<f.entityPool.Length && f.entityPool[h.entityId].id==h.entityId &&
+                    f.entityPool[h.entityId].stationId==i && !removalStores.ContainsKey(h.entityId);
+            }
+            private bool PlayerTower(StationComponent h)
+            {
+                return h!=hub && !towers.ContainsKey(h) && !parent.Reserved(h) && !removalStores.ContainsKey(h.entityId) &&
+                    !h.isCollector && !h.isVeinCollector && FactoryStock.Foreign(f,h.entityId);
+            }
+            private void WatchDrains()
+            {
+                long now=GameMain.gameTick;
+                if(now<drainScan || f==null || f.planet==null || f.transport==null || f.transport.stationPool==null ||
+                    f.entityPool==null || !PlayerStock.Grown(f)) return;
+                drainScan=now+3600;
+                offer=null;
+                var shortItems=new HashSet<int>(starved.Keys);
+                foreach(var line in flows.Values)
+                    foreach(var p in line.Empty) if(now-p.Value>=7200) shortItems.Add(p.Key);
+                var samples=new Dictionary<long,DrainSample>();
+                var t=f.transport;
+                for(int i=1;shortItems.Count>0 && i<t.stationCursor && i<t.stationPool.Length && samples.Count<256;i++)
+                {
+                    var h=t.stationPool[i];
+                    if(!LocalTower(h,i)) continue;
+                    for(int k=0;k<h.storage.Length && samples.Count<256;k++)
+                    {
+                        var s=h.storage[k];
+                        if(s.localLogic!=ELogisticStorage.Demand || s.keepMode!=0 || s.max-s.count<1000 ||
+                            !shortItems.Contains(s.itemId) || !PlayerTower(h) || parent.drains.Any(d=>d.Planet==f.planetId &&
+                            d.Station==i && d.Entity==h.entityId && d.Slot==k && (d.Limit>0 || d.Until>now))) continue;
+                        long key=((long)i<<32)+k;
+                        DrainSample sample;
+                        if(!drainSamples.TryGetValue(key,out sample) || !sample.Target.Same(h,s))
+                            sample=new DrainSample { Target=new Drain { Planet=f.planetId,Station=i,Entity=h.entityId,
+                                Gid=h.gid,Slot=k,Item=s.itemId,Old=s.max,Remote=s.remoteLogic,Stores=h.storage,
+                                Position=f.entityPool[h.entityId].pos } };
+                        samples.Add(key,sample);
+                        var stock=sample.Stock;
+                        while(stock.Count>0 && now-stock.Peek().Key>36000) stock.Dequeue();
+                        // localOrder is positive only while a drone of the planet brings the item; a slot filled by a belt or by
+                        // ships takes nothing from the companion's rows.
+                        if(offer==null && now>=nextOffer && s.localOrder>0 && parent.drains.Count<128 && stock.Any(p=>s.count-p.Value>=300))
+                        {
+                            offer=sample.Target;
+                            offer.ReadName(f);
+                            CompanionNews.Report("hint.drain",s.itemId,s.count,f.planetId,offer.Where,offer);
+                        }
+                        stock.Enqueue(new KeyValuePair<long,int>(now,s.count));
+                    }
+                }
+                drainSamples=samples;
+            }
+            internal bool DrainChoice(CompanionVoice.Question q,string action)
+            {
+                long now=GameMain.gameTick;
+                var d=q.Drain;
+                if(d==null || q.Factory!=f || f==null || f.planet==null || !f.planet.factoryLoaded ||
+                    d.Item!=q.Item || !PlayerStock.Grown(f)) return false;
+                var h=d.Find(f);
+                bool low=ShortForRows(d.Item,now) || action!=null &&
+                    flows.Values.Any(l=>l.In.Contains(d.Item) && l.Hunger.At(d.Item)>=.3);
+                if(h==null || !PlayerTower(h) || !low) return false;
+                int count=h.storage[d.Slot].count;
+                if(action==null)
+                {
+                    if(d!=offer || now>=drainScan || d.Old-count<1000 || parent.drains.Count>=128) return false;
+                    offer=null;
+                    nextOffer=now+36000;
+                    d.Until=now+432000;
+                    parent.drains.Add(d);
+                    Log("drain ask"+d.Details+" stock="+count+" max="+d.Old);
+                    return true;
+                }
+                if(d.Return || !parent.drains.Contains(d) || d.Limit!=0 || now>=d.Until) return false;
+                if(action=="current") return true;
+                if(action=="keep")
+                {
+                    d.Until=now+2160000;
+                    Log("drain keep"+d.Details+" until="+d.Until);
+                    return true;
+                }
+                int limit=((count+99)/100)*100;
+                if(action!="share" || limit<=0 || limit>=d.Old) return false;
+                d.Changed=now;
+                try { if(!d.Set(f,h,limit)) return false; }
+                catch(Exception ex) { Log("drain refused"+d.Details+" "+ex.Message); return false; }
+                parent.nextDrain=now;
+                Log("drain share"+d.Details+" stock="+count+" max="+d.Old+"->"+limit);
+                return true;
+            }
+
+            private bool recyclingSurplus;
+            private bool FullHydrogen()
+            {
+                if(f==null || f.planet==null || f.transport==null || f.transport.stationPool==null || f.entityPool==null) return false;
+                var t=f.transport;
+                for(int i=1;i<t.stationCursor && i<t.stationPool.Length;i++)
+                {
+                    var h=t.stationPool[i];
+                    Flow line;
+                    if(!LocalTower(h,i) || flows.TryGetValue(h,out line) && line.Key=="Crack" && !OilClosed(h)) continue;
+                    foreach(var s in h.storage)
+                        if(s.itemId==1120 && s.localLogic==ELogisticStorage.Supply && s.max>0 && s.count>=s.max &&
+                            RemoteOreStation.Unreserved(s)>0 && !PrivateItem(h,1120) &&
+                            (FactoryStock.Generation(f,h.entityId)>0 || FactoryStock.Foreign(f,h.entityId))) return true;
+                }
+                return false;
+            }
+            private Block SurplusOil(Block usual)
+            {
+                long now=GameMain.gameTick;
+                var row=Schedule.First(b=>b.Key=="Recycle");
+                bool ice=Jammed("Graphene",1123)==1120 ||
+                    flows.Values.Any(l=>l.Key=="Graphene" && l.In.Contains(1011) && l.Idle.At(1120)>=.4);
+                // Both external inputs must already be served. Never request cracking to feed this choice.
+                bool use=!ShortForRows(1120,now) && !ShortForRows(1006,now) && !hungry.ContainsKey("Recycle") &&
+                    RecycleInstead() && (ice || FullHydrogen()) && Available(1114)>=10;
+                if(use)
+                {
+                    var needs=Buyers(row);
+                    use=needs.At(1006)>0 && FlowStock(1006)>=needs.At(1006) && Served(1006,needs.At(1006)) &&
+                        Served(1120,needs.At(1120)) && RowReady(row);
+                }
+                if(recyclingSurplus!=use)
+                {
+                    recyclingSurplus=use;
+                    Log("oil choice="+(use ? row.Key : usual.Key)+" spare hydrogen="+use+" ice jam="+ice);
+                }
+                return use ? row : usual;
             }
             private bool RecycleInstead()
             {
@@ -8717,7 +10171,8 @@ namespace DspLayoutPlanner
                     flows.Values.Any(l=>l.Key=="Graphene" && l.Missing==1011) && Supply(1123)-blockedRates.At(1123)<goal;
                 bool balance=Balancing;
                 bool total=balance && depth==0 && (buyer=="dry" || buyer=="next" || buyer=="Study");
-                if(!iceEmpty && buyer!="source" && Served(item,total ? Math.Max(0,goal-Drawing(item)) : goal))
+                bool pace=balance && (buyer=="pace" || CopyShort(buyer,item,goal));
+                if(!pace && !iceEmpty && buyer!="source" && Served(item,total ? Math.Max(0,goal-Drawing(item)) : goal))
                 {
                     if(Supporting && item==rodInput) walk.RodTower=item;
                     Decision(item,buyer,"tower","fed");
@@ -8788,6 +10243,15 @@ namespace DspLayoutPlanner
                     Decision(item,buyer,"wait","source");
                     yield break;
                 }
+                if(balance && installed.Contains(block.Key) && (item==1502 || item==1503 || item==1501))
+                {
+                    if(!LaunchWanted || !installed.Contains("Silos") || !installed.Contains("Ejectors") ||
+                        item!=1501 && finishingRockets || (block=LaunchCopy(block))==null)
+                    {
+                        WaitFor(walk,6,item,0,null,GameMain.gameTick+3600);
+                        yield break;
+                    }
+                }
                 bool alternate=false;
                 if(balance && item==1114 && SpentSource(1007) && !Served(1007,Math.Max(1,Buyers(block).At(1007))))
                 {
@@ -8799,6 +10263,11 @@ namespace DspLayoutPlanner
                     }
                     block=Schedule.First(b=>b.Key=="Recycle");
                     alternate=true;
+                }
+                else if(balance && item==1114 && block.Key=="Reform" && buyer!="Crack" && !walk.Seen.Contains(1120))
+                {
+                    block=SurplusOil(block);
+                    alternate=block.Key=="Recycle";
                 }
                 if(item==1120 && PlayerStock.Grown(f) && CrackRoom)
                 {
@@ -8848,7 +10317,7 @@ namespace DspLayoutPlanner
                         }
                 }
                 if(!OrderAllowed(block.Key) || !(Supporting && (item==1802 || item==rodInput)) &&
-                    (!alternate && halted.ContainsKey(item) || installed.Contains(block.Key) && !DryFor(item,7200) &&
+                    (!alternate && halted.ContainsKey(item) || installed.Contains(block.Key) && !pace && !DryFor(item,7200) &&
                     !(balance && (starved.ContainsKey(item) || Drawing(item)>.01 || alternate))))
                 {
                     if(Supporting && !HeldRow(block.Key) && !OrderAllowed(block.Key)) walk.Cooling=true;
@@ -8897,7 +10366,8 @@ namespace DspLayoutPlanner
                 bool missing=false;
                 foreach(int id in inputs.Keys.OrderBy(i=>block.Key!="Broadband" ? 0 : i==1124 ? 0 : i==1113 ? 1 : 2))
                 {
-                    if((!balance || !starved.ContainsKey(id)) && Served(id,inputs.At(id))) { Decision(id,block.Key,"tower","fed"); continue; }
+                    if((!balance || !starved.ContainsKey(id) && !CopyShort(block.Key,id,inputs.At(id))) &&
+                        Served(id,inputs.At(id))) { Decision(id,block.Key,"tower","fed"); continue; }
                     if(balance && proof!=id && BalanceNote(block.Key+"/"+id,"short "+Drawing(id)))
                         Log("row short key="+block.Key+" item="+id+" supply="+Math.Round(Flowing(id))+
                             " draw="+Math.Round(Drawing(id))+" stock="+FlowStock(id)+" need="+Math.Round(inputs[id])+
@@ -8961,9 +10431,35 @@ namespace DspLayoutPlanner
                 if(needLaunchDuty && parent.owner.Launch!=null && !parent.owner.Launch.Parked && !Fed(1503))
                 {
                     var wants=new Rates();
-                    wants[1503]=1;
+                    wants[1503]=Balancing ? Math.Max(1,RocketGoal()) : 1;
                     foreach(int step in NeedItem(walk,1503,"launch",wants,0)) yield return step;
                     if(walk.Done) yield break;
+                }
+                else if(PlayerStock.Grown(f) && Purple && Fed(1503) && parent.owner.Launch!=null && !parent.owner.Launch.Parked &&
+                    feeds.Contains(6005) && !installed.Contains("PadLens") && !installed.Contains("Silos2") &&
+                    Available(2312)<2 && Available(1209)<40 && (!installed.Contains("Silos") || SecondPairDue()))
+                {
+                    var wants=new Rates();
+                    wants[1209]=1;
+                    foreach(int step in NeedItem(walk,1209,"lens",wants,0)) yield return step;
+                    if(walk.Done) yield break;
+                }
+                // A supplied end product does not prove its upstream capacity.
+                // Quote each net rate separately so a recursive buyer still asks
+                // for a whole new row on top of the standing draw.
+                if(Balancing && needLaunchDuty && LaunchWanted && Fed(1503) && RocketGoal()>0 && RocketsDue()>0)
+                {
+                    foreach(var p in rocketNeeds.ToArray())
+                    {
+                        yield return 1;
+                        int id=p.Key;
+                        if(id<1100 || id==1120 || id==1114 || !suppliers.ContainsKey(id) ||
+                            walk.Seen.Contains(id) || p.Value<=0 || Supply(id)+.01>=p.Value ||
+                            Plenty(id) || id==1802 && RodStocked()) continue;
+                        var wants=new Rates{{id,p.Value}};
+                        foreach(int step in NeedItem(walk,id,"pace",wants,0)) yield return step;
+                        if(walk.Done) yield break;
+                    }
                 }
                 foreach(int id in emptyUntil.Keys.ToArray())
                 {
@@ -9020,12 +10516,130 @@ namespace DspLayoutPlanner
                 }
                 IdleWalk(walk);
             }
+            // Count commissioning events, never a change in existing rows' rates.
+            private bool wishOrder;
+            private bool WishRow(string key)
+            {
+                if(wish==null || wish.Kind!=CompanionGoal.Factory) return false;
+                var b=WishBlock(wish.Item);
+                return b!=null && b.Key==key;
+            }
+            private void WishBuilt()
+            {
+                if(wish.Kind!=CompanionGoal.Factory || dock==null) return;
+                Flow flow;
+                flows.TryGetValue(dock,out flow);
+                double rate=flow==null ? 0 : flow.Rated.At(wish.Item);
+                if(flow==null && row!=null)
+                {
+                    var output=new Rates();
+                    var input=new Rates();
+                    foreach(var unit in row.Layout) CountRecipe(unit,output,input);
+                    rate=Math.Max(0,output.At(wish.Item)-input.At(wish.Item));
+                }
+                if(rate<=0 && !WishRow(name) || !wish.Counted.Add(dock.id)) return;
+                wish.Rows++;
+                wish.Made+=rate;
+                wish.Gain=GameMain.gameTick;
+                wish.Reason="";
+                Log("wish row built key="+name+" rate="+rate+" total="+wish.Made+" count="+wish.Rows);
+                if(wish.Made+.000001>=wish.Rate) EndWish("done");
+                else if(wish.Rows>=12)
+                {
+                    EndWish("row limit");
+                }
+            }
+            private IEnumerable<int> WishSteps(Need walk,Wish w)
+            {
+                Catalogue();
+                asking.Clear();
+                if(w.Kind==CompanionGoal.Factory)
+                {
+                    var b=WishBlock(w.Item);
+                    if(b==null) { WishReason("제조법 연구 대기"); yield break; }
+                    if(imports.OreReceived(w.Item))
+                    {
+                        if(OwnFull(w.Item) && (Drawing(w.Item)<=.01 || halted.ContainsKey(w.Item)))
+                        { WishReason("생산품 포화 · 소비처 필요"); yield break; }
+                        walk.Force=w.Item;
+                        WishReason("수입 광석 제련 대기");
+                        yield break;
+                    }
+                    if(PowerBlocked(b.Key)) { WishReason("전력 부족"); yield break; }
+                    Land plot;
+                    if(land.TryGetValue(b.Key,out plot) && plot.Retry>GameMain.gameTick)
+                    { WishReason("건설 부지 부족"); yield break; }
+                    if(!OrderAllowed(b.Key))
+                    {
+                        if(w.Reason=="") WishReason("생산 라인 재시도 대기");
+                        yield break;
+                    }
+                    if(OwnFull(w.Item) && (Drawing(w.Item)<=.01 || halted.ContainsKey(w.Item)))
+                    { WishReason("생산품 포화 · 소비처 필요"); yield break; }
+                    int jam=Jammed(b.Key,w.Item);
+                    if(jam>0) { WishReason(LayoutPlanner.ItemName(jam)+" 포화"); yield break; }
+                    var inputs=Buyers(b);
+                    bool shortfall=false;
+                    foreach(int id in inputs.Keys)
+                    {
+                        if(Served(id,inputs.At(id))) continue;
+                        shortfall=true;
+                        WishReason(LayoutPlanner.ItemName(id)+" 공급 부족");
+                        foreach(int step in NeedItem(walk,id,b.Key,inputs,1)) yield return step;
+                        if(walk.Done || wish!=w) yield break;
+                    }
+                    if(shortfall) yield break;
+                    walk.Direct=walk.Order=b;
+                    w.Reason="건설 부지 확인 중";
+                    Log("wish order row="+b.Key+" item="+w.Item);
+                    yield break;
+                }
+                if(w.Kind==CompanionGoal.Supply)
+                {
+                    if(w.Held>0 || w.Final || w.Missing==0) yield break;
+                    Dictionary<int,int> parts;
+                    if(!kitNeeds.TryGetValue("Wish",out parts)) yield break;
+                    foreach(var p in parts.ToArray())
+                    {
+                        if(wish!=w) yield break;
+                        if(flows.Values.Any(l=>l.Out.Contains(p.Key) && l.Missing==0) && !starved.ContainsKey(p.Key)) continue;
+                        foreach(int step in NeedItem(walk,p.Key,"wish",new Rates{{p.Key,p.Value}},0)) yield return step;
+                        if(walk.Done) yield break;
+                    }
+                    yield break;
+                }
+                foreach(int id in w.Studies)
+                {
+                    if(wish!=w) yield break;
+                    if(GameMain.history.TechUnlocked(id)) continue;
+                    foreach(int item in LDB.techs.Select(id).Items??new int[0])
+                    {
+                        if(item<6001 || item>6006 || feeds.Contains(item) || WishBlock(item)==null) continue;
+                        WishReason(LayoutPlanner.ItemName(item)+" 생산 대기");
+                        foreach(int step in NeedItem(walk,item,"wish",new Rates{{item,1}},0)) yield return step;
+                        if(walk.Done || wish!=w) yield break;
+                    }
+                }
+            }
+            private IEnumerable<int> RequestedNeeds(Need walk,Wish w)
+            {
+                foreach(int step in WishSteps(walk,w)) yield return step;
+                if(!walk.Done && wish==w)
+                {
+                    if(w.Kind==CompanionGoal.Research && w.Retry==0 && w.Reason!="" && w.Studies.All(id=>
+                        GameMain.history.TechUnlocked(id) || (LDB.techs.Select(id).Items??new int[0]).All(item=>
+                            item<6001 || item>6006 || feeds.Contains(item)))) w.Reason="";
+                    foreach(int step in imports.FleetNeeds(walk)) yield return step;
+                }
+            }
             private bool WalkNeeds()
             {
                 var walk=new Need();
                 name="Need"; start=GameMain.gameTick;
-                return PlaceLater(PlayerStock.Grown(f) ? imports.FleetNeeds(walk) : NeedSteps(walk),()=>{
+                var request=wish;
+                return PlaceLater(PlayerStock.Grown(f) ? (request==null ? imports.FleetNeeds(walk) : RequestedNeeds(walk,request)) : NeedSteps(walk),()=>{
                     name=null;
+                    if(request!=null && request!=wish) return;
                     imports.ObserveWalk(walk);
                     if(walk.Order!=null && imports.AwaitingGas && !DryInput(1114) &&
                         (walk.Order.Key=="Reform" || walk.Order.Key=="Refine" || walk.Order.Key=="Crack" && !PlayerStock.Grown(f)))
@@ -9039,11 +10653,18 @@ namespace DspLayoutPlanner
                     else if(walk.Order.Key=="Import" && (PrivateItem(hub,1003) || PrivateItem(hub,1004) ||
                         !imports.RoomForPair() || attempts.ContainsKey("Import") && attempts["Import"]>=3))
                         walk.Order=imports.SmallSmelter(walk) ?? walk.Order;
-                    bool ordered=walk.Ends!=null ? ChooseTap(new TapQuote{Ends=walk.Ends},false) :
-                        walk.Order!=null && OrderBlock(walk.Order,null);
+                    bool ordered;
+                    wishOrder=walk.Direct!=null && walk.Order==walk.Direct;
+                    try
+                    {
+                        ordered=walk.Ends!=null ? ChooseTap(new TapQuote{Ends=walk.Ends},false) :
+                            walk.Order!=null && OrderBlock(walk.Order,null);
+                    }
+                    finally { wishOrder=false; }
                     if(ordered) stalledAt=0;
                     else
                     {
+                        if(walk.Direct!=null && walk.Order==walk.Direct) WishReason("생산 라인 재시도 대기");
                         if(stalledAt==0) stalledAt=GameMain.gameTick;
                         next=GameMain.gameTick+(walk.Pending ? 60 : 300);
                         if(Balancing) Refused(walk.Order ?? wanted);
@@ -9087,6 +10708,7 @@ namespace DspLayoutPlanner
                 q.Ends=q.Ends.Select(e=>e.Stamp()).ToArray();
                 var anchor=q.Ends[0];
                 if(!anchor.Open(f)) return false;
+                if(EnemyGround.Active && !FogBox(anchor.Entity,anchor.Position,GameMain.gameTick)) return false;
                 anchor.Minimum=EndMinimum(anchor.Item);
                 endPlans=q.Ends;
                 q.Stats=new SurfaceSupply.LinkStats();
@@ -9155,7 +10777,7 @@ namespace DspLayoutPlanner
                 internal PlayerStock.End[] Ends;
                 internal int[] Wanted;
                 internal int Tries,Orders;
-                internal bool Blocked;
+                internal bool Blocked,Only;
                 internal SurfaceSupply.LinkStats Stats;
                 internal string Prior;
                 internal int[] Items;
@@ -9163,7 +10785,7 @@ namespace DspLayoutPlanner
                 internal readonly Dictionary<int,long> Refused=new Dictionary<int,long>();
                 internal readonly HashSet<int> Routed=new HashSet<int>();
                 internal KeyValuePair<StationComponent,MallStock.Box>[] Pairs;
-                internal int Retry;
+                internal int Retry,YellowInput;
                 internal readonly HashSet<Vector3> Tried=new HashSet<Vector3>();
                 internal Vector3[] Sources;
                 internal SurfacePower Budget;
@@ -9196,7 +10818,8 @@ namespace DspLayoutPlanner
                 bool selected;
                 try
                 {
-                    selected=supply ? (priorItem>0 && Tap(new[]{priorItem},true) || TapBoxes()) : Tap(q.Wanted,false);
+                    selected=q.YellowInput>0 ? Tap(new[]{q.YellowInput},true) :
+                        supply ? (priorItem>0 && Tap(new[]{priorItem},true) || !q.Only && TapBoxes()) : Tap(q.Wanted,false);
                 }
                 finally
                 {
@@ -9302,6 +10925,20 @@ namespace DspLayoutPlanner
                 items=endPlans.Select(e=>e.Item).Distinct().ToArray();
                 taps=endPlans.Select(e=>new KeyValuePair<int,int>(e.Item,e.Entity)).ToList();
             }
+            private IEnumerable<int> TraceSearch(string stage,IEnumerable<int> search)
+            {
+                using(var it=search.GetEnumerator())
+                {
+                    while(true)
+                    {
+                        long began=System.Diagnostics.Stopwatch.GetTimestamp();
+                        bool more=it.MoveNext();
+                        TraceDetail(stage,began);
+                        if(!more) yield break;
+                        yield return it.Current;
+                    }
+                }
+            }
             private IEnumerable<int> TapSteps(TapQuote q)
             {
                 if(q.Ends!=null)
@@ -9309,11 +10946,11 @@ namespace DspLayoutPlanner
                     var end=q.Ends[0];
                     var outlet=end.Outlet();
                     var socket=new SurfaceSupply.LinkQuote();
-                    foreach(int step in SurfaceSupply.ForLink(f.planet,outlet,false).TailSteps(outlet,socket)) yield return step;
+                    foreach(int step in TraceSearch("search.tap.tail",SurfaceSupply.ForLink(f.planet,outlet,false).TailSteps(outlet,socket))) yield return step;
                     if(!socket.Proven) { q.Blocked=end.Open(f); yield break; }
                     StationPlacement site=null;
-                    foreach(int step in StationPlacement.SourceSites(actor,LDB.items.Select(Planetary),q.Sources,
-                        s=>site=s,bad,q.Budget,null,true))
+                    foreach(int step in TraceSearch("search.tap.site",StationPlacement.SourceSites(actor,LDB.items.Select(Planetary),q.Sources,
+                        s=>site=s,bad,q.Budget,null,true)))
                     {
                         yield return 1;
                         if(site==null) continue;
@@ -9321,7 +10958,7 @@ namespace DspLayoutPlanner
                         q.Stats.Sites++;
                         var quote=new SurfaceSupply.LinkQuote{Site=site.Parts,Area=new GroundNews.Bounds(),Stats=q.Stats};
                         int revision=GroundNews.Revision(f);
-                        foreach(int part in ProvePad(quote)) yield return part;
+                        foreach(int part in TraceSearch("search.tap.prove",ProvePad(quote))) yield return part;
                         if(quote.Proven && !quote.Area.TouchedSince(f,revision) && end.Open(f))
                         {
                             KeepEnds(quote);
@@ -9335,8 +10972,8 @@ namespace DspLayoutPlanner
                     }
                     yield break;
                 }
-                foreach(var step in StationPlacement.NearSources(actor,LDB.items.Select(Planetary),q.Sources,
-                    s=>q.Pad=s,bad,q.Budget)) yield return 1;
+                foreach(var step in TraceSearch("search.tap.near",StationPlacement.NearSources(actor,LDB.items.Select(Planetary),q.Sources,
+                    s=>q.Pad=s,bad,q.Budget))) yield return 1;
             }
             private bool PadNear(Vector3[] sources)
             {
@@ -9375,7 +11012,7 @@ namespace DspLayoutPlanner
                     (pickup!=null ? !end.CanPick(f,pickup) : !path.Any(p=>p.inputObjId==end.Entity))) return null;
                 last.output=null; last.outputObjId=dock.entityId;
                 Vector3 at; float walked;
-                if(!ConstructionClearance.Fits(f,path) ||
+                if(!LandingGround.Fits(f,path) ||
                     !SurfaceGround.TryApproach(f.planet,actor.position,end.Position,5,out at,out walked)) return null;
                 Log("end proven path entity="+end.Entity+" port="+last.outputToSlot+" length="+path.Length);
                 return new AutoBuilder(path,at,"행성 물류 공급 벨트",FactoryStock.In(f),.5,beltSource:end.Outlet())
@@ -9518,7 +11155,7 @@ namespace DspLayoutPlanner
                 if(f.transport.GetStationComponent(valve.id)!=valve) return;
                 int i=Array.FindIndex(valve.storage,s=>s.itemId==1114);
                 if(i<0 || PrivateSlot(valve,i)) return;
-                f.transport.SetStationStorage(valve.id,i,1114,valve.storage[i].max,oilShut ? ELogisticStorage.None :
+                f.transport.SetStationStorage(valve.id,i,1114,ImportStationPower.SlotLimit(valve.storage[i].max),oilShut ? ELogisticStorage.None :
                     ELogisticStorage.Demand,ELogisticStorage.None,actor);
                 FactoryStock.Changed(f);
                 RememberSettings(valve);
@@ -9557,7 +11194,7 @@ namespace DspLayoutPlanner
                 if(f.transport.GetStationComponent(valve.id)!=valve) return;
                 int i=Array.FindIndex(valve.storage,s=>s.itemId==1120);
                 if(i<0 || PrivateSlot(valve,i)) return;
-                f.transport.SetStationStorage(valve.id,i,1120,valve.storage[i].max,gasShut ? ELogisticStorage.None :
+                f.transport.SetStationStorage(valve.id,i,1120,ImportStationPower.SlotLimit(valve.storage[i].max),gasShut ? ELogisticStorage.None :
                     ELogisticStorage.Demand,ELogisticStorage.None,actor);
                 FactoryStock.Changed(f);
                 RememberSettings(valve);
@@ -9624,7 +11261,7 @@ namespace DspLayoutPlanner
                 if(f.transport.GetStationComponent(valve.id)!=valve) return;
                 int i=Array.FindIndex(valve.storage,s=>s.itemId==widenItem && s.localLogic==ELogisticStorage.Demand);
                 if(i<0 || PrivateSlot(valve,i)) return;
-                int cap=Math.Max(400,3*valve.storage[i].max);
+                int cap=ImportStationPower.SlotLimit(Math.Min(5000,Math.Max(400,3*valve.storage[i].max)));
                 f.transport.SetStationStorage(valve.id,i,widenItem,cap,ELogisticStorage.Demand,valve.storage[i].remoteLogic,actor);
                 FactoryStock.Changed(f);
                 RememberSettings(valve);
@@ -9683,7 +11320,16 @@ namespace DspLayoutPlanner
             {
                 var history=GameMain.history;
                 double missing=FullSpherePlan.RequiredLatitude-history.dysonNodeLatitude;
-                if(missing<=0) return 0;
+                if(missing<=0)
+                {
+                    // Keep only the colours needed by the active sail upgrade.
+                    int id=history.currentTech;
+                    if(id!=4201 && id!=4202) return 0;
+                    var speed=LDB.techs.Select(id);
+                    int slot=speed==null || speed.Items==null ? -1 : Array.IndexOf(speed.Items,cube);
+                    return slot<0 || speed.ItemPoints==null || slot>=speed.ItemPoints.Length ? 0 :
+                        (DysonForecast.HashesRemaining(speed,history.TechState(id))*speed.ItemPoints[slot]+3599)/3600;
+                }
                 var topic=LDB.techs.Select(DysonForecast.StressTech);
                 int n=topic==null || topic.Items==null ? -1 : Array.IndexOf(topic.Items,cube);
                 int value=topic==null || topic.UnlockFunctions==null ? -1 : Array.IndexOf(topic.UnlockFunctions,26);
@@ -9700,29 +11346,43 @@ namespace DspLayoutPlanner
             }
             private long cubeAt;
             private bool cubeShut;
+            // No row may burn the chips and lenses of the rockets once the last
+            // level is known. The freeze after a standstill and the lock of a
+            // former switch kept them open for up to two hours.
+            private bool StudyOver
+            {
+                get { return feeds.Contains(6005) && LaunchWanted &&
+                    GameMain.history.dysonNodeLatitude>=FullSpherePlan.RequiredLatitude; }
+            }
             private bool CubeDue()
             {
                 if(GameMain.gameTick<cubeAt || !LaunchWanted) return false;
-                cubeAt=GameMain.gameTick+7200;
+                bool over=StudyOver;
+                cubeAt=GameMain.gameTick+(over ? 600 : 7200);
                 foreach(var p in flows.Where(x=>x.Value.Out.Length==1 && x.Value.Out[0]>=6001 && x.Value.Out[0]<=6005)
                     .OrderByDescending(x=>x.Value.Out[0]))
                 {
                     if(f.transport.GetStationComponent(p.Key.id)!=p.Key) continue;
                     int cube=p.Value.Out[0];
-                    bool closed=p.Key.storage.Any(s=>p.Value.In.Contains(s.itemId) && s.localLogic==ELogisticStorage.None);
+                    bool closed=Enumerable.Range(0,p.Key.storage.Length).Any(i=>p.Value.In.Contains(p.Key.storage[i].itemId) &&
+                        p.Key.storage[i].localLogic==ELogisticStorage.None && !PrivateSlot(p.Key,i));
                     long left=CubesLeft(cube);
+                    if(cube==6005 && (installed.Contains("Warp") || installed.Contains("WarpChem"))) left=Math.Max(left,200);
                     bool shut=feeds.Contains(6005) && (left==0 || Stored(cube)>=left+(closed ? 100 : 600));
                     // Green sets the pace of the levels. Another cube far
                     // ahead of it only takes what the launch chain waits for.
-                    if(!shut && cube<6005) shut=Stored(cube)>=Stored(6005)+(closed ? 1000 : 2500) &&
+                    if(!over && !shut && cube<6005) shut=Stored(cube)>=Stored(6005)+(closed ? 1000 : 2500) &&
                         (closed || p.Value.In.Any(DryInput));
-                    if(!shut && cube==6005 && installed.Contains("Rocket") && RocketsDue()>0)
+                    if(!over && !shut && cube==6005 && installed.Contains("Rocket") && RocketsDue()>0)
                     {
                         long lead=Stored(6005)-Enumerable.Range(6001,4).Min(i=>Stored(i));
                         shut=lead>(closed ? 750 : 1500);
                         if(shut!=closed) Log("green lead="+lead+" shut="+shut);
                     }
-                    if(shut==closed || !CanSwitch(p.Key)) continue;
+                    if(shut==closed || !(over && shut) && !CanSwitch(p.Key)) continue;
+                    // Slots of the player stay as they are.
+                    if(shut && !Enumerable.Range(0,p.Key.storage.Length).Any(i=>p.Value.In.Contains(p.Key.storage[i].itemId) &&
+                        p.Key.storage[i].localLogic==ELogisticStorage.Demand && !PrivateSlot(p.Key,i))) continue;
                     valve=p.Key; cubeShut=shut; cubeAt=0;
                     return true;
                 }
@@ -9737,13 +11397,44 @@ namespace DspLayoutPlanner
                 {
                     var s=valve.storage[i];
                     if(!line.In.Contains(s.itemId) || s.localLogic!=from || PrivateSlot(valve,i)) continue;
-                    f.transport.SetStationStorage(valve.id,i,s.itemId,s.max,cubeShut ? ELogisticStorage.None : ELogisticStorage.Demand,
+                    f.transport.SetStationStorage(valve.id,i,s.itemId,ImportStationPower.SlotLimit(s.max),cubeShut ? ELogisticStorage.None : ELogisticStorage.Demand,
                         ELogisticStorage.None,actor);
                 }
                 FactoryStock.Changed(f);
                 RememberSettings(valve);
                 HoldValve();
                 Log("cube row id="+valve.id+" item="+line.Out[0]+" shut="+cubeShut+" held="+Stored(line.Out[0])+" left="+CubesLeft(line.Out[0]));
+            }
+            // The factory goes on without the worker when the sphere is done.
+            // Nobody else would ever open what was closed for the rockets.
+            internal void OpenValves(bool cubes)
+            {
+                int n=0;
+                if(f==null || f.transport==null) return;
+                CheckTowers(true);
+                foreach(var p in flows.ToArray())
+                {
+                    var h=p.Key;
+                    if(h==null || h.storage==null || !owned.Contains(h) || f.transport.GetStationComponent(h.id)!=h) continue;
+                    if(cubes && !p.Value.Out.Any(i=>i>=6001 && i<=6005)) continue;
+                    bool changed=false;
+                    for(int i=0;i<h.storage.Length;i++)
+                    {
+                        var s=h.storage[i];
+                        bool buys=p.Value.In.Contains(s.itemId),sells=p.Value.Out.Contains(s.itemId);
+                        if(s.itemId<=0 || buys==sells || s.localLogic!=ELogisticStorage.None ||
+                            s.remoteLogic!=ELogisticStorage.None || PrivateSlot(h,i)) continue;
+                        f.transport.SetStationStorage(h.id,i,s.itemId,ImportStationPower.SlotLimit(s.max),buys ? ELogisticStorage.Demand : ELogisticStorage.Supply,
+                            ELogisticStorage.None,actor);
+                        changed=true;
+                    }
+                    if(!changed) continue;
+                    RememberSettings(h);
+                    n++;
+                }
+                if(n==0) return;
+                FactoryStock.Changed(f);
+                Log("valves open again rows="+n);
             }
             // A shut red cube row has a disabled graphite demand slot.
             // It must reopen as demand through TurnCube, never as supply.
@@ -9775,7 +11466,7 @@ namespace DspLayoutPlanner
                 {
                     var s=valve.storage[i];
                     if(s.itemId!=1109 || s.localLogic==ELogisticStorage.Demand || PrivateSlot(valve,i)) continue;
-                    f.transport.SetStationStorage(valve.id,i,1109,s.max,valveShut ? ELogisticStorage.None : ELogisticStorage.Supply,
+                    f.transport.SetStationStorage(valve.id,i,1109,ImportStationPower.SlotLimit(s.max),valveShut ? ELogisticStorage.None : ELogisticStorage.Supply,
                         ELogisticStorage.None,actor);
                 }
                 RememberSettings(valve);
@@ -9788,6 +11479,7 @@ namespace DspLayoutPlanner
             private Func<bool> validPlan;
             private bool Plan()
             {
+                SurfacePower.LastBlockPlan=GameMain.gameTick;
                 pricing=new StockQuote();
                 try { return QuoteOrder(); }
                 finally { pricing=null; }
@@ -9840,10 +11532,12 @@ namespace DspLayoutPlanner
                 TraceStep("plan.exports",began);
                 if(sliced) yield return 0;
                 began=System.Diagnostics.Stopwatch.GetTimestamp();
-                bool review=!askedPower && warming==null && !watchOrder &&
+                bool emergency=GameMain.gameTick>=nextInletCheck && PlayerStock.Grown(f) && LaunchWanted &&
+                    RocketDrawing() && RodEmergency();
+                bool review=emergency ? ReviewInlets() : !askedPower && warming==null && !watchOrder &&
                     (SwitchAllowed("ProcessorReserve") && ReviewProcessors() || ReviewInlets());
                 if(!review && warming!=null && !PlayerStock.Grown(f)) { warming=null; warmingIds=null; }
-                bool skip=!review && (ShellCovered() && !askedPower && warming==null || !PlayerStock.Measured(f));
+                bool skip=!review && ((wish==null || wish.Held>0 && GameMain.gameTick<wish.Retry) && ShellCovered() && !askedPower && warming==null || !PlayerStock.Measured(f));
                 TraceStep("plan.review",began);
                 if(review) { yield return 1; yield break; }
                 if(skip) yield break;
@@ -9984,6 +11678,7 @@ namespace DspLayoutPlanner
                 }
                 if(!waiting || cycles!=rodCycles || rodQuiet==0 || rodQuiet>now) rodQuiet=waiting ? now : 0;
                 if(rodQuiet>0 && now-rodQuiet==36000) Log("rod idle ticks=36000 cycles="+cycles+" waiting for input");
+                if(cycles>rodCycles && rodCycles>0 && PlayerStock.Grown(f)) lastRodOutput=now;
                 rodCycles=cycles;
                 if(coldStarts.Count>0 && !ColdFusion()) coldStarts.Clear();
                 if(linkFailures.Count>0 && rodQuiet==0 && LocalSupply(1802)>0 && !ColdFusion()) linkFailures.Clear();
@@ -10158,6 +11853,183 @@ namespace DspLayoutPlanner
                 }
                 return false;
             }
+            private string firstRow;
+            private int firstProduct;
+            private long firstUntil;
+            private readonly Dictionary<string,long> firstRetry=new Dictionary<string,long>();
+            private void EndKitFirst(string reason)
+            {
+                long now=GameMain.gameTick;
+                firstRetry[firstRow]=Math.Min(now,firstUntil)+216000;
+                if(firstProduct==1006) firstRetry[firstRow=="Pad1006" ? "Ore1006" : "Pad1006"]=firstRetry[firstRow];
+                Log("kit hold end row="+firstRow+" reason="+reason+" retry="+firstRetry[firstRow]);
+                firstRow=null;
+            }
+            private Block KitSource(int item)
+            {
+                if(item==1003 || item==1004 || item==1105 || item==1106 || item==1011) return null;
+                if(item==1006 && !feeds.Contains(item) && OrderAllowed("Pad1006")) return new Block(item);
+                if(item==1114) return GameMain.history.RecipeUnlocked(16) ? Schedule.First(b=>b.Key=="Refine") : null;
+                return LinkSpec(item,null);
+            }
+            // Follow actual waits before looking at the recipe of a missing row.
+            // A tapped box can have a high nominal rate long after it runs dry.
+            private Block KitLink(int item,List<int> path)
+            {
+                if(path.Count>=14 || path.Contains(item) || Covered(item)) return null;
+                path.Add(item);
+                Flow idle;
+                if(halted.TryGetValue(item,out idle))
+                {
+                    if(idle.Full!=0 || idle.Missing<=0) return null;
+                    return KitLink(idle.Missing,path);
+                }
+                long added;
+                if(addedAt.TryGetValue(item,out added) && GameMain.gameTick-added<36000) return null;
+                if(feeds.Contains(item) && (!DryFor(item,7200) || KitStock(item)>=(item==1109 ? 300 : 120) ||
+                    flows.Values.Any(v=>v.Rated.At(item)>0 && v.Missing==0 && v.Full==0))) return null;
+                var b=KitSource(item);
+                if(b==null || LaunchSchedule.Contains(b) || SharedProduct(b)) return null;
+                if(b.Supply==null)
+                {
+                    Flow waiting;
+                    if(hungry.TryGetValue(b.Key,out waiting) && waiting.Missing>0)
+                        return KitLink(waiting.Missing,path);
+                    bool ready=true;
+                    foreach(int id in Buyers(b).Keys)
+                    {
+                        if(id==item || Covered(id)) continue;
+                        Flow stoppedRow;
+                        if(Fed(id) && (!halted.TryGetValue(id,out stoppedRow) || stoppedRow.Full==id) &&
+                            !(DryFor(id,7200) && KitStock(id)==0 && made.At(id)<=0)) continue;
+                        ready=false;
+                        int length=path.Count;
+                        var child=KitLink(id,path);
+                        if(child!=null) return child;
+                        path.RemoveRange(length,path.Count-length);
+                    }
+                    if(!ready) return null;
+                }
+                long retry;
+                if(!OrderAllowed(b.Key) || firstRetry.TryGetValue(b.Key,out retry) && GameMain.gameTick<retry) return null;
+                return b;
+            }
+            private bool KitFirst()
+            {
+                long now=GameMain.gameTick;
+                if(firstRow!=null)
+                {
+                    if(!OrderAllowed(firstRow)) return false;
+                    var pending=KitSource(firstProduct);
+                    if(pending!=null && pending.Key==firstRow && !Covered(firstProduct) && StartSpec(pending,null)) return true;
+                    if(firstRow!=null) EndKitFirst("changed");
+                    return false;
+                }
+                if(!HasReader && kits==null && !feeds.Contains(1206)) return false;
+                // Ten minutes continuously short at the graphene row, with less
+                // than three more towers in containers and uncommitted graphene.
+                Flow graphene;
+                bool thin=halted.TryGetValue(1123,out graphene) && graphene.Missing==1109 &&
+                    now-graphene.Since>=36000 && DryFor(1109,36000) && !carbon;
+                long towers=KitStock(Planetary);
+                if(towers>=(thin ? 5 : 2)) return false;
+                long containers=KitStock(1206),steel=KitStock(1103),chips=KitStock(1303);
+                long stations=towers+Math.Min(Math.Min(containers/20,steel/40),Math.Min(chips/40,KitStock(1106)/40));
+                if(stations>=5) return false;
+                bool early=thin && containers*2+KitStock(1123)<120;
+                if(stations>=2 && !early) return false;
+                Catalogue();
+                foreach(int item in new[]{1206,1103,1303})
+                {
+                    var path=new List<int>();
+                    Block b;
+                    if(item==1206 && early)
+                    {
+                        path.Add(1206);
+                        b=KitLink(1123,path);
+                    }
+                    else
+                    {
+                        if(stations>=2 || (item==1206 ? containers>=60 : item==1103 ? steel>=120 : chips>=120)) continue;
+                        b=KitLink(item,path);
+                    }
+                    if(b==null) continue;
+                    firstRow=b.Key; firstProduct=path.Last(); firstUntil=now+72000;
+                    Log("kit first row="+firstRow+" item="+item+" chain="+string.Join(">",path)+" stations="+stations);
+                    if(StartSpec(b,null)) return true;
+                    if(firstRow!=null) EndKitFirst("refused");
+                    return false;
+                }
+                return false;
+            }
+            private bool KitHeld(Dictionary<int,int> bill)
+            {
+                if(firstRow==null || firstRow==name || Repairing || ImportAccess || PlayerStock.Grown(f) ||
+                    !bill.ContainsKey(Planetary) && !bill.ContainsKey(Stellar)) return false;
+                if(GameMain.gameTick>=firstUntil) { EndKitFirst("timeout"); return false; }
+                // Nobody has to wait once a finished station is left over for the other row.
+                int towers;
+                bill.TryGetValue(Planetary,out towers);
+                if(!bill.ContainsKey(Stellar) && KitStock(Planetary)>towers) return false;
+                cooldown[name]=Math.Min(firstUntil,GameMain.gameTick+7200);
+                End("station reserved for "+firstRow);
+                return true;
+            }
+            private void SaveKitAid(BlockRecord r)
+            {
+                if(firstRow==null && firstRetry.Count==0 && nextRelief==0 && relief==null) return;
+                if(firstRow!=null) r.Add("kitFirst",firstProduct).S=new[]{firstRow};
+                foreach(var p in firstRetry)
+                {
+                    var a=r.Add("kitRetry"); a.S=new[]{p.Key}; a.T=new[]{p.Value};
+                }
+                r.Add("kitClocks").T=new[]{firstUntil,nextRelief};
+                foreach(var t in reliefTrips) r.Add("kitTrip").T=new[]{t.Key,t.Value};
+                var q=relief;
+                if(q!=null) r.Add("kitParcel",q.Item,q.Count,q.For,q.From,q.To,q.ReturnAfter).T=new[]{q.Source,q.Target};
+            }
+            private void LoadKitAid(BlockRecord r)
+            {
+                var clocks=r.Get("kitClocks");
+                if(clocks==null || clocks.T.Length!=2) return;
+                firstUntil=clocks.T[0]; nextRelief=clocks.T[1];
+                var order=r.Get("kitFirst");
+                if(order!=null && order.I.Length==1 && order.S.Length==1 && order.I[0]>0)
+                { firstProduct=order.I[0]; firstRow=order.S[0]; }
+                foreach(var a in r.All("kitRetry"))
+                    if(a.S.Length==1 && a.T.Length==1) firstRetry[a.S[0]]=a.T[0];
+                foreach(var t in r.All("kitTrip"))
+                    if(t.T.Length==2) reliefTrips.Enqueue(new KeyValuePair<long,long>(t.T[0],t.T[1]));
+                var q=r.Get("kitParcel");
+                if(q!=null && q.I.Length==6 && q.T.Length==2 && q.I[0]>0 && q.I[1]>=0 && q.I[1]<=600 && q.I[5]!=int.MinValue)
+                    relief=new KitParcel { Item=q.I[0],Count=q.I[1],For=q.I[2],From=q.I[3],To=q.I[4],
+                        ReturnAfter=q.I[5],Source=q.T[0],Target=q.T[1] };
+            }
+            // A belt from a full box takes two minutes and a pump three. A collector
+            // or an expedition takes half an hour, and until then the laboratories
+            // stand beside thousands of cubes.
+            private bool QuickSupply()
+            {
+                if(!HasReader || kits==null || !OrderAllowed("Quick")) return false;
+                long now=GameMain.gameTick;
+                if(!PausedJob("Tap"))
+                    foreach(int id in new[]{6002,6001})
+                    {
+                        if(!DryInput(id) || Covered(id)) continue;
+                        var box=Boxes(id).FirstOrDefault();
+                        var shelf=box==null ? null : box.Find(f);
+                        if(shelf==null || shelf.GetItemCount(id)<1000) continue;
+                        cooldown["Quick"]=now+18000;
+                        Log("cubes first item="+id+" box="+box.Entity+" units="+shelf.GetItemCount(id));
+                        if(ChooseTap(new TapQuote { Only=true,Retry=id,Tries=failures,Orders=tapOrders,
+                            Prior=name,Items=items,Fallback=()=>false },false)) return true;
+                    }
+                if(!feeds.Contains(1000) || !DryFor(1000,18000) || Supply(1000)>=1.05*used.At(1000) || !OrderAllowed("Ore1000"))
+                    return false;
+                cooldown["Quick"]=now+18000;
+                Log("water first supply="+Math.Round(Supply(1000))+" draw="+Math.Round(used.At(1000)));
+                return OrderBlock(new Block(1000){Key="Ore1000"},null);
+            }
             private bool PlanOrder()
             {
                 long reviewAt=System.Diagnostics.Stopwatch.GetTimestamp();
@@ -10182,12 +12054,18 @@ namespace DspLayoutPlanner
                     if(grid>0 && grid!=powerMain) { Log("power request grid changed"); askedPower=false; PowerResult=-1; }
                     resumedTicket=0;
                 }
+                if(!returnManifest && (!grown || relief!=null) && PlanRelief()) return true;
+                if(!grown && !returnManifest && QuickSupply()) return true;
+                // Leave remote ore shortages and the first gas flight their normal
+                // expedition opportunity before trying a local station order.
+                bool afterImports=!grown && (imports.FlightDue || DryFor(1105,7200) || DryFor(1106,7200));
+                if(!grown && !returnManifest && !afterImports && KitFirst()) return true;
                 if(PlanLinks(grown)) return true;
                 bool powerOrder=grown && PowerOrder();
                 TraceDetail("plan.order.power",reviewAt);
                 if(powerOrder) return true;
                 if(grown && ReliefWind()) return true;
-                if(grown && ShellCovered()) return false;
+                if(grown && (wish==null || wish.Held>0 && GameMain.gameTick<wish.Retry) && ShellCovered()) return false;
                 if(grown && SwitchAllowed("Prefer") && PreferDue())
                 {
                     name="Prefer"; start=GameMain.gameTick; phase="limit"; return true;
@@ -10202,8 +12080,14 @@ namespace DspLayoutPlanner
                     watchOrder=false;
                     Catalogue();
                     var rescue=WaitingInput(1503,new HashSet<int>(),"1503");
-                    if(rescue!=null) return StartSpec(rescue,null);
+                    if(grown && rescue!=null && installed.Contains(rescue.Key) && (rescue.Key=="Component" || rescue.Key=="Sail"))
+                        rescue=LaunchCopy(rescue);
+                    if(rescue!=null && (!grown || OrderAllowed(rescue.Key))) return StartSpec(rescue,null);
                     Log("launch rescue no open input rows="+flows.Count+" hungry="+hungry.Count);
+                }
+                if(!grown && StudyOver && !PausedJob("Cube valve") && CubeDue())
+                {
+                    name="Cube valve"; start=GameMain.gameTick; phase="limit"; return true;
                 }
                 if(!grown && PlanFusion()) return true;
                 if(!grown && ReliefWind()) return true;
@@ -10216,6 +12100,7 @@ namespace DspLayoutPlanner
                     Log("wind retry nodes="+(f.powerSystem.nodeCursor-windNodes)+" age="+(start-windFailed));
                     return QueryWind(power,power.BlockGrid(),new BuildPreview[0],f.entityPool[hub.entityId].pos,"wind retry",true);
                 }
+                if(imports.WarpOrder()) return true;
                 long since;
                 if(grown && CrackRoom && PowerRow("Crack",58,4)) return true;
                 if(grown && IceHydrogen()) return true;
@@ -10228,11 +12113,21 @@ namespace DspLayoutPlanner
                         " blocked="+blockedRates.At(1120)+" collectors="+imports.Collectors);
                     return PowerRow("Crack",58,4);
                 }
+                if(!grown && imports.DiamondDue)
+                {
+                    if(wish!=null && PlanWish()) return true;
+                    if(wish!=null && stowCause!=null) return false;
+                    if(PlanSilos() || PlanGuns() || imports.PlanDiamond()) return true;
+                }
                 if(PlayerStock.Grown(f))
                 {
                     // The walk below answers every time in a grown home. The parts of
                     // the silos and a complete silo kit therefore come before it.
+                    if(wish!=null && PlanWish()) return true;
+                    if(wish!=null && stowCause!=null) return false;
                     if(PlanSilos() || PlanGuns()) return true;
+                    if(imports.PlanDiamond()) return true;
+                    if(KitLot() || RowLoad()) return true;
                     if(stalledAt==0 || GameMain.gameTick-stalledAt<36000) return WalkNeeds();
                     stalledAt=0;
                     Decision(0,"fallback","wait","ten minutes");
@@ -10248,7 +12143,8 @@ namespace DspLayoutPlanner
                     return true;
                 }
                 var metal=grown ? null : MissingMetal();
-                if(metal!=null) return StartSpec(metal,null);
+                bool openingYellow=!grown && kits!=null && !HasReader;
+                if(metal!=null && !openingYellow) return StartSpec(metal,null);
                 if(lean!=null && Fleet>=10 && !PausedJob("Drone stock"))
                 {
                     name="Drone stock"; start=GameMain.gameTick; phase="limit"; return true;
@@ -10256,7 +12152,8 @@ namespace DspLayoutPlanner
                 // Alloy means ships, and ships feed everything after them.
                 var alloy=kits!=null && FleetGoal==0 ? Schedule.First(b=>b.Key=="Alloy") : null;
                 if(alloy!=null && !Choose(alloy)) alloy=null;
-                var windKits=kits==null || installed.Contains("WindKits") ? null :
+                var windKits=kits==null || installed.Contains("WindKits") ||
+                    !HasReader && !Fed(6003) && !grown && AutoBuilder.LogisticsBench.WindOnShelf(f) ? null :
                     Schedule.FirstOrDefault(b=>b.Key=="WindKits" && Choose(b));
                 var bank=colliderBank==null && installed.Contains("Frame") && installed.Contains("Ring") &&
                     OrderAllowed("ColliderBank") ? new Block("ColliderBank",0,0) : null;
@@ -10267,9 +12164,28 @@ namespace DspLayoutPlanner
                 var priority=windKits ?? bank ?? chips ?? spray;
                 quantumJob=null;
                 var chain=priority==null ? QuantumOrder() : null;
-                priority=priority ?? chain ?? IronFirst() ?? oil ?? graphite ?? StudySupply() ?? DeuteriumDue() ?? NextMatrix();
+                priority=priority ?? chain ?? IronFirst() ?? oil ?? graphite ?? StudyCapacity() ?? StudySupply() ?? DeuteriumDue() ?? NextMatrix();
                 if((graphite==null && chips==null || imports.FlightDue) && imports.Plan()) return true;
+                if(afterImports && !returnManifest && KitFirst()) return true;
                 if(returnManifest) return false;
+                if(openingYellow)
+                {
+                    var pick=FirstYellowRow(new List<Block>(Schedule));
+                    if(pick!=null)
+                    {
+                        var plain=metal ?? windKits ?? alloy ?? priority ?? Schedule.FirstOrDefault(Choose);
+                        string before=plain==null ? "Tap" : plain.Key;
+                        int input=YellowTap();
+                        if(input!=0)
+                        {
+                            Log("yellow first Tap"+input+" before "+before+" supply="+Math.Round(Supply(input)));
+                            return ChooseTap(new TapQuote { YellowInput=input,Tries=failures,Orders=tapOrders,
+                                Prior=name,Items=items,Fallback=()=>OpenYellow(pick,before) },false);
+                        }
+                        return OpenYellow(pick,before);
+                    }
+                    if(metal!=null) return StartSpec(metal,null);
+                }
                 if(priority==null && !PausedJob("Crew") && CrewDue()) return true;
                 if(priority==null && alloy==null && !PausedJob("Tap"))
                     return TryTaps(null,()=>PlanAfterTaps(alloy,windKits,priority,chain));
@@ -10292,6 +12208,36 @@ namespace DspLayoutPlanner
                     else if(b.East==32) return false;
                 }
                 return b.East<=0 || PadRecipe(b.East) || RowReady(b);
+            }
+            // Only interrupt this chain for feed it can actually use. A full
+            // box or a newly opened empty buyer says little about its rate.
+            private int YellowTap()
+            {
+                if(Fed(6003) || PausedJob("Tap")) return 0;
+                foreach(int id in new[]{1109,1114})
+                    if(Supply(id)<(id==1109 ? 90 : 150) && !BoxPowerMissing(id) &&
+                        Untapped().Any(b=>b.Item==id && FactoryStock.BoxRate(f,b.Entity)>0)) return id;
+                return 0;
+            }
+            private bool OpenYellow(Block pick,string before)
+            {
+                Log("yellow first "+pick.Key+" before "+before+" oil="+Math.Round(Supply(1114))+
+                    " graphite="+Math.Round(Supply(1109))+" titanium="+Math.Round(Supply(1106)));
+                return PlanAfterTaps(null,null,pick,null);
+            }
+            private Block FirstYellowRow(List<Block> options)
+            {
+                if(Fed(6003))
+                    return options.FirstOrDefault(b=>(b.Key=="Pad6001" || b.Key=="Study") && Choose(b));
+                // Thirty cubes need sixty plastic (120 oil) and thirty
+                // organic crystals (another 30 oil). Import melts 150 Ti/min.
+                if(!refined && (!Fed(1114) || Supply(1114)<150))
+                {
+                    var oil=options.FirstOrDefault(b=>(b.Key=="Pad1007" || b.Key=="Red" || b.Key=="Refine") && Choose(b));
+                    if(oil!=null) return oil;
+                }
+                return options.FirstOrDefault(b=>(b.Key=="Plastic" || b.Key=="Organic" || b.Key=="Pad1112" ||
+                    b.Key=="Diamond" || b.Key=="Yellow") && Choose(b));
             }
             private bool PlanAfterTaps(Block alloy,Block windKits,Block priority,Block chain)
             {
@@ -10318,7 +12264,7 @@ namespace DspLayoutPlanner
                 }
                 if(priority==null && installed.Contains("Rocket") && !PausedJob("Spray survey") && PlanSpray()) return true;
                 if(!options.Any(b=>b.East==2312) && !PausedJob("SiloStock") &&
-                    !PowerBlocked(installed.Contains("Silos") ? "Silos2" : "Silos") && SiloLot()) return true;
+                    !PowerBlocked(installed.Contains("Silos2") ? "Silos3" : installed.Contains("Silos") ? "Silos2" : "Silos") && SiloLot()) return true;
                 if(heater!=null && f.transport.GetStationComponent(heater.id)!=heater) heater=null;
                 if(heater!=null && !trimmed && (feeds.Contains(1126) || feeds.Contains(1121)) && SwitchAllowed("Heat reserve"))
                 {
@@ -10379,6 +12325,7 @@ namespace DspLayoutPlanner
                     var prior=pricing; pricing=prior ?? new StockQuote();
                     try
                     {
+                        if(spec!=null && spec.Key=="Reform" && DryInput(1114)) spec=SurplusOil(spec);
                         if(spec!=null && !Possible(spec))
                         {
                             string refused=spec.Key;
@@ -10460,7 +12407,8 @@ namespace DspLayoutPlanner
                     if(PlayerStock.Grown(f)) return Row(name,spec.East,a,spec.West,b,spec.Cascade);
                     // A failed kit says nothing about the room for import
                     // smelters. Try the full pair at other sites first.
-                    if(failures>0 && failures%3!=0 && (spec.Key!="Import" || failures>=3) &&
+                    int misses=Misses(name);
+                    if(misses>0 && misses%3!=0 && (spec.Key!="Import" || misses>=3) &&
                         spec.Key!="Steel" && spec.Key!="Yellow" &&
                         spec.Key!="Yellow2" && spec.Key!="Organic" && spec.Key!="Organic2" &&
                         spec.Key!="Plastic" && spec.Key!="Plastic2")
@@ -10471,9 +12419,15 @@ namespace DspLayoutPlanner
                     // The same chemical recipe on both sides can start on
                     // one side if the complete rectangle was unavailable.
                     if(spec.West>0 && spec.East==spec.West)
-                        return Row(name,spec.East,failures>=3 && failures%2==1 ? 2 : spec.Count,
-                            failures==0 ? spec.West : 0,failures==0 ? spec.More : 0);
-                    if(failures>=3 && failures%2==1 && (name=="Plastic2" || name=="Organic2")) a=2;
+                        return Row(name,spec.East,misses>=3 && misses%2==1 ? 2 : spec.Count,
+                            misses==0 ? spec.West : 0,misses==0 ? spec.More : 0);
+                    if(misses>0 && misses%3!=0)
+                    {
+                        if(name=="Yellow2") { a=2; b=4; }
+                        if(name=="Organic2") a=3;
+                        if(name=="Plastic2") a=4;
+                    }
+                    if(misses>=3 && misses%2==1 && (name=="Plastic2" || name=="Organic2")) a=2;
                     return Row(name,spec.East,a,spec.West,b,spec.Cascade);
                 }
                 items=spec.Supply.Where(i=>Supporting && i==rodInput ||
@@ -10807,14 +12761,15 @@ namespace DspLayoutPlanner
                         if(i%12==0) yield return 1;
                         float a=i*2.399963f;
                         var p=world.aux.Snap(pos+frame*new Vector3(Mathf.Cos(a),0,Mathf.Sin(a))*(11.2f+i%4),true);
+                        if(EnemyGround.Skip(f,p,"shore wind")) { quote.FogSkipped=true; continue; }
                         if(!seen.Add(p) || (p-pos).magnitude>d.powerConnectDistance-.3f || (p-avoid).sqrMagnitude<1024 ||
                             bank.Count>0 && (p-approach).magnitude>actor.mecha.buildArea-3 ||
-                            !NaturalPower.Water(world,p) || !ConstructionClearance.FacilityFits(f,d,p,Maths.SphericalRotation(p,0))) continue;
+                            !NaturalPower.Water(world,p) || !LandingGround.FacilityFits(f,d,p,Maths.SphericalRotation(p,0))) continue;
                         var part=NaturalPower.Part(2203,p);
                         if(!SurfaceGround.FacilityFits(world,d,p,part.lrot) || ore.Any(v=>(v.pos-p).sqrMagnitude<(v.productId==1007 ? 576 : 256)) ||
                             district!=null && district.Loss(p,d.buildCollider.ext.magnitude)>0 ||
                             reserved.Any(r=>(r.lpos-p).sqrMagnitude<144) || HitsPlot("Wind",new[]{part}) ||
-                            !ConstructionClearance.Fits(f,bank.Concat(new[]{part}).ToArray())) continue;
+                            !LandingGround.Fits(f,bank.Concat(new[]{part}).ToArray())) continue;
                         if(bank.Count==0 && !StationPlacement.TryApproach(world,actor.position,p,d,out approach)) continue;
                         if((p-approach).magnitude<=actor.mecha.buildArea-3) bank.Add(part);
                     }
@@ -10863,7 +12818,9 @@ namespace DspLayoutPlanner
             {
                 if(project=="wind" || GeneratorRow(name) || FuelChain(powerMain)) return false;
                 bool fuel=fuelRow!=null && name==fuelRow;
-                if(!fuel && (row==null || !PlayerStock.Grown(f))) return false;
+                bool district=!fuel && row!=null && !onHub && !growing && conversion==null &&
+                    owned.Count>=12 && !PlayerStock.SharedHome(f) && !PlayerStock.Grown(f);
+                if(!district && !fuel && (row==null || !PlayerStock.Grown(f))) return false;
                 var ps=f.powerSystem;
                 if(ps==null || ps.netPool==null || ps.genPool==null || ps.consumerPool==null || f.entityPool==null || f.planet==null)
                     throw new ProductionSiteUnavailable("grid changed before placement");
@@ -10880,6 +12837,14 @@ namespace DspLayoutPlanner
                         Log("power measured placement key="+name+" stamp="+jobStamp+" needMW="+need*.00006+" marginMW="+spare*.00006);
                 }
                 if(spare+FuelSlack(powerMain)>=need) return false;
+                if(district)
+                {
+                    // The kit can take minutes. Requote through the normal
+                    // survey, leaving the paid goods available for the retry.
+                    cooldown[name]=GameMain.gameTick+600;
+                    End("district requote needMW="+need*.00006+" spareMW="+spare*.00006);
+                    return true;
+                }
                 windCost=need;
                 if(!PlayerStock.Grown(f)) return WaitForFuel();
                 // The grown-home hold exits QueryWind before it needs a wind survey.
@@ -10918,22 +12883,35 @@ namespace DspLayoutPlanner
                 if(Supporting) return 0;
                 return (key=="Fusion" || key=="Rod" || key=="Deuterium") && (WindSpent || ColdFusion()) ? 0L : 100000L;
             }
+            private long ClearingWork(string key,BuildPreview[] layout)
+            {
+                return PadReserve(key)+layout.Where(p=>p.desc.isPowerConsumer).Sum(p=>p.desc.isStation ?
+                    ImportStationPower.MinimumCharge(p.desc) : (long)Math.Max(p.desc.workEnergyPerTick,p.desc.idleEnergyPerTick));
+            }
+            private bool ClearingPower(SiteRecovery view,int[] ids,SurfacePower power,string key,long work,bool report,out bool unstable)
+            {
+                int main=power.BlockGrid();
+                bool plant=key=="Fusion" || key=="Heat" || key=="Heat2";
+                bool fuel=fuelRow!=null && key==fuelRow && ColdFusion();
+                return view.RemovalPower(ids,power,work,PowerReserve(key)-FuelSlack(main),plant,
+                    fuel || ColdSupply() || FuelChain(main),report,out unstable);
+            }
             private void ClearSite()
             {
                 var power=QuotedGrid();
-                long work=PadReserve(name)+parts.Where(p=>p.desc.isPowerConsumer).Sum(p=>p.desc.isStation ?
-                    ImportStationPower.MinimumCharge(p.desc) : (long)Math.Max(p.desc.workEnergyPerTick,p.desc.idleEnergyPerTick));
+                long work=ClearingWork(name,parts);
                 bool fuel=fuelRow!=null && name==fuelRow && ColdFusion();
                 if(fuel && !ColdSupply() && ChangedFuelLink(power.BlockGrid())) return;
                 bool unstable;
-                if(!clearing.CheckRowPower(salvage,power,work,PowerReserve(name)-FuelSlack(power.BlockGrid()),
-                    GeneratorRow(name) || fuel || ColdSupply() || FuelChain(power.BlockGrid()),out unstable))
+                if(!ClearingPower(clearing,salvage,power,name,work,true,out unstable))
                 {
+                    if(name=="Fusion") ReleaseRods("wind clearing");
+                    ReleaseParts(name,"wind clearing");
                     if(fuel) { End("cold grid changed"); next=GameMain.gameTick+600; return; }
-                    if(unstable && PlayerStock.Grown(f))
+                    if(unstable && (PlayerStock.Grown(f) || !PlayerStock.SharedHome(f) && fusionRows.Count>0))
                     {
                         powerWait.Remove(name); powerNeed.Remove(name); powerReview.Remove(name);
-                        cooldown[name]=GameMain.gameTick+36000;
+                        cooldown[name]=GameMain.gameTick+(PlayerStock.Grown(f) ? 36000 : 3600);
                         End("wind clearing low capacity retry="+cooldown[name]);
                         return;
                     }
@@ -10966,7 +12944,7 @@ namespace DspLayoutPlanner
                     if(!cleared) throw new ProductionSiteUnavailable("recovery changed");
                 }
                 clearing=null; salvage=null; phase=null;
-                if(!ConstructionClearance.Fits(f,parts)) throw new ProductionSiteUnavailable("recovered clearance");
+                if(!LandingGround.Fits(f,parts)) throw new ProductionSiteUnavailable("recovered clearance");
                 PlaceKit();
             }
             // On a crowded planet the search for turbine ground reads some
@@ -10977,6 +12955,7 @@ namespace DspLayoutPlanner
             private string windReason;
             private Vector3 windCenter;
             private int windMain,windBox;
+            private string windRequester;
             private long windStart;
             private bool windShore;
             private long windFailed,lastRow,lastTrap;
@@ -11153,6 +13132,16 @@ namespace DspLayoutPlanner
                     // Do not dispose the placement iterator inside its own MoveNext.
                     return PlaceLater(Enumerable.Empty<int>(),()=>{ End("power hold"); next=GameMain.gameTick+1; });
                 }
+                // A444 asked for wind 880 ticks after commissioning. Let
+                // the sorters fill before paying for another field. A fixed
+                // cutoff leaves relief and fuel repairs free to take over.
+                if(reason=="wind sites" && project==null && fusionRows.Count>0 && lastFusion>0 &&
+                    GameMain.gameTick-lastFusion<7200 && !PlayerStock.SharedHome(f) && GridRatio(main)>=.9999 &&
+                    name!=null && name!=fuelRow && name!="Rod" && name!="Deuterium" && LocalSupply(1802)>=24)
+                    return PlaceLater(Enumerable.Empty<int>(),()=>{
+                        cooldown[name]=lastFusion+7200;
+                        End("fusion priming");
+                    });
                 // Relief covers a small gap. A large one would only use up the sites.
                 bool shut=cold && (!WindRelief() || name!="Wind" &&
                     Turbines(windCost-(power==null ? margin : power.BlockReserve(main)))>60);
@@ -11161,7 +13150,12 @@ namespace DspLayoutPlanner
                     if(probing!=null && reason=="pad reserve") return false;
                     throw new ProductionSiteUnavailable(reason+(shut ? " cold fusion" : " cached"));
                 }
-                windQuote=new SurfacePower.WindQuote { Target=project=="wind" ? windCount : 0 };
+                // Ninety turbines for a gap of one megawatt wait hours for their load. The gap and
+                // two more rows are enough. The next order sees what is really used.
+                int most=project=="wind" || power==null || PlayerStock.Grown(f) ? 0 :
+                    Math.Min(90,Turbines(Math.Max(0L,windCost-power.BlockReserve(main))+200000L));
+                windQuote=new SurfacePower.WindQuote { Target=project=="wind" ? windCount : 0, Most=most };
+                if(most>0) Log("wind order reason="+reason+" needMW="+windCost*.00006+" marginMW="+power.BlockReserve(main)*.00006+" most="+most);
                 // KeepLand reads Rooms synchronously. Warm the same cache
                 // through the sliced room iterator before asking for ranks.
                 if(plots!=null && HasReader && (rooms==null || GameMain.gameTick-roomsAt>=600))
@@ -11197,6 +13191,9 @@ namespace DspLayoutPlanner
                 windPlan.Dispose(); windPlan=null;
                 var field=windQuote.Parts;
                 stand=windQuote.Stand;
+                if(EnemyGround.Active && (field!=null && (CompanionConstruction.Unsafe(f,field) ||
+                    CompanionConstruction.Unsafe(f,stand)) || field==null && windQuote.FogSkipped))
+                { FogHold(now); return; }
                 if(project=="wind")
                 {
                     var quote=QuotedGrid();
@@ -11210,7 +13207,10 @@ namespace DspLayoutPlanner
                         count=windCount;
                     }
                     if(field==null || count>windCount || field.Length<count)
-                    { End("wind cannot close gap"); return; }
+                    {
+                        if(EnemyGround.Active && windQuote.FogSkipped) { FogHold(now); return; }
+                        End("wind cannot close gap"); return;
+                    }
                     field=field.Take(count).ToArray();
                     // Book the whole bill before construction, including partial failures.
                     for(int i=0;i<count;i++) windHistory.Enqueue(now);
@@ -11241,6 +13241,7 @@ namespace DspLayoutPlanner
                     field=field.Take((int)Math.Min(field.Length,Math.Max(1,budget/unit))).ToArray();
                     SurfacePower.SharedBudget(grid,true);
                 }
+                if(EnemyGround.Active) windRequester=name;
                 name="Wind"; growing=false; row=null; dock=null; parts=field;
                 clearing=null; salvage=null; phase=null;
                 Build();
@@ -11375,7 +13376,11 @@ namespace DspLayoutPlanner
                 for(int i=1;i<f.entityCursor;i++)
                 {
                     var e=f.entityPool[i];
-                    if(e.id!=i || (center-e.pos).sqrMagnitude>radius*radius || !bank.Any(v=>(e.pos-v.pos).sqrMagnitude<256)) continue;
+                    if(e.id!=i || (center-e.pos).sqrMagnitude>radius*radius) continue;
+                    bool near=false;
+                    foreach(var v in bank)
+                        if((e.pos-v.pos).sqrMagnitude<256) { near=true; break; }
+                    if(!near) continue;
                     int n; counts.TryGetValue(e.protoId,out n); counts[e.protoId]=n+1;
                 }
                 return string.Join(",",counts.OrderByDescending(x=>x.Value).Select(x=>x.Key+"x"+x.Value));
@@ -11451,6 +13456,7 @@ namespace DspLayoutPlanner
                     {
                         var quote=new StationPlacement();
                         foreach(int step in supply.OreGroup(g.Bank,budget,bad,limit,quote,h)) yield return step;
+                        if(EnemyGround.Active && (CompanionConstruction.Unsafe(f,quote.Parts) || CompanionConstruction.Unsafe(f,quote.Stand))) continue;
                         tried++;
                         var plan=quote.Parts;
                         int group=g.Bank[0].groupIndex;
@@ -11739,6 +13745,7 @@ namespace DspLayoutPlanner
                     {
                         var quote=new StationPlacement();
                         foreach(int step in supply.OreGroup(new[]{well},budget,bad,1,quote,pad)) yield return step;
+                        if(EnemyGround.Active && (CompanionConstruction.Unsafe(f,quote.Parts) || CompanionConstruction.Unsafe(f,quote.Stand))) continue;
                         spots+=quote.Spots; routed+=quote.Routed; exits=quote.Exits; poses=quote.Poses;
                         if(exits==0) break;
                         if(quote.Parts==null) continue;
@@ -11868,12 +13875,20 @@ namespace DspLayoutPlanner
             }
             private bool ImportAccess
             {
-                get { return name=="Ships" || name=="ImportShips" || name=="MineFleet" || name=="Landing" || ImportScale.IsRow(name); }
+                get { return name=="Wish" || name=="Ships" || name=="ImportShips" || name=="MineFleet" || name=="Landing" || ImportScale.IsRow(name); }
             }
             // Everything the network holds, demand slots of the labs included.
             internal long Stored(int item)
             {
-                return owned.Sum(h=>h.storage.Where((s,i)=>s.itemId==item && !PrivateSlot(h,i)).Sum(s=>(long)s.count));
+                long count=0;
+                foreach(var h in owned)
+                {
+                    if(h==null || h.storage==null) continue;
+                    var slots=h.storage;
+                    for(int i=0;i<slots.Length;i++)
+                        if(slots[i].itemId==item && !PrivateSlot(h,i)) count+=slots[i].count;
+                }
+                return count;
             }
             private bool ColliderAccess
             {
@@ -11886,6 +13901,7 @@ namespace DspLayoutPlanner
                 if(f==null || actor==null) return 0;
                 if(pricing==null) return CountAvailable(item,useReserve);
                 long key=(long)item*4+(useReserve ? 1 : ColliderAccess ? 2 : 0);
+                if(heldParts.ContainsKey(item) && PartReserve(item)==0) key=~key;
                 long count;
                 if(!pricing.Counts.TryGetValue(key,out count))
                     pricing.Counts[key]=count=CountAvailable(item,useReserve);
@@ -11900,8 +13916,12 @@ namespace DspLayoutPlanner
                 var reserves=FactoryStock.CountBoxes(f,item,planning);
                 TraceDetail(indexStops ? ".mall.boxes" : "plan.mall.boxes",lookupAt);
                 long sumAt=System.Diagnostics.Stopwatch.GetTimestamp();
-                count+=removalStores.Count==0 ? MallStock.CountReserves(f,item,null,reserves) :
-                    MallStock.CountReserves(f,item,RemovalBox,reserves)+RemovalBoxes()[item].Sum(b=>(long)b.PickupCount(f));
+                if(removalStores.Count==0) count+=MallStock.CountReserves(f,item,null,reserves);
+                else
+                {
+                    count+=MallStock.CountReserves(f,item,RemovalBox,reserves);
+                    foreach(var box in RemovalBoxes()[item]) count+=box.PickupCount(f);
+                }
                 TraceDetail(indexStops ? ".mall.count" : "plan.mall.count",sumAt);
                 if(indexStops && (phase=="orbit" || phase=="fleet")) TraceDetail(".mall",began);
                 else TraceStep(indexStops ? (phase=="place" ? "place.mall" : "kit.mall") : "plan.mall",began);
@@ -12002,18 +14022,21 @@ namespace DspLayoutPlanner
             // idles the builder, so the rule starts with the study row.
             internal bool NetworkPart(int item)
             {
-                return HasReader && feeds.Contains(item) && !imports.MakingMetal(item);
+                return (HasReader || name=="Wish") && feeds.Contains(item) && !imports.MakingMetal(item);
             }
             internal bool WaitForStock(int id,int units)
             {
-                if(buyMissing || !NetworkPart(id)) return false;
+                if(towerStock!=null || buyMissing || !NetworkPart(id)) return false;
                 var layout=Repairing && repairing!=null ? repairing.Get("layout") : null;
                 if(layout!=null && layout.Get("stockTried")!=null) return false;
                 if(waitUntil==0) waitUntil=GameMain.gameTick+(name=="Wind" ? 72000 : 10800);
                 if(GameMain.gameTick>=waitUntil)
                 {
                     waitExpired=true;
-                    kitNeeds[name]=new Dictionary<int,int>{{id,units}};
+                    // FabricationPlan has already deducted the builder's bag here.
+                    // KitReady quotes total network units before that deduction.
+                    int total=PlayerStock.Grown(f) ? (int)Math.Min(int.MaxValue,(long)units+RemoteIndustry.Spendable(actor,id)) : units;
+                    kitNeeds[name]=new Dictionary<int,int>{{id,total}};
                 }
                 return true;
             }
@@ -12021,11 +14044,18 @@ namespace DspLayoutPlanner
             {
                 long now=GameMain.gameTick;
                 if(taps!=null && link<taps.Count && FactoryStock.Foreign(f,taps[link].Value)) tapped[taps[link].Value]=now+7200;
-                if(!postponed.ContainsKey(name)) postponed[name]=now;
+                long first;
+                if(!postponed.TryGetValue(name,out first)) postponed[name]=now;
+                else if(FleetKit(name) && now-first>=72000 && PlayerStock.Grown(f))
+                {
+                    postponed[name]=now;
+                    Log("kit period renewed row="+name+" age="+(now-first)+" tries="+FleetPartTries(name));
+                }
                 // A plan that ignores the cooldown must not repeat its
                 // site survey in every tick.
                 bool again=now-lastPostponed<600;
                 lastPostponed=now;
+                if(name=="Wish" && wish!=null) WishShort();
                 cooldown[name]=now+7200;
                 Log("kit short "+name+" "+string.Join(",",kitNeeds[name].Select(p=>
                     p.Key+"="+p.Value+"/"+KitStock(p.Key))));
@@ -12036,7 +14066,7 @@ namespace DspLayoutPlanner
             {
                 // No row can be placed before its power, and a postponed
                 // field is simply chosen again in the next tick.
-                if(!HasReader || name=="Wind") { kitNeeds.Remove(name); return true; }
+                if(!HasReader && name!="Wish" || name=="Wind") { kitNeeds.Remove(name); return true; }
                 long first;
                 if(postponed.TryGetValue(name,out first) && GameMain.gameTick-first>=72000)
                 {
@@ -12071,6 +14101,7 @@ namespace DspLayoutPlanner
                     int shortBy=w.Units-(int)Math.Min(w.Units,KitStock(w.Item));
                     if(shortBy>0 && !QuickForge(w.Item,shortBy)) missing[w.Item]=w.Units;
                 }
+                CommitParts(work,missing.Count>0);
                 if(missing.Count>0)
                 {
                     kitNeeds[name]=missing;
@@ -12084,13 +14115,14 @@ namespace DspLayoutPlanner
             {
                 var result=new HashSet<int>();
                 var stock=new Dictionary<int,long>();
-                foreach(var request in kitNeeds.Values)
-                foreach(var p in request)
+                foreach(var request in kitNeeds)
+                foreach(var p in request.Value)
                 {
                     long held;
                     if(!stock.TryGetValue(p.Key,out held)) stock[p.Key]=held=KitStock(p.Key);
                     if(colliderBank!=null && colliderBank.storage!=null && !ColliderAccess)
                         held+=colliderBank.storage.Where(s=>s.itemId==p.Key).Sum(s=>(long)RemoteOreStation.Unreserved(s));
+                    if(PartReserve(p.Key)>0) held+=HeldFor(request.Key,p.Key);
                     if(held<p.Value) result.Add(p.Key);
                 }
                 return result;
@@ -12130,6 +14162,7 @@ namespace DspLayoutPlanner
             }
             private void QuoteKit()
             {
+                if(EnemyGround.Active && PauseSite(GameMain.gameTick)) return;
                 if(conversion!=null && conversion.PaidRail!=null)
                 {
                     var bill=new Dictionary<int,int>();
@@ -12149,8 +14182,8 @@ namespace DspLayoutPlanner
                 }
                 if(!MuzzleClearance.Layout(f,parts,salvage==null ? null : new HashSet<int>(salvage)))
                     throw new ProductionSiteUnavailable("muzzle clearance");
-                if(salvage==null ? !ConstructionClearance.Fits(f,parts) :
-                    !ConstructionClearance.FitsAfterRecovery(f,parts,new HashSet<int>(salvage),false))
+                if(salvage==null ? !LandingGround.Fits(f,parts) :
+                    !LandingGround.FitsAfterRecovery(f,parts,new HashSet<int>(salvage),false))
                     throw new ProductionSiteUnavailable("clearance");
                 TraceStep("kit.clearance",siteAt);
                 if(PlayerStock.SliceHome(f))
@@ -12161,8 +14194,8 @@ namespace DspLayoutPlanner
                     area.Include(f,parts);
                     PlaceLater(Enumerable.Empty<int>(),()=>{
                         if((terrain!=GroundNews.Terrain(f) || area.TouchedSince(f,revision)) &&
-                            !(salvage==null ? ConstructionClearance.Fits(f,parts) :
-                                ConstructionClearance.FitsAfterRecovery(f,parts,new HashSet<int>(salvage),false)))
+                            !(salvage==null ? LandingGround.Fits(f,parts) :
+                                LandingGround.FitsAfterRecovery(f,parts,new HashSet<int>(salvage),false)))
                             throw new ProductionSiteUnavailable("clearance");
                         PriceKit(quote,QuoteBill);
                     });
@@ -12174,6 +14207,8 @@ namespace DspLayoutPlanner
             private void QuoteBill()
             {
                 var kit=parts.GroupBy(p=>p.item.ID).ToDictionary(g=>g.Key,g=>g.Count());
+                if(name=="Warp" || name=="WarpChem") kit[5002]=10;
+                if(KitHeld(kit)) return;
                 if(imports.Protect(kit)) { End("titanium reserve"); return; }
                 if(name=="Landing") kit[5002]=imports.LandingShips;
                 if(conversion!=null)
@@ -12255,7 +14290,7 @@ namespace DspLayoutPlanner
                 {
                     var s=hub.storage[i];
                     if(PrivateSlot(hub,i) || s.itemId!=1003 && s.itemId!=1004 || imports.DisabledOreSlot(hub,i)) continue;
-                    f.transport.SetStationStorage(hub.id,i,s.itemId,Math.Max(1200,s.max),
+                    f.transport.SetStationStorage(hub.id,i,s.itemId,ImportStationPower.SlotLimit(Math.Max(1200,s.max)),
                         ELogisticStorage.Supply,ELogisticStorage.Demand,actor);
                 }
                 hub.deliveryDrones=100;
@@ -12292,9 +14327,18 @@ namespace DspLayoutPlanner
                     // smaller loads without disturbing other buyers.
                     dock.deliveryDrones=name=="Study" || name=="SprayBase" || name=="Spray" || conversion!=null ? 10 :
                         PlayerStock.Grown(f) ? EqualLoad : name=="Deuterium" || name=="Strange" ? 30 : 100;
-                    if(GeneratorRow(name)) dock.deliveryDrones=10;
+                    // A stalled rocket row can hold less than one load for
+                    // half an hour. Let the silo drones collect partial loads.
+                    if(GeneratorRow(name) || row!=null && row.LaunchTaps.Count>0 && row.Inputs.ContainsKey(1503))
+                        dock.deliveryDrones=10;
                 }
                 if(name=="Landing") { imports.Commission(); End("done"); return; }
+                // A408: the rocket valve stayed closed with 480 D on hand.
+                // A dedicated half row can feed the first eight plants while
+                // Green is locked. Bound both buffers to leave D for Strange.
+                bool starterRod=name=="Rod" && !feeds.Contains(6005) && fusionRows.Count==0 &&
+                    !PlayerStock.SharedHome(f) && !PlayerStock.Grown(f) && !feeds.Contains(1802);
+                if(starterRod && !onHub) dock.deliveryDrones=10;
                 for(int i=configured;i<items.Length;i++)
                 {
                     int id=items[i];
@@ -12329,6 +14373,7 @@ namespace DspLayoutPlanner
                     if(id==1106 && buys && (name=="TiGlass" || name=="TiCrystal" || name=="Alloy"))
                         cap=Math.Min(cap,Math.Max(100,2*GameMain.history.logisticDroneCarries));
                     if(name=="Study") cap=300;
+                    if(name=="Warp" || name=="WarpChem") cap=100;
                     // A full by-product stops the refinery. It gets all the
                     // room of the tower. Deuterium must not hoard hydrogen.
                     if(!buys && (id==1114 && row!=null && row.Inputs.ContainsKey(1007) || id==1109 && name=="Crack")) cap=5000;
@@ -12346,7 +14391,8 @@ namespace DspLayoutPlanner
                     // At 45 rods/min the old 100 deuterium slot spanned
                     // just 13 seconds including inbound orders. Keep the
                     // study valve and allow one minute of drone traffic.
-                    if(name=="Rod" && id==1121 && GameMain.history.TechUnlocked(1416)) cap=450;
+                    if(name=="Rod" && id==1121 && GameMain.history.TechUnlocked(1416)) cap=starterRod ? 200 : 450;
+                    if(starterRod && id==1802) cap=200;
                     if(conversion!=null) cap=Math.Max(20,(onHub ? 2 : 1)*GameMain.history.logisticDroneCarries);
                     int slot=onHub ? Array.FindIndex(dock.storage,s=>s.itemId==0) : i;
                     if(PrivateItem(dock,id)) throw new ProductionSiteUnavailable("player slot");
@@ -12355,8 +14401,9 @@ namespace DspLayoutPlanner
                             dock.storage[k].itemId==0).DefaultIfEmpty(-1).First();
                     if(slot<0 || slot>=dock.storage.Length) throw new ProductionSiteUnavailable("no slot");
                     if(buys && ImportScale.IsRow(name)) imports.Demand(slot,id);
-                    else f.transport.SetStationStorage(dock.id,slot,id,Math.Min(5000,Math.Max(conversion!=null || name=="Kits" || name=="ImportReserve" || name=="ColliderBank" || scarce ? 1 : 100,cap)),
-                        project!=null && buys ? ELogisticStorage.Demand : InletMode(id,buys),ELogisticStorage.None,actor);
+                    else f.transport.SetStationStorage(dock.id,slot,id,ImportStationPower.SlotLimit(Math.Min(5000,Math.Max(100,cap))),
+                        buys && (project!=null || starterRod && id==1121) ? ELogisticStorage.Demand : InletMode(id,buys),ELogisticStorage.None,actor);
+                    if(starterRod && id==1121) Log("fusion starter inlet id="+dock.id+" D="+cap+" rods=200");
                     RememberSettings(dock);
                     configured=i+1;
                 }
@@ -12364,13 +14411,16 @@ namespace DspLayoutPlanner
                 if(!supplied && (name=="Crack" || name=="Recycle"))
                 {
                     int inc,loop=name=="Crack" ? 1120 : 1114;
-                    int n=actor.package.TakeItem(loop,Math.Min(loop==1120 ? 24 : 48,RemoteIndustry.Spendable(actor,loop)),out inc);
+                    int slot=Array.FindIndex(dock.storage,s=>s.itemId==loop);
+                    int room=slot<0 || PrivateSlot(dock,slot) ? 0 : Math.Max(0,dock.storage[slot].max-dock.storage[slot].count);
+                    int n=actor.package.TakeItem(loop,Math.Min(room,Math.Min(loop==1120 ? 24 : 48,RemoteIndustry.Spendable(actor,loop))),out inc);
                     // Without a primer the row waits for a drone load.
                     int accepted=n>0 ? dock.AddItem(loop,n,inc) : 0;
                     if(accepted<n) actor.package.AddItemStacked(loop,n-accepted,(int)((long)inc*(n-accepted)/n),out inc);
                     Log((loop==1120 ? "cracking" : "reforming")+" primed "+accepted);
                 }
                 if(!supplied && (name=="Import" || ImportScale.IsRow(name))) imports.Dispatch();
+                if(!supplied && (name=="Warp" || name=="WarpChem")) imports.WarpLanding();
                 if(!supplied && name=="Crystal") imports.ReserveContainers(dock);
                 if(!supplied && name=="Deuterium") ReserveTubes();
                 supplied=true;
@@ -12597,9 +14647,203 @@ namespace DspLayoutPlanner
             }
             internal bool Turn()
             {
-                long now=GameMain.gameTick;
-                if(!Safe())
+                long costAt=PlanCost.Start();
+                try { return TurnWithParts(); }
+                finally { blockTurn=false; PlanCost.End("rows",costAt); }
+            }
+            // Use the same paid-work snapshot as DelayRepair. Release the
+            // buyer while the site is unsafe, leaving the ledger intact.
+            private List<BlockRecord> fogJobs;
+            private int fogPauses;
+            private long fogRetry;
+            private bool FogBox(int id,Vector3 pos,long now)
+            {
+                if(!EnemyGround.Skip(f,pos,"tap box")) return true;
+                HoldFogBox(id,now+10800);
+                return false;
+            }
+
+            private void HoldFogBox(int id,long until)
+            {
+                long prior;
+                if(id>0 && (!tapped.TryGetValue(id,out prior) || prior<until)) tapped[id]=until;
+            }
+
+            private void ForgetFogPart(BlockRecord pause,int id)
+            {
+                var work=pause.Get("work");
+                if(work==null) return;
+                var tower=pause.Get("fogTower");
+                if(tower!=null && tower.I.Length>0 && tower.I[0]==id) tower.T=new[]{-1L};
+                var machines=pause.Get("fogMachines");
+                if(machines!=null)
+                    for(int k=0;k<machines.I.Length;k++) if(machines.I[k]==id) machines.I[k]=0;
+                work.Children.RemoveAll(c=>c.Key=="ore" && c.I.Length>=2 && c.I[1]==id);
+                var layout=work.Get("layout");
+                int i=layout==null ? -1 : Array.IndexOf(layout.I,id);
+                if(i<0) return;
+                layout.I[i]=-id-1;
+                List<int> ids;
+                if(work.I.Length>0 && hardware.TryGetValue(work.I[0],out ids)) ids.RemoveAll(x=>x==id);
+                EnemyGround.Note(f,"retire","paused id="+id);
+            }
+
+            private void FogHold(long now)
+            {
+                long until=now+10800;
+                if(name!=null)
                 {
+                    cooldown[name]=until;
+                    if(!name.StartsWith("Tap",StringComparison.Ordinal)) cooldown["fog/"+name]=until;
+                }
+                if(windRequester!=null) cooldown[windRequester]=until;
+                if(windRequester!=null && !windRequester.StartsWith("Tap",StringComparison.Ordinal))
+                    cooldown["fog/"+windRequester]=until;
+                if((phase=="wind" || name=="Wind") && windBox>0) HoldFogBox(windBox,until);
+                if(taps!=null) foreach(var pair in taps) HoldFogBox(pair.Value,until);
+                Log("fog hold row="+name+" requester="+windRequester+" box="+windBox+" until="+until+
+                    " wind bookings="+windHistory.Count);
+                End("fog site paused");
+                next=now+1;
+            }
+            private bool PauseSite(long now)
+            {
+                if(!Running || parts==null || !CompanionConstruction.Zone(f) ||
+                    !CompanionConstruction.Unsafe(f,parts)) return false;
+                return SuspendFogWork(now);
+            }
+
+            private bool SuspendFogWork(long now)
+            {
+                if(!Running) { next=now+600; return true; }
+                if(now<fogRetry) return true;
+                if(fogPauses>=3 && CompanionConstruction.Zone(f))
+                {
+                    // Keep the live buyer on the last pause. The zone itself
+                    // expires even if the attack continues.
+                    fogRetry=now+600;
+                    EnemyGround.Note(f,"skip","pause limit");
+                    return true;
+                }
+                if(Repairing) DelayRepair(repairing,"fog");
+                else
+                {
+                    if((phase=="kit" || phase=="place" || phase=="setup" || phase=="coaters" ||
+                        job!=null && job.HasCommittedConstruction) && parts!=null && salvage==null)
+                    {
+                        var pause=new BlockRecord { Key="fogJob",I=new[]{Math.Min(3,fogPauses+1)},
+                            T=new[]{now+(fogPauses>=2 ? 32400L : 10800L)} };
+                        try
+                        {
+                            SaveWork(pause);
+                            if(growing) pause.Add("growth");
+                            if(dock!=null && setupGeneration>0 && (growing || phase=="setup"))
+                            {
+                                var tower=pause.Add("fogTower",dock.entityId);
+                                tower.T=new[]{setupGeneration};
+                                tower.Bytes=FactoryStock.Proof(f,tower.I);
+                            }
+                            if(sprayMachines!=null) pause.Add("fogMachines",sprayMachines.ToArray());
+                            if(windRequester!=null) pause.Add("fogWind",windBox).S=new[]{windRequester};
+                            if(conversion!=null)
+                            {
+                                var coat=pause.Add("sprayBuyer",Id(conversion.Buyer),conversion.Recipe.ID);
+                                if(conversion.Addons!=null && conversion.PaidRail==null)
+                                    coat.Bytes=ConstructionLedger.Write(new[]{AutoBuilder.BlockPlan(f,conversion.Addons,stand,name)});
+                                conversion.Retry=pause.T[0];
+                            }
+                            if(fogJobs==null) fogJobs=new List<BlockRecord>();
+                            fogJobs.Add(pause);
+                            Log("fog saved row="+name+" pause="+pause.I[0]+" resume="+pause.T[0]);
+                        }
+                        catch(Exception ex)
+                        {
+                            if(fogRetry==0) CampaignSave.Warn("fog pause",ex);
+                            fogRetry=now+10800;
+                            Log("fog snapshot held row="+name+" until="+fogRetry);
+                            return true;
+                        }
+                    }
+                    FogHold(now);
+                }
+                if(CompanionConstruction.Zone(f)) EnemyGround.Note(f,"far","row paused");
+                return true;
+            }
+
+            private bool ResumeSite(long now)
+            {
+                if(fogJobs==null) return false;
+                int i=fogJobs.FindIndex(p=>p.T.Length>0 && p.T[0]<=now);
+                if(i<0) return false;
+                var pause=fogJobs[i];
+                var coat=pause.Get("sprayBuyer");
+                SprayRow target=null;
+                if(coat!=null)
+                {
+                    var buyers=sprayRows.Where(t=>t!=null && t.Buyer!=null && t.Recipe!=null && coat.I.Length>=2 &&
+                        Id(t.Buyer)==coat.I[0] && t.Recipe.ID==coat.I[1] && !t.Started).Take(2).ToArray();
+                    if(buyers.Length!=1 && pause.T.Length==1)
+                    {
+                        pause.T=new[]{now+1800,now};
+                        Log("fog buyer retry matches="+buyers.Length);
+                        return true;
+                    }
+                    if(buyers.Length==1) target=buyers[0];
+                }
+                fogJobs.RemoveAt(i);
+                try
+                {
+                    var work=pause.Get("work");
+                    var buyer=work.Get("job");
+                    if(buyer!=null && buyer.T.Length>0 && buyer.T[0]>0)
+                        buyer.T[0]+=Math.Max(0,now-work.T[2]);
+                    var tower=pause.Get("fogTower");
+                    if(tower!=null)
+                    {
+                        var h=work.I.Length==0 ? null : Station(work.I[0]);
+                        if(h==null || h.storage==null || tower.I.Length!=1 || tower.I[0]!=h.entityId ||
+                            tower.T.Length==0 || tower.T[0]<=0 || FactoryStock.Generation(f,h.entityId)!=tower.T[0])
+                            throw new System.IO.InvalidDataException("changed fog tower");
+                    }
+                    if(coat!=null)
+                    {
+                        if(target==null) throw new System.IO.InvalidDataException("missing or ambiguous spray buyer");
+                        conversion=target;
+                        if(coat.Bytes.Length>0) conversion.Addons=ConstructionLedger.Read(coat.Bytes).Single().Parts;
+                        if(!SurfacePower.BookSpray(f,conversion.Machines,true)) throw new System.IO.InvalidDataException("spray buyer");
+                    }
+                    growing=pause.Get("growth")!=null;
+                    LoadWork(work);
+                    if(work.Get("powerProject")!=null) project=work.Get("powerProject").S[0];
+                    fogPauses=pause.I.Length>0 ? Math.Max(1,Math.Min(3,pause.I[0])) : 1;
+                    if(tower!=null) setupGeneration=tower.T[0];
+                    else if(growing && dock!=null) setupGeneration=FactoryStock.Generation(f,dock.entityId);
+                    var machines=pause.Get("fogMachines");
+                    if(machines!=null) sprayMachines=machines.I;
+                    var wind=pause.Get("fogWind");
+                    if(name=="Wind" && wind==null) windBox=0;
+                    if(wind!=null && wind.S.Length>0 && wind.I.Length>0) { windRequester=wind.S[0]; windBox=wind.I[0]; }
+                    Log("fog resumed row="+name+" pauses="+fogPauses+" growth="+growing+" generation="+setupGeneration+
+                        " machines="+(sprayMachines==null ? 0 : sprayMachines.Length));
+                }
+                catch(Exception ex)
+                {
+                    BlockRecord.Drop("fog resume "+ex.Message);
+                    ClearBlockWork("fog interrupted");
+                }
+                return true;
+            }
+
+            private bool TurnWithParts()
+            {
+                long now=GameMain.gameTick;
+                bool safe=Safe();
+                if(towerTask!=null && (safe || WaitingHub && actor!=null && actor==AutomationActor.Current && AutomationActor.IsCompanion &&
+                    f!=null && actor.factory==f && f.planet!=null && f.planet.factory==f && RemoteIndustry.Current==parent.owner &&
+                    f.transport!=null && f.transport.stationPool!=null)) return TowerTurn(now);
+                if(!safe)
+                {
+                    if(towerTask!=null) StopTowerTask();
                     if((stowCause!=null || returnManifest) && !(stowBuild!=null && stowBuild.HasCommittedConstruction))
                     {
                         returnManifest=false; manifestRoom=0;
@@ -12610,6 +14854,21 @@ namespace DspLayoutPlanner
                     return false;
                 }
                 if(GameMain.isPaused) return false;
+                if(MuzzleClearance.WaitForGround(f)) return true;
+                if(firstRow!=null && (now>=firstUntil || PlayerStock.Grown(f))) EndKitFirst(now>=firstUntil ? "timeout" : "grown");
+                if(HandingWish) return true;
+                if(ShoppingWish && wish!=null && job!=null && job.CanPauseForDelivery && StudyCargo.FreeSlots(actor.package)<=6)
+                {
+                    End("bag");
+                    ReserveWish();
+                    if(wish.Held==0) WishBag();
+                    return true;
+                }
+                if(ShoppingWish && now-start>=36000 && job!=null && job.CanPauseForDelivery)
+                {
+                    End("shopping retry");
+                    return true;
+                }
                 if(repairing!=null)
                 {
                     var layout=repairing.Get("layout");
@@ -12619,9 +14878,18 @@ namespace DspLayoutPlanner
                         return true;
                     }
                 }
+                if(EnemyGround.Active)
+                {
+                    if(repairing!=null && Resting(repairing.Get("layout"),now))
+                    { DelayRepair(repairing,"fog rest"); return true; }
+                    if(now<fogRetry && CompanionConstruction.Zone(f)) return true;
+                    if(PauseSite(now)) return true;
+                }
                 InspectParts();
+                ExpireParts(now);
                 if(dock!=null && Standing(dock) && ChangedSlot(dock,settings[dock],7,5))
                 { YieldSlot(dock,settings[dock],7,5); return true; }
+                if(StopPart(now)) return true;
                 if(Running && JobWatch.Sample!=null)
                 {
                     int id=items!=null && link>=0 && link<items.Length ? items[link] : 0;
@@ -12630,14 +14898,19 @@ namespace DspLayoutPlanner
                     sample.Add(link); sample.Add(configured);
                     if(job==null) sample.Stock(dock,id,false);
                     if(now<resumeSetup) sample.Moving();
+                    var searching=windPlan as PlacementCursor;
+                    if(searching!=null && PlayerStock.SliceHome(f)) sample.Add(searching.Steps);
                 }
                 if(now%60==0) Widen();
                 if(Running && (name=="MineFleet" || name=="GasFleet") && (phase=="kit" || phase=="manifest")) CompanionTransit.SaveCharge();
                 try
                 {
                     if(name=="MineFleet" && phase=="manifest" && stowCause!=null && Tidy(now)) return true;
+                    if(!Running && !Walking && route==null && planning==null && imports.ReturnRack(now)) return true;
                     if((!Running && !Walking || job!=null && (phase=="kit" || phase=="fleet" || phase=="manifest")) &&
                         parent.owner.Campaign.Controller.ServeMall(this,feeds,job,name)) return true;
+                    // Trade, visits and independent workshop jobs must always see the floor.
+                    blockTurn=true;
                     if(!Running)
                     {
                         if(removalWalk!=null)
@@ -12648,6 +14921,8 @@ namespace DspLayoutPlanner
                                 if(removalWalk!=null) removalWalk.Dispose();
                                 removalWalk=null;
                                 if(setupWalk) Log("repair setup walk skipped "+ex.Message);
+                                else if(walkOwner!=null && suspended.ContainsKey(walkOwner) && EnemyGround.FogReason(ex.Message))
+                                    DelayRepair(walkOwner,"fog");
                                 else if(walkOwner!=null && suspended.ContainsKey(walkOwner)) RetryGap(walkOwner,ex.Message,walkIndex);
                                 else if(removals.Contains(walkOwner)) RemovalUnreachable(walkOwner,ex.Message,now);
                             }
@@ -12665,6 +14940,12 @@ namespace DspLayoutPlanner
                         }
                         if(removals.Count>0 && RecycleRow(now)) return true;
                         if((retireWalk!=null || now>=nextRetire && sharedFeeds.Count>0) && RetirePickup(now)) return true;
+                        if(EnemyGround.Active && towerDue!=null && !Walking && route==null && planning==null)
+                        {
+                            StartTowerTask(towerDue,now);
+                            return TowerTurn(now);
+                        }
+                        if(EnemyGround.Active && ResumeSite(now)) return true;
                         if(suspended.Count!=0 && TryRepair(now)) return true;
                         // A new import tower feeds a row that already stands.
                         if(!hubReady && installed.Contains("Import"))
@@ -12673,13 +14954,13 @@ namespace DspLayoutPlanner
                             return true;
                         }
                         CheckLand(now);
-                        if(now<next) return false;
+                        if(now<next) return parent.owner.Campaign.Controller.OfferSpareTurn(next);
                         if(forecastDue==now) return true;
                         if(HoldLaunchLand() && now-surveyStart<18000) return true;
                         next=now+(failedSurveys.Count>=5 ? 3600 : 600);
                         long began=System.Diagnostics.Stopwatch.GetTimestamp();
                         bool planned;
-                        try { planned=Plan(); }
+                        try { long costAt=PlanCost.Start(); planned=Plan(); PlanCost.End("order",costAt); }
                         finally
                         {
                             if(planning==null && feeds.Contains(6005))
@@ -12694,19 +14975,21 @@ namespace DspLayoutPlanner
                         if(phase==null) Build();
                         return true;
                     }
+                    if(phase=="relief" && now-start>=7200) { End("walk expired"); return true; }
                     bool walking=SurfaceWalk.Pending(ref route,now);
                     if((phase=="visit" || phase=="export") && !Standing(dock))
                         throw new ProductionSiteUnavailable("paid station gone");
                     if(exportPlan!=null) { exportPlan.MoveNext(); return true; }
                     if(walking) return true;
                     if(phase=="setup" && now<resumeSetup) return true;
-                    if(phase=="survey") { AdvanceOre(); return true; }
-                    if(phase=="wind") { AdvanceWind(); return true; }
-                    if(phase=="recover") { AdvanceRecovery(); return true; }
+                    if(phase=="survey") { long costAt=PlanCost.Start(); AdvanceOre(); PlanCost.End("Ore",costAt); return true; }
+                    if(phase=="wind") { long costAt=PlanCost.Start(); AdvanceWind(); PlanCost.End("Wind",costAt); return true; }
+                    if(phase=="recover") { long costAt=PlanCost.Start(); AdvanceRecovery(); PlanCost.End("Recovery",costAt); return true; }
                     if(phase=="coat") { AdvanceCoat(); return true; }
                     if(phase=="clear") { ClearSite(); return true; }
                     if(phase=="processors visit") { ReserveProcessors(); return true; }
                     if(phase=="turbines") { Build(); return true; }
+                    if(phase=="relief") return CarryRelief();
                     if(phase=="수거" || phase=="운반") return MoveParcel();
                     if(phase=="inlet") return SetInlet();
                     if(phase=="collect") return CollectSiloLot();
@@ -12743,12 +15026,12 @@ namespace DspLayoutPlanner
                     {
                         if(phase=="kit" && row!=null && now%60==0 && PlayerStock.Active(f) &&
                             !job.HasCommittedConstruction && job.CanPauseForDelivery &&
-                            Schedule.Any(b=>b.Key==name && SharedProduct(b)))
+                            !WishRow(name) && Schedule.Any(b=>b.Key==name && SharedProduct(b)))
                         { End("already supplied"); return true; }
                         if(Repairing && PlayerBuilding(repairing)) { DelayRepair(repairing,"player"); return true; }
                         long began=System.Diagnostics.Stopwatch.GetTimestamp();
                         indexStops=phase=="kit" || phase=="place" || phase=="fleet" && PlayerStock.SliceHome(f);
-                        try { job.Tick(); }
+                        try { long costAt=PlanCost.Start(); job.Tick(); PlanCost.End(phase,costAt); }
                         finally { stops=null; indexStops=false; }
                         TraceStep(phase,began);
                         if(Repairing)
@@ -12760,13 +15043,22 @@ namespace DspLayoutPlanner
                         if(waitExpired) { Postpone(); return true; }
                         if(now%3600==0) Log(Status.Replace("\n"," "));
                         if(!job.Complete) return true;
+                        if(EnemyGround.Active && phase=="fog stock") { End("done"); return true; }
                         if(phase=="manifest" || phase=="fleet" || phase=="crew")
                         {
                             kitNeeds.Remove(name);
                             postponed.Remove(name);
+                            fleetPartTries.Remove(name);
                         }
                         if(phase=="lifeline kit") { End("tower ready"); return true; }
                         if(phase=="manifest") { ClearJob(); phase="flight"; return true; }
+                        if(phase=="fleet" && name=="Wish")
+                        {
+                            End("done");
+                            ReserveWish();
+                            next=now+1;
+                            return true;
+                        }
                         if(phase=="fleet")
                         {
                             ClearJob();
@@ -12961,7 +15253,7 @@ namespace DspLayoutPlanner
                         {
                             if(PrivateSlot(heater,i)) continue;
                             int fuel=heater.storage[i].itemId;
-                            if(fuel==1120) f.transport.SetStationStorage(heater.id,i,fuel,Math.Max(100,heater.storage[i].count),
+                            if(fuel==1120) f.transport.SetStationStorage(heater.id,i,fuel,ImportStationPower.SlotLimit(Math.Max(100,heater.storage[i].count)),
                                 ELogisticStorage.None,ELogisticStorage.None,actor);
                             else if(fuel==1114) f.transport.SetStationStorage(heater.id,i,fuel,1000,
                                 ELogisticStorage.Demand,ELogisticStorage.None,actor);
@@ -12978,6 +15270,8 @@ namespace DspLayoutPlanner
                 }
                 catch(ProductionSiteUnavailable e)
                 {
+                    if(phase=="relief") { End(e.Message); return true; }
+                    if(EnemyGround.FogReason(e.Message)) return SuspendFogWork(now);
                     if(!e.CargoFull) Fail(e.Message);
                     else if(Repairing) RetryGap(repairing,"refund",repairIndices.FirstOrDefault());
                     else
@@ -13002,6 +15296,14 @@ namespace DspLayoutPlanner
                         }
                         else if(repeat || stowAfter>now || paid)
                         {
+                            if(repeat) ReleaseParts(name,"refused");
+                            // It did not fit into an emptied bag either. Only a smaller row will.
+                            int misses;
+                            if(repeat && name!=null && phase=="kit")
+                            {
+                                cramped.TryGetValue(name,out misses);
+                                cramped[name]=misses+1;
+                            }
                             Log("bag kit retry row="+name+" repeat="+repeat+" paused="+(stowAfter>now)+" paid="+paid);
                             Fail(e.Message);
                         }
@@ -13013,11 +15315,59 @@ namespace DspLayoutPlanner
                         }
                     }
                 }
-                catch(SupplyShortage e) { imports.MissingPart(e.Item); Fail(e.Message); }
+                catch(SupplyShortage e)
+                {
+                    if(name=="Wish")
+                    {
+                        int total=(int)Math.Min(int.MaxValue,(long)Math.Max(1,e.Needed)+RemoteIndustry.Spendable(actor,e.Item));
+                        kitNeeds[name]=new Dictionary<int,int>{{e.Item,total}};
+                        Postpone();
+                    }
+                    else { imports.MissingPart(e.Item); Fail(e.Message); }
+                }
                 return true;
+            }
+            // An early kit can fail before KitReady starts recording shortages.
+            // Compare like refusals on the same row. A new bill starts afresh.
+            private sealed class KitRefusal
+            {
+                internal int Item;
+                internal string Reason;
+                internal long Since;
+                internal bool Changed;
+            }
+            private readonly Dictionary<string,KitRefusal> earlyRefusals=new Dictionary<string,KitRefusal>();
+            internal bool SmallTowerLot
+            {
+                get
+                {
+                    KitRefusal prior;
+                    return phase=="kit" && name!=null && !HasReader && earlyRefusals.TryGetValue(name,out prior) &&
+                        prior.Changed && prior.Item==Planetary;
+                }
+            }
+            private void ChangeEarlyKit(string reason)
+            {
+                if(phase!="kit" || job==null || name==null || HasReader || Fed(6003) || PlayerStock.Grown(f) ||
+                    name=="Wind" || ShoppingWish) return;
+                int item=job.OnlyKitGap();
+                if(item==0) { earlyRefusals.Remove(name); return; }
+                long now=GameMain.gameTick;
+                KitRefusal prior;
+                if(!earlyRefusals.TryGetValue(name,out prior) || prior.Item!=item || prior.Reason!=reason)
+                {
+                    earlyRefusals[name]=new KitRefusal {Item=item,Reason=reason,Since=now};
+                    return;
+                }
+                if(now-prior.Since<72000 || prior.Changed) return;
+                prior.Changed=true;
+                if(item!=Planetary) cramped[name]=Misses(name)+1;
+                Log("kit alternative row="+name+" item="+item+" elapsed="+(now-prior.Since)+
+                    (item==Planetary ? " workshop containers=20" : " compact layout"));
             }
             private void Fail(string reason)
             {
+                if(collectFor!=null) { End("pickup failed "+reason); return; }
                 if(Repairing) { RetryGap(repairing,reason,repairIndices.FirstOrDefault()); return; }
                 if(job!=null && job.ConstructionWork!=null && ConstructionRecovery.Edits(job.ConstructionWork)!=null)
                 {
@@ -13086,10 +15436,25 @@ namespace DspLayoutPlanner
                         Log("power hold key="+name+" needMW="+windCost*.00006+" reason="+reason);
                     }
                 }
-                else if(name!=null) { powerWait.Remove(name); attempts[name]=failures; }
+                else if(name!=null)
+                {
+                    powerWait.Remove(name); attempts[name]=failures;
+                    int misses;
+                    cramped.TryGetValue(name,out misses);
+                    if(phase!="kit") cramped[name]=misses+1;
+                    else
+                    {
+                        ChangeEarlyKit(reason);
+                        Log("row keeps its size key="+name+" failures="+failures+" misses="+misses);
+                    }
+                }
                 long retry=powerFailure ? GameMain.gameTick+3600 : SiteRetry(reason,next);
                 if(name!=null && reason!=null && reason.StartsWith("row sites=",StringComparison.Ordinal))
+                {
                     retry=LandFailure(name,retry);
+                    if(name=="Diamond" && !wishOrder && !powerFailure && reason.Contains(" bestFit=0") &&
+                        (!reason.Contains(" recoverBestFit=") || reason.Contains(" recoverBestFit=0"))) imports.DiamondGround(retry);
+                }
                 if(reason!=null && reason.StartsWith("row link ",StringComparison.Ordinal))
                     retry=Math.Max(retry,GameMain.gameTick+36000);
                 if(name=="Landing" && failures>=3 && PlayerStock.Grown(f))
@@ -13563,7 +15928,7 @@ namespace DspLayoutPlanner
             }
             if (mine==null || mine.Tail==null || mine.ExistingMiner>0 ||
                 !mine.Parts.Any(p=>p.desc.veinMiner) || !owner.Campaign.CanBuild(mine.Parts) ||
-                !ConstructionClearance.Fits(factory,mine.Parts) ||
+                !LandingGround.Fits(factory,mine.Parts) ||
                 !WindRetirement.Fits(factory,mine.Parts,null))
             {
                 Note("no spare site ore="+tap.Item+" quote="+(mine!=null)+" reason="+
@@ -13586,6 +15951,7 @@ namespace DspLayoutPlanner
         {
             if (now<inspectMines || !ConnectedStudy || StartingDistrict(now) || !CanExtend || !owner.ScalingSupply || worker.factory!=factory ||
                 worker.currentOrder!=null || worker.mecha.forge.tasks.Count!=0 || PendingSite(factory)) return false;
+            if(MuzzleClearance.WaitForGround(factory)) return false;
             inspectMines=now+7200;
             foreach (var tap in DryTaps().Concat(stoppedMills.Where(t=>t.Stopped(factory))).OrderByDescending(t=>FactoryStock.MatrixPart(factory,t.Entity))
                 .ThenByDescending(t=>t.Item==1002).ThenByDescending(t=>t.Entity))
@@ -13616,7 +15982,7 @@ namespace DspLayoutPlanner
                     var poles=power.Plan(parts,e.pos,pos,reach,out watts,out cost);
                     if (poles==null || !power.MeetsMargin(new FactoryPowerSite { Production=parts },poles)) return false;
                     var all=poles.Concat(parts).ToArray();
-                    if (!owner.Campaign.CanBuild(all) || !ConstructionClearance.Fits(factory,all)) return false;
+                    if (!owner.Campaign.CanBuild(all) || !LandingGround.Fits(factory,all)) return false;
                     plan=all;
                     return true;
                 };
@@ -14220,6 +16586,7 @@ namespace DspLayoutPlanner
                 else if (target.Hub!=null) { Finish(); return; }
                 builder.Dispose(); builder=null;
             }
+            if(MuzzleClearance.WaitForGround(factory)) return;
             if (target.Hub!=null) { Configure(); return; }
             int item=Facility(target.Role,target.Supply,target.Pin.Items.Length);
             if (survey==null)
@@ -14233,9 +16600,14 @@ namespace DspLayoutPlanner
                 survey=(feeds.Length==0 ? StationPlacement.Survey(worker,tower,p=>placement=p,true) :
                     StationPlacement.NearSources(worker,tower,feeds,p=>placement=p)).GetEnumerator();
             }
+            long surveyAt=System.Diagnostics.Stopwatch.GetTimestamp();
             for (int i=0;i<48;i++)
             {
-                if (survey.MoveNext()) continue;
+                if (survey.MoveNext())
+                {
+                    if(System.Diagnostics.Stopwatch.GetTimestamp()-surveyAt>=System.Diagnostics.Stopwatch.Frequency/250) return;
+                    continue;
+                }
                 survey.Dispose(); survey=null;
                 firstNew=factory.transport.stationCursor;
                 placing=true;
@@ -14734,6 +17106,11 @@ namespace DspLayoutPlanner
         private const int DispatchPercent = 1;
         private static GameData hubGame;
         private static readonly Dictionary<int, int> ownedHubs = new Dictionary<int, int>();
+        internal static void ResetHubs()
+        {
+            hubGame=null;
+            ownedHubs.Clear();
+        }
 
         internal static bool HasOwnedHub(PlanetData home)
         {
@@ -14817,7 +17194,59 @@ namespace DspLayoutPlanner
         private SurfaceWalk walk;
         private long nextTick, progressDeadline;
         private int progressStock = -1, progressOrder = -1, progressShips = -1;
-        private long nextSupplySample, previousSupply, previousCharge;
+        private long nextSupplySample, previousSupply, previousCharge, shipmentAt;
+
+        internal StationSupply Shipment
+        {
+            get
+            {
+                var child=procurement as RemoteProject;
+                if(child!=null) return child.Shipment;
+                return progressDeadline!=0 && procurement==null && preparation==null && gasTrip==null &&
+                    solidTrip==null && walk==null && pendingOutlet==null && configured && !Complete ? this : null;
+            }
+        }
+        internal AutoBuilder TripBuilder
+        {
+            get
+            {
+                var child=procurement as RemoteProject;
+                return child!=null ? child.TripBuilder : preparation;
+            }
+        }
+        internal long TripWork
+        {
+            get
+            {
+                var child=procurement as RemoteProject;
+                if(child!=null) return child.TripWork;
+                return 4L*receiverGid+(configured ? 1 : 0)+(pendingOutlet!=null ? 2 : 0);
+            }
+        }
+        internal long ShipmentMark { get { return shipmentAt; } }
+        internal bool Ordered
+        {
+            get { return receiver!=null && receiver.storage!=null && slot>=0 && slot<receiver.storage.Length &&
+                receiver.storage[slot].itemId==item && GameMain.gameTick<progressDeadline &&
+                (receiver.storage[slot].remoteOrder>0 || ShipmentShips()>0); }
+        }
+        private int ShipmentShips()
+        {
+            // An empty outbound pickup already carries the demand item ID.
+            int ships=0;
+            var fleet=receiver.workShipDatas;
+            for(int i=0; fleet!=null && i<receiver.workShipCount && i<fleet.Length; i++)
+                if(fleet[i].itemId==item) ships++;
+            return ships;
+        }
+        private bool shipmentLogged;
+        internal void ShipmentEnded(string cause)
+        {
+            if(shipmentLogged) return;
+            shipmentLogged=true;
+            Debug.Log("DSP Layout Planner site search: wait ended item="+item+" for=shipment ticks="+
+                (GameMain.gameTick-shipmentAt)+" cause="+cause);
+        }
         private bool buildingStation, managed, configured, gasInstalled, exportAttempted, useCourier, priorOrder;
         private bool directAttempted, manualFreight;
         private int temporaryLimit;
@@ -14835,6 +17264,7 @@ namespace DspLayoutPlanner
             get
             {
                 return gasTrip != null && gasTrip.Travelling || solidTrip != null && solidTrip.Travelling ||
+                    procurement is RemoteProject && ((RemoteProject)procurement).InTransit ||
                     procurement is IInterplanetaryRun && ((IInterplanetaryRun)procurement).Travelling;
             }
         }
@@ -15000,7 +17430,7 @@ namespace DspLayoutPlanner
                 throw new ProductionSiteUnavailable("Incomplete vessel registration");
             int maximum=LDB.items.Select(StationItem).prefabDesc.stationMaxItemCount+history.remoteStationExtraStorage;
             int size=LogisticsSimulation.RecurringBuffer(maximum,history.logisticShipCarries,fleetTarget);
-            if (size>priorLimit) factory.transport.SetStationStorage(receiver.id,slot,item,size,
+            if (size>priorLimit) factory.transport.SetStationStorage(receiver.id,slot,item,ImportStationPower.SlotLimit(size),
                 ELogisticStorage.None,ELogisticStorage.Demand,player);
             FactoryStock.Changed(factory);
             Complete=true;
@@ -15352,12 +17782,16 @@ namespace DspLayoutPlanner
         private bool stalledStation;
         private void RecheckStation(bool stop)
         {
+            var shipment=Shipment;
+            if(stop && shipment!=null) shipment.ShipmentEnded("watchdog");
             stalledStation=stop;
             if(walk!=null) { walk.Dispose(); walk=null; }
             nextTick=GameMain.gameTick;
         }
         public void Tick()
         {
+            if(!GameMain.isPaused && player!=null && AutomationActor.IsCompanion &&
+                FlightReturn.ForPilot(player).PayReturn(player,GameMain.gameTick)) return;
             if(stalledStation && !Complete)
             {
                 stalledStation=false;
@@ -15367,12 +17801,14 @@ namespace DspLayoutPlanner
             {
                 var sample=JobWatch.Sample;
                 sample.Note(this,"StationSupply",preparation!=null ? "kit" : configured ? "shipment" :
-                    receiver==null ? "survey" : "receiver",item,previousSupply,RecheckStation);
-                sample.Add(previousCharge);
-                sample.Stock(receiver,item,true);
-                if(receiver!=null && receiver.storage!=null && slot>=0 && slot<receiver.storage.Length &&
-                    receiver.storage[slot].itemId==item && receiver.storage[slot].remoteOrder>0 &&
-                    GameMain.gameTick<progressDeadline) sample.Moving();
+                    receiver==null ? "survey" : "receiver",item,0,RecheckStation);
+                // Tower observations belong only to the first clock, never to the worker's strides.
+                if(Shipment==this)
+                {
+                    sample.Supply(shipmentAt);
+                    if(Ordered) sample.Moving();
+                }
+                else sample.Stock(receiver,item,true);
                 if(Travelling) sample.Moving();
                 if(research.Count>0 && history.currentTech>0) sample.Add(history.TechState(history.currentTech).hashUploaded);
             }
@@ -15586,7 +18022,13 @@ namespace DspLayoutPlanner
                 }
                 if (!MoveToReceiver())
                     return;
-                if (AutomationActor.IsCompanion) RegisterCompanionShip(player, receiver);
+                if (AutomationActor.IsCompanion)
+                {
+                    RegisterCompanionShip(player, receiver);
+                    // The opening kit pays three ships for one dock. The other
+                    // two would wait in the bag for a visit ten minutes later.
+                    if (FirstDock()) SupplyCompanionShips(player, receiver, 3);
+                }
                 else
                 {
                     ItemBundle transferred;
@@ -15684,6 +18126,16 @@ namespace DspLayoutPlanner
                 return;
             }
             TrackShipment(tick, supplier, delivered, store);
+        }
+
+        private bool FirstDock()
+        {
+            var owner=RemoteIndustry.Current;
+            if (owner==null || !owner.Scaling || !owner.Owns(home,receiver)) return false;
+            var pool=factory.transport.stationPool;
+            for (int i=1;i<factory.transport.stationCursor;i++)
+                if (pool[i]!=null && pool[i].id==i && pool[i]!=receiver && pool[i].isStellar && !pool[i].isCollector) return false;
+            return true;
         }
 
         internal static void RegisterCompanionShip(Player worker, StationComponent station)
@@ -16031,6 +18483,7 @@ namespace DspLayoutPlanner
 
         private void SurveyReceiver()
         {
+            if(MuzzleClearance.WaitForGround(factory)) { nextTick=GameMain.gameTick+1; return; }
             long allowance=SearchBudget.Ticks(2);
             if(allowance<=0) return;
             long began=System.Diagnostics.Stopwatch.GetTimestamp();
@@ -16124,11 +18577,11 @@ namespace DspLayoutPlanner
                 {
                     double systemRadius = home.star.planets.Max(planet => planet.orbitRadius +
                         (planet.orbitAroundPlanet == null ? 0 : planet.orbitAroundPlanet.orbitRadius)) * 40000;
-                    receiver.tripRangeShips = Math.Max(10000, systemRadius * 2.25);
+                    receiver.tripRangeShips = ImportStationPower.ShipRange(systemRadius * 2.25);
                     receiver.includeOrbitCollector = true;
                     receiver.warperNecessary = false;
                     if(receiver.warperCount<2)
-                        receiver.warpEnableDist = Math.Max(receiver.warpEnableDist, receiver.tripRangeShips);
+                        receiver.warpEnableDist = ImportStationPower.WarpDistance(Math.Max(receiver.warpEnableDist, systemRadius * 2.25));
                     receiver.deliveryShips = recurring ? 100 : DispatchPercent;
                 }
                 int stock = LogisticsSimulation.DemandCapacity(load, desc.stationMaxItemCount + history.remoteStationExtraStorage,
@@ -16137,6 +18590,10 @@ namespace DspLayoutPlanner
                     history.logisticShipCarries, receiver.idleShipCount + receiver.workShipCount);
                 stock=StarterBuffer(item,stock,history.logisticShipCarries,recurring && owner!=null && owner.Scaling &&
                     owner.OreDock(home,1004) && owner.Owns(home,receiver));
+                // Ships wait at a full slot until the first smelter row stands.
+                if ((item==1003 || item==1004) && stock<1200 && FirstDock())
+                    stock=Math.Min(1200,desc.stationMaxItemCount+history.remoteStationExtraStorage);
+                stock=ImportStationPower.SlotLimit(stock);
                 temporaryLimit=!recurring && receiver.storage[slot].itemId==0 ? stock : 0;
                 // A freshly allocated one-off has no recurring discharge.
                 // Initialize the sentinel here too when reconstituting an order.
@@ -16217,7 +18674,7 @@ namespace DspLayoutPlanner
                 int buffer=LogisticsSimulation.RecurringBuffer(desc.stationMaxItemCount+history.remoteStationExtraStorage,
                     history.logisticShipCarries,receiver.idleShipCount+receiver.workShipCount);
                 receiver.deliveryShips=100;
-                factory.transport.SetStationStorage(receiver.id,slot,item,buffer,ELogisticStorage.None,ELogisticStorage.Demand,player);
+                factory.transport.SetStationStorage(receiver.id,slot,item,ImportStationPower.SlotLimit(buffer),ELogisticStorage.None,ELogisticStorage.Demand,player);
                 RecordClosedOrder();
                 FactoryStock.Changed(factory);
                 return;
@@ -16259,13 +18716,19 @@ namespace DspLayoutPlanner
         {
             long energy = supplier == null ? 0 : receiver.CalcTripEnergyCost(RouteDistance(supplier),
                 history.logisticShipSailSpeedModified, history.logisticShipWarpDrive);
+            if (progressDeadline==0)
+            {
+                previousSupply=previousCharge=nextSupplySample=0;
+                progressStock=progressOrder=progressShips=0;
+            }
+            int ships=ShipmentShips();
             bool loading = false;
             if (tick >= nextSupplySample && supplier != null && supplier.factory != null)
             {
                 nextSupplySample = tick + 300;
                 var transport = supplier.factory.transport;
                 long available = 0;
-                for (int id = 1; transport != null && id < transport.stationCursor; id++)
+                for (int id = 1; transport != null && transport.stationPool!=null && id < transport.stationCursor && id<transport.stationPool.Length; id++)
                 {
                     var station = transport.stationPool[id];
                     if (station == null || station.id != id || station.storage == null) continue;
@@ -16276,19 +18739,25 @@ namespace DspLayoutPlanner
                 long load = LogisticsSimulation.LoadMinimum(history.logisticShipCarries, receiver.deliveryShips);
                 long supply = Math.Min(load, available), charge = Math.Min(energy, receiver.energy);
                 loading = supply > previousSupply || charge > previousCharge;
-                previousSupply = supply;
-                previousCharge = charge;
+                previousSupply = Math.Max(previousSupply,supply);
+                // A longer route must not turn an unchanged battery into progress.
+                previousCharge = Math.Max(previousCharge,receiver.energy);
             }
-            if (progressDeadline == 0 || loading || store.count != progressStock || store.remoteOrder != progressOrder || receiver.workShipCount != progressShips)
+            if (progressDeadline == 0 || loading || store.count > progressStock || store.remoteOrder > progressOrder || ships > progressShips)
             {
+                shipmentAt=tick;
+                shipmentLogged=false;
                 double travel=supplier==null ? 900 : FreightNetwork.FlightSeconds(home,supplier,receiver,item,history);
                 progressDeadline = tick + (long)(Math.Max(1200, travel * 3 + 300) * 60);
-                progressStock = store.count;
-                progressOrder = store.remoteOrder;
-                progressShips = receiver.workShipCount;
+                progressStock = Math.Max(progressStock,store.count);
+                progressOrder = Math.Max(progressOrder,store.remoteOrder);
+                progressShips = Math.Max(progressShips,ships);
             }
             if (tick >= progressDeadline)
-                throw new ProductionSiteUnavailable(LayoutPlanner.ItemName(item) + " 물류선 도착이 멈췄습니다. 공급량과 기지 충전을 확인하세요.");
+            {
+                ShipmentEnded("no-cargo-progress");
+                throw new ProductionSiteUnavailable(LayoutPlanner.ItemName(item) + " 물류선 도착이 멈췄습니다. 공급량과 기지 충전을 확인하세요.") { WaitExpired=true };
+            }
             if (managed && energy > receiver.energyMax)
                 throw new ProductionSiteUnavailable("이 항로에는 현재 물류 기지의 최대 충전량보다 많은 에너지가 필요합니다.");
             Status = string.Format("{0} 수거 {1:N0}/{2:N0} · 운송 중 {3:N0} · 남은 주문 {4:N0}\n물류선 {5:N0}대 · 기지 에너지 {6:N0} MJ",

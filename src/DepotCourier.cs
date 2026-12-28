@@ -44,7 +44,7 @@ namespace DspLayoutPlanner
         {
             if(box<=0 || box>=f.entityCursor || f.factoryStorage==null) return null;
             var e=f.entityPool[box];
-            if(e.id!=box || e.storageId<=0 || e.storageId>=f.factoryStorage.storageCursor) return null;
+            if(e.id!=box || e.battleBaseId!=0 || e.storageId<=0 || e.storageId>=f.factoryStorage.storageCursor) return null;
             var s=f.factoryStorage.storagePool[e.storageId];
             if(s==null || s.entityId!=box || s.id!=e.storageId || s.topStorage!=s ||
                 s.bottomStorage!=null && s.bottomStorage!=s) return null;
@@ -94,7 +94,7 @@ namespace DspLayoutPlanner
             bool output; int storage,slot;
             f.ReadObjectConn(entity,0,out output,out storage,out slot);
             if(output || slot!=13 || storage<=0 || storage>=f.entityCursor || d.storage.entityId!=storage ||
-                f.entityPool[storage].id!=storage || f.entityPool[storage].storageId!=d.storageId) return null;
+                f.entityPool[storage].id!=storage || f.entityPool[storage].battleBaseId!=0 || f.entityPool[storage].storageId!=d.storageId) return null;
             return d;
         }
 
@@ -108,8 +108,8 @@ namespace DspLayoutPlanner
                 !WithinRange(f.entityPool[sender].pos,f.entityPool[receiver].pos,GameMain.history.dispenserDeliveryMaxAngle)) return false;
             var a=Empty(f,sender);
             var b=Empty(f,receiver);
-            if(a==null || b==null || a.storage==b.storage ||
-                !Dedicated(a.storage,item) || !Dedicated(b.storage,item)) return false;
+            if(a==null || b==null || b.workCourierDatas==null || b.workCourierDatas.Length<count ||
+                a.storage==b.storage || !Dedicated(a.storage,item) || !Dedicated(b.storage,item)) return false;
             var t=f.transport;
             for(int i=1;i<t.dispenserCursor;i++)
             {

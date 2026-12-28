@@ -126,7 +126,7 @@ namespace DspLayoutPlanner
 
         internal bool Fits(BuildPreview[] layout)
         {
-            return MuzzleClearance.Layout(f,layout,Possible) && ConstructionClearance.FitsAfterRecovery(f,layout,Possible,false);
+            return SurfaceSupply.KeepsMiners(f,layout) && MuzzleClearance.Layout(f,layout,Possible) && LandingGround.FitsAfterRecovery(f,layout,Possible,false);
         }
 
         // Narrow the read-only view down to actual conflicts. Keep every
@@ -154,13 +154,13 @@ namespace DspLayoutPlanner
             }
             yield return 1;
             if(ids.Count==0 || !MuzzleClearance.Layout(f,layout,ids) ||
-                !ConstructionClearance.FitsAfterRecovery(f,layout,ids,false)) yield break;
+                !LandingGround.FitsAfterRecovery(f,layout,ids,false)) yield break;
             foreach(int id in ids.OrderBy(i=>i).ToArray())
             {
                 yield return 1;
                 ids.Remove(id);
-                if(!MuzzleClearance.Layout(f,layout,ids) || (ids.Count==0 ? !ConstructionClearance.Fits(f,layout) :
-                    !ConstructionClearance.FitsAfterRecovery(f,layout,ids,false))) ids.Add(id);
+                if(!MuzzleClearance.Layout(f,layout,ids) || (ids.Count==0 ? !LandingGround.Fits(f,layout) :
+                    !LandingGround.FitsAfterRecovery(f,layout,ids,false))) ids.Add(id);
             }
             foreach(var lane in lanes)
                 if(lane.Ids.Any(ids.Contains))
@@ -197,7 +197,7 @@ namespace DspLayoutPlanner
                     var pole=NaturalPower.Part(2201,pos);
                     if(pad && layout.Any(g=>g.desc.isEjector && !MuzzleClearance.Apart(f,g.lpos,d,pos,pole.lrot))) continue;
                     if(!Facility(d,pos,pole.lrot) ||
-                        !ConstructionClearance.FitsAfterRecovery(f,layout.Concat(poles).Concat(new[]{pole}).ToArray(),ids,false)) continue;
+                        !LandingGround.FitsAfterRecovery(f,layout.Concat(poles).Concat(new[]{pole}).ToArray(),ids,false)) continue;
                     poles.Add(pole); placed=true; break;
                 }
                 if(!placed) yield break;
@@ -211,8 +211,8 @@ namespace DspLayoutPlanner
             return f!=null && f.powerSystem!=null && f.powerSystem.netPool!=null && f.powerSystem.nodePool!=null &&
                 f.powerSystem.consumerPool!=null && main>0 && main<f.powerSystem.netPool.Length &&
                 f.powerSystem.netPool[main]==grid && Main==main && grid.nodes!=null &&
-                (plan==null || ids!=null && ids.All(i=>FactoryStock.Generation(f,i)==serial[i]) &&
-                ConstructionClearance.FitsAfterRecovery(f,plan,new HashSet<int>(ids),false));
+                (plan==null || ids!=null && ids.All(i=>serial.ContainsKey(i) && FactoryStock.Generation(f,i)==serial[i]) &&
+                LandingGround.FitsAfterRecovery(f,plan,new HashSet<int>(ids),false));
         }
 
         internal bool Powered(int[] ids,SurfacePower power,long work)
@@ -226,27 +226,43 @@ namespace DspLayoutPlanner
         }
         internal bool CheckRowPower(int[] ids,SurfacePower power,long work,long buffer,bool generator,out bool unstable)
         {
+            return RemovalPower(ids,power,work,buffer,generator,false,true,out unstable);
+        }
+        internal bool RemovalPower(int[] ids,SurfacePower power,long work,long buffer,bool generator,bool fuel,bool report,out bool unstable)
+        {
             unstable=false;
             int main=power.BlockGrid();
             bool changed=main<=0 || main!=Main || f.powerSystem.netPool[main]!=grid;
-            if(!changed && generator) return true;
+            bool wind=ids.Any(i=>i>0 && i<f.entityCursor && f.entityPool[i].protoId==2203);
+            // A future reactor cannot repay a turbine taken out now.
+            if(!changed && (generator || fuel) && !wind) return true;
+            if(generator && wind)
+            {
+                unstable=changed || SurfacePower.Firm(f,grid)-ids.Sum(i=>SurfacePower.FirmCapacity(f,f.entityPool[i].powerGenId))<grid.energyRequired;
+                return !unstable;
+            }
             bool retry=changed || grid.consumerRatio<.9999;
             if(retry && (main<=0 || !PlayerStock.Grown(f))) return false;
             long loss=ids.Sum(i=>SurfacePower.FirmCapacity(f,f.entityPool[i].powerGenId));
-            long reserve=work+loss+buffer;
+            long reserve=work+loss+(wind ? Math.Max(100000L,buffer) : buffer);
             if(power.BlockReserve(main)<reserve) return false;
             if(retry)
             {
                 unstable=true;
-                UnityEngine.Debug.Log("DSP Layout Planner site search: wind clearing unstable grid="+main+
+                if(report) UnityEngine.Debug.Log("DSP Layout Planner site search: wind clearing unstable grid="+main+
                     " changed="+changed+" ratio="+grid.consumerRatio+" marginMW="+power.BlockReserve(main)*.00006+
                     " needMW="+reserve*.00006);
                 return false;
             }
             long peak,low;
             if(!SurfacePower.StableWindow(grid,GameMain.gameTick,out peak,out low))
-            { peak=grid.energyRequired; low=grid.energyCapacity; }
-            unstable=Math.Min(SurfacePower.Firm(f,grid),low)<peak+reserve;
+            {
+                if(wind) { unstable=true; return false; }
+                peak=grid.energyRequired; low=grid.energyCapacity;
+            }
+            unstable=Math.Min(SurfacePower.Firm(f,grid),low)<peak+reserve+(wind ? peak/10 : 0);
+            if(report && wind && !unstable) UnityEngine.Debug.Log("DSP Layout Planner site search: wind recovery grid="+main+
+                " lossMW="+loss*.00006+" peakMW="+peak*.00006+" floorMW="+low*.00006+" reserveMW="+reserve*.00006);
             return !unstable;
         }
 
@@ -257,7 +273,7 @@ namespace DspLayoutPlanner
             if(actor.factory!=f || grid.id<=0 || ps.netPool[grid.id]!=grid)
             { log("defer grid id="+grid.id+" home="+(actor.factory==f)); return false; }
             var removing=new HashSet<int>(ids);
-            if(!MuzzleClearance.Layout(f,layout,removing) || !ConstructionClearance.FitsAfterRecovery(f,layout,removing,true))
+            if(!MuzzleClearance.Layout(f,layout,removing) || !LandingGround.FitsAfterRecovery(f,layout,removing,true))
             { log("defer clearance"); return false; }
             if(ids.Any(id=>FactoryStock.Generation(f,id)!=serial[id] || AutoBuilder.MotorReserved(f,id)))
             { log("defer ownership"); return false; }
@@ -530,14 +546,14 @@ namespace DspLayoutPlanner
                         var group=row.Concat(new[]{turbine}).ToArray();
                         if ((next-at).magnitude<=Math.Max(wind.powerConnectDistance,pole.powerConnectDistance) &&
                             SurfaceGround.FacilityFits(f.planet,wind,next,turbine.lrot) &&
-                            ConstructionClearance.Fits(f,group) && AutoBuilder.WorksitesReachable(map,group,worker.position,reach) &&
+                            SurfaceSupply.KeepsMiners(f,group) && LandingGround.Fits(f,group) && AutoBuilder.WorksitesReachable(map,group,worker.position,reach) &&
                             phase.CanBuild(group) && SurfacePower.JoinsOnly(f,group,target))
                             return new PowerOffer(PhaseADecisions.Step.Outskirt,group,worker.position,
                                 ()=>new AutoBuilder(group,worker.position,"외곽 풍력 송전 연결",stock,1));
                         var part=NaturalPower.Part(2201,next);
                         if (!SurfaceGround.FacilityFits(f.planet,pole,next,part.lrot)) break;
                         row.Add(part);
-                        if (!ConstructionClearance.Fits(f,row.ToArray())) break;
+                        if (!SurfaceSupply.ClearMiner(f,pole,next) || !LandingGround.Fits(f,row.ToArray())) break;
                         at=next;
                     }
                 }
@@ -571,7 +587,7 @@ namespace DspLayoutPlanner
                     grid.nodes.Any(n=>(pos-new Vector3(n.x,n.y,n.z)).sqrMagnitude<PowerSimulation.NodeSpacing*PowerSimulation.NodeSpacing) ||
                     !SurfaceGround.SupportsFacility(f.planet,d,pos,rot)) continue;
                 var parts=new[]{new BuildPreview {item=pole,desc=d,lpos=pos,lpos2=pos,lrot=rot,lrot2=rot,parameters=new int[0]}};
-                if(!ConstructionWorksite.CanBuild(worker.position,parts,reach) || !ConstructionClearance.Fits(f,parts)) continue;
+                if(!SurfaceSupply.KeepsMiners(f,parts) || !ConstructionWorksite.CanBuild(worker.position,parts,reach) || !LandingGround.Fits(f,parts)) continue;
                 var order=new AutoBuilder(parts,worker.position,"전력망 개선 · 풍력 철거에 앞서 우회 전력탑 연결",stock,0.1);
                 site.Bridged.Add(id);
                 site.Relay=0;
@@ -580,6 +596,55 @@ namespace DspLayoutPlanner
             return null;
         }
 
+        // No storage, exchange or other loads may depend on this little grid.
+        internal static bool EmptyIsland(PlanetFactory f,PowerNetwork grid,Dictionary<int,long> removing)
+        {
+            var ps=f.powerSystem;
+            if(grid==null || grid.nodes==null || grid.nodes.Count==0 || grid.nodes.Count>32 ||
+                grid.accumulators==null || grid.accumulators.Count!=0 || grid.exchangers==null || grid.exchangers.Count!=0 ||
+                grid.generators==null || grid.consumers==null || grid.consumers.Any(c=>removing==null ||
+                    c<=0 || c>=ps.consumerCursor || !removing.ContainsKey(ps.consumerPool[c].entityId))) return false;
+            int generators=0;
+            foreach(var n in grid.nodes)
+            {
+                if(n==null || n.id<=0 || n.id>=ps.nodeCursor) return false;
+                var node=ps.nodePool[n.id];
+                int id=node.entityId;
+                if(node.id!=n.id || node.networkId!=grid.id || FactoryStock.Generation(f,id)<=0 ||
+                    FactoryStock.MeteredPart(f,id) || LegacyCleanup.Retained(f,id)) return false;
+                var e=f.entityPool[id];
+                if(e.powerNodeId!=n.id || e.protoId!=2201 && e.protoId!=2203 && e.protoId!=2205) return false;
+                if(e.powerGenId<=0) continue;
+                var g=ps.genPool[e.powerGenId];
+                if(g.id!=e.powerGenId || g.entityId!=id || !grid.generators.Contains(g.id) ||
+                    !g.wind && !g.photovoltaic) return false;
+                generators++;
+            }
+            return generators==grid.generators.Count;
+        }
+
+        internal bool UnusedNode(PlanetFactory f,int id,Dictionary<int,long> removing)
+        {
+            var e=f.entityPool[id];
+            var ps=f.powerSystem;
+            int k=e.powerNodeId;
+            if(k<=0 || k>=ps.nodeCursor || ps.nodePool[k].id!=k || ps.nodePool[k].entityId!=id) return false;
+            int grid=ps.nodePool[k].networkId;
+            if(grid<=0 || grid>=ps.netCursor) return false;
+            var net=ps.netPool[grid];
+            if(net==null || net.id!=grid || net.nodes==null) return false;
+            if(EmptyIsland(f,net,removing) && net.nodes.All(n=>removing.ContainsKey(ps.nodePool[n.id].entityId))) return true;
+            if(e.protoId!=2201 && e.protoId!=2203) return false;
+            var node=net.nodes.FirstOrDefault(n=>n!=null && n.id==k);
+            if(node==null || node.conns==null || node.consumers==null ||
+                node.consumers.Any(c=>c<=0 || c>=ps.consumerCursor || !removing.ContainsKey(ps.consumerPool[c].entityId)) ||
+                node.conns.Any(n=>n==null || FactoryStock.Generation(f,ps.nodePool[n.id].entityId)<=0)) return false;
+            PowerNetwork check;
+            return (e.protoId==2201 || Surplus(f,id,GameMain.gameTick,out check,RemoteIndustry.Current.Campaign) && check==net) &&
+                (node.consumers.Count>0 ? node.conns.Count==1 : CoveredAfterRemoval(ps,net,k));
+        }
+
+        private bool fusionEnabled;
         private bool Surplus(PlanetFactory f,int id,long tick,out PowerNetwork grid,PhaseAState phase=null)
         {
             grid=null;
@@ -600,6 +665,7 @@ namespace DspLayoutPlanner
                 ps.genPool[e.powerGenId].entityId!=id) return false;
             long wind=SurfacePower.FirmCapacity(f,e.powerGenId);
             long firm=NaturalPower.SolarCapacity(f,grid,true),passive=0,renewable=firm;
+            long runningFusion=0;
             foreach(int g in grid.generators)
             {
                 if(g<=0 || g>=ps.genCursor) return false;
@@ -610,10 +676,15 @@ namespace DspLayoutPlanner
                 if(available<=0) continue;
                 if(gen.wind) passive+=available;
                 else if(gen.geothermal) renewable+=available;
+                else if(gen.currentStrength>0 && gen.fuelEnergy>0 && gen.entityId>0 && gen.entityId<f.entityCursor &&
+                    f.entityPool[gen.entityId].protoId==2211 && f.entityPool[gen.entityId].powerGenId==g)
+                    runningFusion+=available;
                 firm+=available;
             }
             if (phase!=null && phase.Local(f) &&
                 firm-wind<PhaseADecisions.GridQuote.Required(SurfacePower.Design(f,grid)+phase.ReservedDraw(network))) return false;
+            // Without the running fusion capacity even the measured peak would fail.
+            fusionEnabled=runningFusion>0 && firm-wind-runningFusion<peak;
             return CanRetire(f,grid,firm,passive,wind,tick,renewable);
         }
 
@@ -680,8 +751,10 @@ namespace DspLayoutPlanner
                 return;
             }
             site.Next=tick+1800;
+            bool fusion=fusionEnabled;
             if(LegacyCleanup.PendingNear(f,id,true) || !Recover(worker,f,id)) return;
             Forget(f,id);
+            CompanionNews.Tell(fusion ? "wind.fusion" : "wind.recover",Turbine,1);
             ConstructionRecovery.Invalidate(f,id);
             FactoryStock.Changed(f);
             industry.Workshops.RecoveryNotice("전력망 개선 완료 · 대체 발전량과 송전 연결 확인 · 풍력 1기 회수");
@@ -726,6 +799,123 @@ namespace DspLayoutPlanner
 
         // The visual lines are a subset. DSP removes edges from conns and reassigns the
         // consumers registered on the removed node to surviving nodes in the network.
+        // Record only small, private grids serving this one load. A turned
+        // miner often reuses the turbine, so decide after commissioning.
+        internal static Dictionary<int,long> PrivateSupply(PlanetFactory f,int pc)
+        {
+            var ps=f.powerSystem;
+            if(pc<=0 || pc>=ps.consumerCursor || ps.consumerPool[pc].id!=pc) return null;
+            int id=ps.consumerPool[pc].networkId;
+            if(id<=0 || id>=ps.netCursor) return null;
+            var grid=ps.netPool[id];
+            if(grid==null || grid.nodes==null || grid.nodes.Count>3 || grid.consumers==null ||
+                grid.consumers.Count!=1 || !grid.consumers.Contains(pc)) return null;
+            var parts=new Dictionary<int,long>();
+            foreach(var node in grid.nodes)
+            {
+                if(node==null || node.id<=0 || node.id>=ps.nodeCursor) return null;
+                int owner=ps.nodePool[node.id].entityId;
+                long paid=FactoryStock.Generation(f,owner);
+                if(paid<=0 || OutletGrid(f,owner)!=grid) return null;
+                parts[owner]=paid;
+            }
+            return parts;
+        }
+
+        internal static void CollectPrivate(Player actor,Dictionary<int,long> parts,Action<string> log)
+        {
+            if(parts==null) return;
+            var f=actor.factory;
+            foreach(var part in parts)
+            {
+                int id=part.Key;
+                var grid=OutletGrid(f,id);
+                if(grid==null || grid.consumers.Count!=0 || grid.nodes.Count>parts.Count ||
+                    grid.nodes.Any(n=>n==null || n.id<=0 || n.id>=f.powerSystem.nodeCursor ||
+                        !parts.ContainsKey(f.powerSystem.nodePool[n.id].entityId)) ||
+                    FactoryStock.Generation(f,id)!=part.Value || AutoBuilder.MotorReserved(f,id) ||
+                    grid.nodes.Count>1 && !CoveredAfterRemoval(f.powerSystem,grid,f.entityPool[id].powerNodeId)) continue;
+                if(LegacyCleanup.Refund(actor,id,part.Value,log) && RemoteIndustry.Current!=null)
+                    RemoteIndustry.Current.Wind.Forget(f,id);
+            }
+        }
+
+        internal static PowerNetwork OutletGrid(PlanetFactory f,int id)
+        {
+            if(f==null || id<=0 || !GroundNews.Live(f,id)) return null;
+            var ps=f.powerSystem;
+            var e=f.entityPool[id];
+            if(ps==null || ps.nodePool==null || ps.netPool==null || e.powerNodeId<=0 || e.powerNodeId>=ps.nodeCursor ||
+                e.protoId!=2201 && e.protoId!=Turbine) return null;
+            var node=ps.nodePool[e.powerNodeId];
+            int grid=node.networkId;
+            if(node.id!=e.powerNodeId || node.entityId!=id || grid<=0 || grid>=ps.netCursor) return null;
+            var net=ps.netPool[grid];
+            return net!=null && net.id==grid && net.nodes!=null && net.consumers!=null ? net : null;
+        }
+
+        internal static bool OutletRedundant(PlanetFactory f,int id,int replacement,PhaseAState phase)
+        {
+            var grid=OutletGrid(f,id);
+            if(grid==null || AutoBuilder.MotorReserved(f,id) || FactoryStock.ReservedCell(f,id)) return false;
+            var e=f.entityPool[id];
+            var ps=f.powerSystem;
+            if(grid.nodes.Count==1 && grid.consumers.Count==0) return true;
+            if(!CoveredAfterRemoval(ps,grid,e.powerNodeId)) return false;
+            if(e.protoId==2201 || grid.consumers.Count==0) return true;
+            if(replacement>0 && replacement!=id && OutletGrid(f,replacement)==grid &&
+                FactoryStock.Generation(f,replacement)>0 && f.entityPool[replacement].protoId==Turbine)
+            {
+                int g=f.entityPool[replacement].powerGenId;
+                return g>0 && g<ps.genCursor && ps.genPool[g].entityId==replacement &&
+                    ps.genPool[g].networkId==grid.id && ps.genPool[g].wind &&
+                    ps.genPool[g].capacityCurrentTick>=SurfacePower.FirmCapacity(f,e.powerGenId);
+            }
+            PowerNetwork spare;
+            return RemoteIndustry.Current!=null &&
+                RemoteIndustry.Current.Wind.Surplus(f,id,GameMain.gameTick,out spare,phase) && spare==grid;
+        }
+
+        // A substitute has to fit while the old node is still standing.
+        // Quote the spur as occupied too, even where the old node presently hides it.
+        internal static IEnumerable<BuildPreview> OutletSubstitute(PlanetFactory f,int id,SurfaceSupply.OutletRepair job)
+        {
+            var grid=OutletGrid(f,id);
+            if(grid==null) yield break;
+            var ps=f.powerSystem;
+            var e=f.entityPool[id];
+            var old=grid.nodes.FirstOrDefault(n=>n!=null && n.id==e.powerNodeId);
+            if(old==null || !GameMain.history.ItemUnlocked(e.protoId)) yield break;
+            bool covered=CoveredAfterRemoval(ps,grid,old.id);
+            var d=LDB.items.Select(e.protoId).prefabDesc;
+            float reach=AutomationActor.Current.mecha.buildArea-2;
+            var remove=new HashSet<int>(job.Remove.Keys);
+            int tried=0;
+            foreach(var pos in PlanetPowerSites.Covering(f.planet,e.pos,e.protoId==Turbine ? 15 : 8,job.Stand,reach))
+            {
+                if(++tried%8==0)
+                {
+                    yield return null;
+                    if(OutletGrid(f,id)!=grid || !job.Current(f) ||
+                        FactoryStock.Generation(f,id)!=job.Remove[id]) yield break;
+                }
+                float spacing=e.protoId==Turbine ? PowerSimulation.WindSpacing : PowerSimulation.NodeSpacing;
+                if((pos-e.pos).sqrMagnitude<spacing*spacing) continue;
+                var part=NaturalPower.Part(e.protoId,pos);
+                var one=new[]{part};
+                var point=pos+part.lrot*d.powerPoint;
+                if(!covered && !CanBridge(ps,old,point,d.powerConnectDistance,d.powerCoverRadius) ||
+                    !grid.nodes.Any(n=>n!=null && n.id>0 && n.id<ps.nodeCursor && (point-new Vector3(n.x,n.y,n.z)).sqrMagnitude<
+                        Math.Pow(Math.Max(d.powerConnectDistance,ps.nodePool[n.id].connectDistance),2)) ||
+                    !SurfaceSupply.KeepsMiners(f,one) || !ConstructionWorksite.CanBuild(job.Stand,one,reach) ||
+                    !SurfaceGround.FacilityFits(f.planet,d,pos,part.lrot) || !LandingGround.Fits(f,one) ||
+                    !LandingGround.FitsAfterRecovery(f,job.Clearance.Concat(one).ToArray(),remove,true) ||
+                    !SurfacePower.JoinsOnly(f,one,grid.id) || !Fits(f,one)) continue;
+                yield return part;
+                yield break;
+            }
+        }
+
         internal static bool CoveredAfterRemoval(PowerSystem ps,PowerNetwork grid,int id)
         {
             if(ps==null || grid==null || grid.id<=0 || grid.nodes==null || id<=0) return false;

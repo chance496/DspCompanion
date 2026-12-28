@@ -13,7 +13,9 @@ namespace DspLayoutPlanner
         {
             internal readonly Dictionary<int,Equipment> Owned = new Dictionary<int,Equipment>();
             internal long Serial;
+            internal readonly Dictionary<int,MallStock.Box> Lots=new Dictionary<int,MallStock.Box>();
             internal readonly HashSet<int> Removed=new HashSet<int>();
+            internal readonly HashSet<int> RemoteParts=new HashSet<int>();
             internal HashSet<int> Fresh;
             internal object FreshWorld;
             internal WeakReference Rows;
@@ -31,9 +33,13 @@ namespace DspLayoutPlanner
             internal Dictionary<Tuple<int, int>, double> ResearchRates;
             internal Dictionary<int, double> LauncherRates;
             internal MallStock.Box[] Boxes;
+            internal bool GraphiteDepot;
+            internal int GraphiteSpare;
             internal ILookup<int,MallStock.Box> Reserves;
             internal FreightNetwork Freight;
             internal HashSet<int> FuelBelts;
+            internal List<FactorySurvey.OilBank> Oil=new List<FactorySurvey.OilBank>();
+            internal bool TwoRed;
             internal SurfaceOutlet[] SurveyOutlets = new SurfaceOutlet[0];
             internal SurfaceOutlet[] ObservedOutlets = new SurfaceOutlet[0];
             internal long NextScan, NextSurvey;
@@ -59,7 +65,7 @@ namespace DspLayoutPlanner
             internal SlotData[] Sockets;
             internal int Recipe, Filter, From, To;
             internal bool MissingInput,MissingOutput;
-            internal bool MatrixProduction, RodPower, IgnitionOnly, ProcessFeed;
+            internal bool MatrixProduction, RodPower, IgnitionOnly, ProcessFeed, CollectorCell;
             internal long Generation;
             internal int[] Ports;
         }
@@ -68,6 +74,12 @@ namespace DspLayoutPlanner
         {
             RecordStanding(f,work,matrixProduction,false);
         }
+        internal static long PaidThrough(PlanetFactory f)
+        {
+            PlanetStock stock;
+            return f!=null && Known.TryGetValue(f,out stock) ? stock.Serial : 0;
+        }
+
         internal static int OwnedCount(PlanetFactory f)
         {
             PlanetStock stock;
@@ -107,6 +119,7 @@ namespace DspLayoutPlanner
                 }
                 stock.Removed.Remove(id);
                 stock.Owned[id]=record;
+                if(e.storageId>0) stock.Lots.Remove(id);
                 if(e.storageId>0 && f.entityCursor>12000) stock.Urgent="RecordStanding";
                 if(stock.Fresh!=null) stock.Fresh.Remove(id);
             }
@@ -123,12 +136,28 @@ namespace DspLayoutPlanner
                 if (Generation(f,id)>0) stock.Owned[id].ProcessFeed=true;
         }
 
+        internal static bool ReservedCell(PlanetFactory f,int id)
+        {
+            PlanetStock stock;
+            Equipment part;
+            return f!=null && Known.TryGetValue(f,out stock) && stock.Owned.TryGetValue(id,out part) &&
+                part.CollectorCell && Generation(f,id)==part.Generation;
+        }
+
+        internal static void HoldCell(PlanetFactory f,int id,long serial,bool hold)
+        {
+            PlanetStock stock;
+            Equipment part;
+            if(f!=null && Known.TryGetValue(f,out stock) && stock.Owned.TryGetValue(id,out part) &&
+                part.Generation==serial && part.Entity.powerAccId>0) part.CollectorCell=hold;
+        }
+
         internal static bool MeteredPart(PlanetFactory f,int id)
         {
             PlanetStock stock;
             Equipment part;
             return Known.TryGetValue(f,out stock) && stock.Owned.TryGetValue(id,out part) &&
-                (part.MatrixProduction || part.ProcessFeed) && Generation(f,id)==part.Generation;
+                (part.MatrixProduction || part.ProcessFeed || part.CollectorCell) && Generation(f,id)==part.Generation;
         }
 
         internal static bool MatrixPart(PlanetFactory f,int id)
@@ -262,12 +291,44 @@ namespace DspLayoutPlanner
             var d=a.prefabDesc;
             return d!=null && (d.isBelt || d.isAssembler || d.isInserter || d.veinMiner || d.oilMiner);
         }
-        private static bool SameEnd(PlanetStock stock,int expected,int target,int port,int connection,ref bool missing)
+        private static bool SameEnd(PlanetFactory f,PlanetStock stock,int expected,int target,int port,int connection,ref bool missing)
         {
             if(target==expected && port==connection) return true;
-            if(target!=0 || connection!=0 || expected<=0 || !missing && !stock.Removed.Contains(expected)) return false;
+            // A destroyed neighbour leaves a ruin, later a ghost, and the game ties the arm to it.
+            int ghost=connection<0 ? -connection&0xFFFFFF : 0;
+            if(target!=0 || connection!=0 && (ghost==0 || !GroundNews.Live(f,-ghost)) ||
+                !missing && (expected<=0 || !stock.Removed.Contains(expected))) return false;
             missing=true;
             return true;
+        }
+        // The links still stand here. The number of the lost part can go to another building at once.
+        private static void Loosen(PlanetFactory f,PlanetStock stock,int id)
+        {
+            for(int slot=0;slot<16;slot++)
+            {
+                bool sends; int other,socket; Equipment arm;
+                f.ReadObjectConn(id,slot,out sends,out other,out socket);
+                if(other<=0 || !stock.Owned.TryGetValue(other,out arm) || arm.Entity.inserterId<=0) continue;
+                if(arm.From==id) arm.MissingInput=true;
+                if(arm.To==id) arm.MissingOutput=true;
+            }
+        }
+        // The lost part stands again. The arms that waited at its ruin keep their receipts.
+        internal static void Rejoined(PlanetFactory f,int id)
+        {
+            PlanetStock stock;
+            if(f==null || id<=0 || !Known.TryGetValue(f,out stock) || f.entityConnPool==null || Generation(f,id)<=0) return;
+            for(int slot=0;slot<16;slot++)
+            {
+                bool sends; int other,socket; Equipment p;
+                f.ReadObjectConn(id,slot,out sends,out other,out socket);
+                if(other<=0 || !stock.Owned.TryGetValue(other,out p) || p.Entity.inserterId<=0 ||
+                    f.entityPool[other].inserterId!=p.Entity.inserterId) continue;
+                var arm=f.factorySystem.inserterPool[p.Entity.inserterId];
+                if(arm.entityId!=other || arm.filter!=p.Filter) continue;
+                if(arm.pickTarget==id && p.MissingInput) { p.From=id; p.Ports[1]=f.entityConnPool[other*16+1]; p.MissingInput=false; }
+                if(arm.insertTarget==id && p.MissingOutput) { p.To=id; p.Ports[0]=f.entityConnPool[other*16]; p.MissingOutput=false; }
+            }
         }
         internal static void RefreshArm(PlanetFactory f,int id)
         {
@@ -320,12 +381,14 @@ namespace DspLayoutPlanner
                     if(rows!=null && rows.RejoinedArm(id,arm.pickTarget,arm.insertTarget)) RefreshArm(f,id);
                 }
                 valid=arm.id==e.inserterId && arm.entityId==id && arm.filter==saved.Filter &&
-                    SameEnd(stock,saved.From,arm.pickTarget,saved.Ports[1],f.entityConnPool[16*id+1],ref saved.MissingInput) &&
-                    SameEnd(stock,saved.To,arm.insertTarget,saved.Ports[0],f.entityConnPool[16*id],ref saved.MissingOutput);
+                    SameEnd(f,stock,saved.From,arm.pickTarget,saved.Ports[1],f.entityConnPool[16*id+1],ref saved.MissingInput) &&
+                    SameEnd(f,stock,saved.To,arm.insertTarget,saved.Ports[0],f.entityConnPool[16*id],ref saved.MissingOutput);
             }
             if(valid && upgraded) saved.Entity=e;
             if (valid) return saved.Generation;
             stock.Owned.Remove(id);
+            // WithLots can be verifying this same id. Its stamp already
+            // prevents reuse until removal or the next signed replacement.
             return 0;
         }
         // Parts that a running job of the companion has paid for and set up.
@@ -347,9 +410,49 @@ namespace DspLayoutPlanner
         {
             if(f!=null && f.gameData!=null && id>0) Fresh(f).Add(id);
         }
+        // Direct remote placements have no job to repopulate Fresh on load.
+        internal static void RemoteReceipt(PlanetFactory f,int id)
+        {
+            NoteBuilt(f,id);
+            var stock=Known.GetOrCreateValue(f);
+            stock.RemoteParts.Add(id);
+            var e=f.entityPool[id];
+            if(e.powerNodeId<=0 || Generation(f,id)>0) return;
+            var item=LDB.items.Select(e.protoId);
+            if(item==null || item.prefabDesc==null) return;
+            var p=new BuildPreview {item=item,desc=item.prefabDesc,lpos=e.pos,lpos2=e.pos,lrot=e.rot,lrot2=e.rot};
+            var book=AutoBuilder.BlockPlan(f,new[]{p},p.lpos,"mine");
+            book.Owners=new[]{id}; book.Issued=new[]{true};
+            RecordOwned(f,book);
+        }
+        internal static void SaveRemoteParts(PlanetFactory f,BlockRecord claim)
+        {
+            PlanetStock stock;
+            if(f==null || !Known.TryGetValue(f,out stock) || stock.RemoteParts.Count==0) return;
+            var r=claim.Add("outpostParts",f.planet.id);
+            foreach(int id in stock.RemoteParts.ToArray())
+            try
+            {
+                if(id<=0 || id>=f.entityCursor || f.entityPool[id].id!=id || Foreign(f,id)) continue;
+                var part=r.Add(f.entityPool[id].powerNodeId>0 ? "power" : "paidPart",id);
+                part.Bytes=Proof(f,part.I);
+            }
+            catch(Exception ex) { BlockRecord.Drop("outpost part "+ex.Message); }
+        }
+        internal static void LoadRemoteParts(PlanetFactory f,BlockRecord r)
+        {
+            if(f==null || r==null || r.I.Length!=1 || r.I[0]!=f.planet.id) return;
+            foreach(var part in r.Children)
+            try
+            {
+                if(part.I.Length==1 && ValidProof(f,part)) RemoteReceipt(f,part.I[0]);
+            }
+            catch(Exception ex) { BlockRecord.Drop("outpost receipt "+ex.Message); }
+        }
         // Somebody else set this up.
         internal static bool Foreign(PlanetFactory f,int id)
         {
+            if(id<0 && id!=int.MinValue && CompanionConstruction.MendClaim(f,-id)) return false;
             return Generation(f,id)<=0 && (f==null || f.gameData==null || !Fresh(f).Contains(id));
         }
         // The owner changes what a machine makes. A recipe that somebody
@@ -363,25 +466,47 @@ namespace DspLayoutPlanner
         {
             PlanetStock stock;
             if(f==null || !Known.TryGetValue(f,out stock)) return;
-            foreach(int id in ids) if(id>0) stock.Owned.Remove(id);
+            foreach(int id in ids) if(id>0) { stock.Owned.Remove(id); stock.Lots.Remove(id);
+                if(stock.RemoteParts.Remove(id) && stock.Fresh!=null) stock.Fresh.Remove(id); }
             Changed(f);
         }
         internal static void ForgetOwned(PlanetFactory f,int id)
         {
+            AutoBuilder.LogisticsBench.CancelErrandAt(f,id);
             PlanetStock stock;
             if(id<=0 || f==null || !Known.TryGetValue(f,out stock)) return;
             stock.Removed.Add(id);
+            stock.RemoteParts.Remove(id);
             stock.Owned.Remove(id);
+            stock.Lots.Remove(id);
             if(stock.Fresh!=null) stock.Fresh.Remove(id);
             var b=stock.Rows==null ? null : stock.Rows.Target as PlanetaryFreight.BlockWorks;
             if(b!=null) b.PartGone(f,id);
         }
-        internal static void PlayerRemoval(PlanetFactory f,int id)
+        internal static void EnemyLoss(PlanetFactory f,int id)
         {
             PlanetStock stock;
-            if(id<=0 || !Known.TryGetValue(f,out stock) || stock.Rows==null) return;
-            var b=stock.Rows.Target as PlanetaryFreight.BlockWorks;
+            if(!Known.TryGetValue(f,out stock) || stock.RemoteParts.Contains(id)) return;
+            Loosen(f,stock,id);
+            var rows=stock.Rows==null ? null : stock.Rows.Target as PlanetaryFreight.BlockWorks;
+            if(rows!=null && rows.RowPart(f,id)) { rows.EnemyLoss(f,id); return; }
+            Equipment part;
+            MallStock.Box lot;
+            int use=stock.Owned.TryGetValue(id,out part) ? (part.MatrixProduction ? 1 : 0) |
+                (part.ProcessFeed ? 2 : 0) | (part.RodPower ? 4 : 0) | (part.IgnitionOnly ? 8 : 0) : 0;
+            FogMending.For(f.gameData).Lost(f,id,use,stock.Lots.TryGetValue(id,out lot) ? lot.Item : 0);
+        }
+        internal static void PlayerRemoval(PlanetFactory f,int id)
+        {
+            SurfaceSupply.MineRemoved(f,id);
+            PlanetStock stock;
+            if(id<=0 || f==null || !Known.TryGetValue(f,out stock)) return;
+            var b=stock.Rows==null ? null : stock.Rows.Target as PlanetaryFreight.BlockWorks;
             if(b!=null) b.PlayerRemoval(f,id);
+            // Finished station rows already have their own removal choices.
+            if(f.entityPool!=null && id<f.entityCursor && id<f.entityPool.Length && f.entityPool[id].beltId>0 &&
+                Generation(f,id)>0 && (b==null || !b.RowPart(f,id)))
+                LandingGround.ClearedBelt(f,f.entityPool[id].pos);
         }
         internal static void NearbyRemoval(PlanetFactory f,int id)
         {
@@ -389,6 +514,13 @@ namespace DspLayoutPlanner
             if(!Known.TryGetValue(f,out stock) || stock.Rows==null || !GroundNews.Live(f,id)) return;
             var b=stock.Rows.Target as PlanetaryFreight.BlockWorks;
             if(b!=null) b.NearbyRemoval(f,id>0 ? f.entityPool[id].pos : f.prebuildPool[-id].pos);
+        }
+        internal static void TowerGhost(PlanetFactory f,int ghost,int old)
+        {
+            PlanetStock stock;
+            if(f==null || old<=0 || !Known.TryGetValue(f,out stock) || stock.Rows==null) return;
+            var rows=stock.Rows.Target as PlanetaryFreight.BlockWorks;
+            if(rows!=null) rows.BindTowerGhost(old,ghost);
         }
         internal static void WatchRows(PlanetFactory f,PlanetaryFreight.BlockWorks rows)
         {
@@ -542,6 +674,7 @@ namespace DspLayoutPlanner
         }
         internal static void SavePaid(PlanetFactory f,BlockRecord record)
         {
+            SurfaceSupply.MineRecords(f,record,false);
             PlanetStock stock;
             if(f==null || record==null || !Known.TryGetValue(f,out stock)) return;
             // Separate small batches by use so a missing piece cannot authorize
@@ -565,6 +698,8 @@ namespace DspLayoutPlanner
                     try { r.Bytes=Proof(f,r.I); }
                     catch(Exception ex) { BlockRecord.Drop("batch "+ex.Message); }
                     int storage=f.entityPool[ids[first]].storageId;
+                    MallStock.Box lot;
+                    if(storage>0 && stock.Lots.TryGetValue(ids[first],out lot)) r.T=new long[]{group.Key,lot.Item};
                     MallStock.Receipts samples;
                     if(storage>0 && r.Bytes.Length==32 && f.factoryStorage!=null && f.factoryStorage.storagePool!=null &&
                         storage<f.factoryStorage.storagePool.Length && f.factoryStorage.storagePool[storage]!=null &&
@@ -576,13 +711,14 @@ namespace DspLayoutPlanner
         }
         internal static void MergePaid(PlanetFactory f,BlockRecord root,bool pending)
         {
+            SurfaceSupply.MineRecords(f,root,false);
             var fresh=new BlockRecord();
             SavePaid(f,fresh);
             var ids=new HashSet<int>(fresh.All("paid").SelectMany(r=>r.I));
             // Until Restore the only proof for some batches is the pending copy.
             // Give the latest proof priority when an id has been reused.
             root.Children.RemoveAll(c=>c.Key=="paid" && (!pending || c.I.All(ids.Contains)));
-            root.Children.InsertRange(0,fresh.Children);
+            root.Children.InsertRange(0,fresh.Children.Where(c=>c.Key!="sharedMiner"));
             var removed=new HashSet<int>(root.All("removedPart").SelectMany(c=>c.I).Where(id=>id>0));
             PlanetStock stock;
             if(pending && Known.TryGetValue(f,out stock))
@@ -601,6 +737,7 @@ namespace DspLayoutPlanner
         }
         internal static void LoadPaid(PlanetFactory f,BlockRecord record)
         {
+            SurfaceSupply.MineRecords(f,record,true);
             if(f==null || record==null) return;
             var stock=Known.GetValue(f,k=>new PlanetStock());
             foreach(var lost in record.All("removedPart"))
@@ -643,6 +780,8 @@ namespace DspLayoutPlanner
                         p.Ports=new[]{f.entityConnPool[id*16],f.entityConnPool[id*16+1]};
                     }
                     stock.Owned.Add(id,p);
+                    if(e.storageId>0 && r.I.Length==1 && r.T.Length>1 && r.T[1]>0 && r.T[1]<=int.MaxValue)
+                        RememberLot(f,id,(int)r.T[1]);
                 }
                 catch(Exception ex) { BlockRecord.Drop("paid part "+ex.Message); }
             }
@@ -651,7 +790,7 @@ namespace DspLayoutPlanner
         internal static void ResetOwned(PlanetFactory f)
         {
             PlanetStock stock;
-            if (f!=null && Known.TryGetValue(f,out stock)) stock.Owned.Clear();
+            if (f!=null && Known.TryGetValue(f,out stock)) { stock.Owned.Clear(); stock.Lots.Clear(); }
         }
 
         internal static BootstrapPolicy.KitDemand InstallationNeeds(PlanetFactory factory)
@@ -978,7 +1117,10 @@ namespace DspLayoutPlanner
             }
             var boxes = CompanionLocker.WithStock(factory,survey.Boxes);
             if (RemoteIndustry.Current!=null) boxes=RemoteIndustry.Current.BenchStock(factory,boxes);
+            boxes=WithLots(factory,stock,boxes);
             var refill=new Dictionary<int,double>();
+            bool graphite=false;
+            int graphiteSpare=0;
             int checkedBoxes=0;
             foreach (var box in boxes)
             {
@@ -1018,6 +1160,9 @@ namespace DspLayoutPlanner
                     box.Protected = Math.Min(box.Protected, receipts.PackedReserve(box.Item, tick, held, capacity,
                         release>0 ? release : item.StackSize, box.ReservedExport));
                 else receipts.PackedReserve(box.Item, tick, 0, 0, 0, 0);
+                if(graphiteSpare<600 && box.Item==1109 && PlayerStock.Allowed(factory,box.Entity,1109) &&
+                    !AutoBuilder.LogisticsBench.Reserved(factory,box.Entity) && box.FuelCount(factory)>0)
+                { graphite=true; graphiteSpare=Math.Max(graphiteSpare,box.FuelCount(factory)); }
                 if (receipts.Item != box.Item) { receipts.Reset(); receipts.Item = box.Item; receipts.LastWithdrawal=-1; }
                 if (!hasCapacity || box.Exports != 0 || held >= capacity ||
                     !survey.BoxRates.TryGetValue(box.Entity, out rate) || rate <= 0)
@@ -1045,6 +1190,19 @@ namespace DspLayoutPlanner
                     registered.SharedMine=outlet!=null && outlet.Item==registered.ItemId && outlet.SharedMine;
                 }
             }
+            foreach (var bank in survey.OilBanks)
+            {
+                var prior=stock.Oil.FirstOrDefault(b=>b.Tank==bank.Tank);
+                bank.Measure(prior,tick);
+                if (bank.Plants.Count>0 && (prior==null || prior.Plants.Count!=bank.Plants.Count ||
+                    tick/36000!=prior.Sample/36000))
+                    Debug.Log("DSP Layout Planner site search: oil live tick="+tick+" bank="+bank.Tank+" grid="+bank.Grid+
+                        " stock="+bank.Stock+" plants="+bank.Plants.Count+" running="+bank.Running+" tail="+bank.End.EntityId+
+                        " outputPerMin="+bank.Draw.ToString("0.0")+" loadEstimate="+(bank.Plants.Count*bank.Load*bank.Burn).ToString("0.0")+
+                        " rise="+bank.Rise.ToString("0.0")+" incoming="+bank.Incoming.ToString("0.0"));
+            }
+            stock.Oil=survey.OilBanks;
+            stock.TwoRed=survey.RedRows.Count>=2;
             stock.Fuel = survey.GeneratorFeeds;
             stock.FuelBelts = survey.FuelBelts;
             stock.BoxRates = survey.BoxRates;
@@ -1061,6 +1219,8 @@ namespace DspLayoutPlanner
             freight.Watch=null;
             stock.Freight=freight;
             stock.Boxes=boxes;
+            stock.GraphiteDepot=graphite;
+            stock.GraphiteSpare=graphiteSpare;
             stock.Reserves=null;
             stock.SurveyOutlets=outlets;
             stock.RefillRates=refill;
@@ -1122,6 +1282,40 @@ namespace DspLayoutPlanner
             return stock.Freight;
         }
 
+        internal static FactorySurvey.OilBank[] OilOrders(PlanetFactory f,int[] grids)
+        {
+            PlanetStock stock;
+            if (!AutomationActor.IsCompanion || !Known.TryGetValue(f,out stock) || !stock.TwoRed ||
+                !GameMain.history.ItemUnlocked(2204)) return new FactorySurvey.OilBank[0];
+            // A pair that adds less than a seventh of its full appetite is not worth its ground.
+            foreach (var b in stock.Oil)
+            {
+                int plants=stock.Oil.Where(x=>x.Grid==b.Grid).Sum(x=>x.Plants.Count);
+                b.Pairs=grids!=null || b.Gain(plants,1)>=b.Burn*.15 ? 2 : b.Gain(plants,0)>=b.Burn*.15 ? 1 : 0;
+            }
+            return stock.Oil.Where(b=>b.Due(grids!=null) && b.Pairs>0 && (grids==null || grids.Contains(b.Grid)) &&
+                !stock.Oil.Any(x=>x.Grid==b.Grid && x.Plants.Count>0 && !x.Ready && x.Stock>0 && x.Running) &&
+                PickupLoad(f,b.End.EntityId)==0 && Available(f,b.End)).OrderByDescending(b=>b.Blocked)
+                .ThenByDescending(b=>(double)b.Stock/b.Capacity).ToArray();
+        }
+
+        internal static bool OilServed(PlanetFactory f,int tail)
+        {
+            PlanetStock stock;
+            return Known.TryGetValue(f,out stock) && stock.Oil.Any(b=>b.End.EntityId==tail && b.Plants.Count>0);
+        }
+
+        internal static long OilPower(PlanetFactory f,PowerGeneratorComponent g)
+        {
+            var stock=Known.GetValue(f,key=>new PlanetStock());
+            Survey(f,stock,GameMain.gameTick);
+            var bank=stock.Oil.FirstOrDefault(b=>b.Grid==g.networkId && b.Plants.Contains(g.id));
+            if (bank==null || bank.Burn<=0) return -1;
+            double full=bank.Plants.Count*bank.Burn;
+            if (bank.Stock>=30*full) return g.genEnergyPerTick;
+            return (long)(g.genEnergyPerTick*Math.Min(1,bank.Incoming/full));
+        }
+
         internal static double FuelRate(PlanetFactory factory, int generator, int item)
         {
             var stock = Known.GetValue(factory, key => new PlanetStock());
@@ -1136,6 +1330,75 @@ namespace DspLayoutPlanner
             Survey(factory, stock, GameMain.gameTick);
             double rate;
             return stock.ResearchRates.TryGetValue(Tuple.Create(lab, item), out rate) ? rate : 0;
+        }
+
+        internal static bool HasGraphiteDepot(PlanetFactory f)
+        {
+            PlanetStock stock;
+            return f!=null && Known.TryGetValue(f,out stock) && stock.GraphiteDepot;
+        }
+
+        // What the best stocked chest can spare, counted up to 600.
+        internal static int SpareGraphite(PlanetFactory f)
+        {
+            PlanetStock stock;
+            return f!=null && Known.TryGetValue(f,out stock) ? stock.GraphiteSpare : 0;
+        }
+
+        // A compact conversion has no output belt. Publish the paid chest
+        // alongside ordinary depots, without inventing a recurring supply.
+        internal static void RememberLot(PlanetFactory f,int id,int item)
+        {
+            long stamp=Generation(f,id);
+            PlanetStock stock;
+            if(stamp<=0 || item<=0 || f.entityPool[id].storageId<=0 || !Known.TryGetValue(f,out stock)) return;
+            MallStock.Box existing;
+            if(stock.Lots.TryGetValue(id,out existing) && existing.Item==item && existing.Storage==f.entityPool[id].storageId) return;
+            var box=new MallStock.Box { Entity=id,Storage=f.entityPool[id].storageId,Item=item };
+            box.Locker=(world,s)=>world==f && s.grids!=null && world.entityConnPool!=null &&
+                world.factorySystem!=null && world.factorySystem.inserterPool!=null && Generation(world,id)==stamp &&
+                !RemoteIndustry.BenchMachine(world,id) && !MatrixBuffers.Reserved(world,id) && !box.FeedsAnotherLine(world);
+            stock.Lots[id]=box;
+        }
+
+        // Old paid records predate the output tag. Only a signed, filtered
+        // machine-to-chest link proves the compact workshop's product.
+        internal static void CheckCompact(PlanetFactory f,InserterComponent arm)
+        {
+            PlanetStock stock;
+            int id=arm.insertTarget,source=arm.pickTarget;
+            if(arm.filter<=0 || arm.bidirectional || !Known.TryGetValue(f,out stock) || stock.Lots.ContainsKey(id) ||
+                Generation(f,id)<=0 || Generation(f,source)<=0 || Generation(f,arm.entityId)<=0 ||
+                RemoteIndustry.BenchMachine(f,id) || MatrixBuffers.Reserved(f,id)) return;
+            var machine=stock.Owned[source];
+            if(machine.MatrixProduction || machine.ProcessFeed || machine.Recipe<=0) return;
+            var recipe=LDB.recipes.Select(machine.Recipe);
+            if(recipe!=null && recipe.Results.Length==1 && recipe.Results[0]==arm.filter)
+                RememberLot(f,id,arm.filter);
+        }
+
+        internal static bool FiniteOutput(PlanetFactory f,int id,int item)
+        {
+            PlanetStock stock;
+            MallStock.Box lot;
+            double rate;
+            return f!=null && Known.TryGetValue(f,out stock) && stock.Lots.TryGetValue(id,out lot) &&
+                lot.Item==item && (stock.BoxRates==null || !stock.BoxRates.TryGetValue(id,out rate) || rate<=0) &&
+                lot.Find(f)!=null;
+        }
+
+        private static MallStock.Box[] WithLots(PlanetFactory f,PlanetStock stock,MallStock.Box[] boxes)
+        {
+            if(stock.Lots.Count==0) return boxes;
+            var seen=new HashSet<int>(boxes.Select(b=>b.Entity));
+            List<MallStock.Box> result=null;
+            foreach(var lot in stock.Lots.Values)
+            {
+                if(seen.Contains(lot.Entity) || lot.Find(f)==null) continue;
+                if(result==null) result=new List<MallStock.Box>(boxes);
+                result.Add(lot);
+            }
+            return result==null ? boxes : result.ToArray();
         }
 
         internal static MallStock.Box[] Boxes(PlanetFactory factory)
@@ -1212,6 +1475,10 @@ namespace DspLayoutPlanner
             PlanetStock stock;
             MallStock.Receipts receipts;
             if (units<=0 || factory==null || store==null || !Known.TryGetValue(factory,out stock)) return;
+            if(RemoteProject.BuyingKit!=null && stock.Lots.ContainsKey(store.entityId) &&
+                LogDue(stock,"lot "+item,GameMain.gameTick,600))
+                Debug.Log("DSP Layout Planner site search: kit lot pickup tick="+GameMain.gameTick+
+                    " item="+item+" box="+store.entityId+" moved="+units+" left="+store.GetItemCount(item));
             // A new box can have its first sample and withdrawal in the same pending survey.
             if(stock.Pending!=null && stock.Pending.Samples.TryGetValue(store,out receipts)) receipts.Collected(item,units);
             if(!stock.Receipts.TryGetValue(store,out receipts) || receipts.Item!=item) return;
@@ -1307,6 +1574,12 @@ namespace DspLayoutPlanner
 
         internal static double PickupLoad(PlanetFactory factory, int source)
         {
+            return LoadBeside(factory,source,0);
+        }
+
+        // What couriers take from this outlet, except for those that serve one given chest.
+        internal static double LoadBeside(PlanetFactory factory, int source, int inlet)
+        {
             PlanetStock stock;
             if (!Known.TryGetValue(factory, out stock))
                 return 0;
@@ -1317,7 +1590,8 @@ namespace DspLayoutPlanner
             });
             if (stock.Relays.Count==0) return 0;
             int path=factory.cargoTraffic==null ? 0 : StudySurplus.PathId(factory,source);
-            return stock.Relays.Where(relay => relay.Upstream!=null && (relay.Upstream.EntityId==source ||
+            return stock.Relays.Where(relay => relay.Upstream!=null && (inlet<=0 || relay.EntityId!=inlet) &&
+                (relay.Upstream.EntityId==source ||
                 path>0 && StudySurplus.PathId(factory,relay.Upstream.EntityId)==path)).Sum(relay=>relay.PerMinute);
         }
 

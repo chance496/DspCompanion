@@ -9,7 +9,7 @@ using UnityEngine;
 
 namespace DspLayoutPlanner
 {
-    [BepInPlugin(Id, "DSP Companion", "1.2.9")]
+    [BepInPlugin(Id, "DSP Companion", "1.3.0")]
     [DefaultExecutionOrder(10000)]
     public sealed class CompanionPlugin : BaseUnityPlugin
     {
@@ -66,7 +66,7 @@ namespace DspLayoutPlanner
         private float nextVoice,contentHeight;
         private readonly GUIContent state=new GUIContent(),location=new GUIContent(),goal=new GUIContent(),
             missing=new GUIContent(),percent=new GUIContent(),nowText=new GUIContent(),bubble=new GUIContent(),
-            raw=new GUIContent(),notice=new GUIContent(),remote=new GUIContent();
+            raw=new GUIContent(),notice=new GUIContent();
         private readonly GUIContent[] conversation=Rows(6),together=Rows(4),feed=Rows(3);
         private readonly float[] feedAt=new float[3];
         private readonly bool[] radio=new bool[3];
@@ -91,8 +91,8 @@ namespace DspLayoutPlanner
         private float bubbleWidth,bubbleHeight,rawHeight,chatHeight,goalHeight,nowHeight,noticeHeight;
         private readonly float[] chatRows=new float[6],feedRows=new float[3];
         private readonly Color green=new Color(.19f,.80f,.33f);
-        private static readonly string[] Topics={"what","need","where","factory","power","progress","thanks","rest","go","joke","time","help","come","follow","work"};
-        private static readonly string[] TopicLabels={"뭐 해?","뭐 필요해?","어디야?","공장","전력","진도","고마워","좀 쉬어","다시 하자","재밌는 얘기 해 봐","얼마나 했지?","나는 뭐 하면 돼?","이리 와 줘","따라와 줘","하던 일 계속해"};
+        private static readonly string[] Topics={"what","need","where","factory","power","progress","thanks","rest","go","joke","time","help","come","follow","work","inspect"};
+        private static readonly string[] TopicLabels={"뭐 해?","뭐 필요해?","어디야?","공장","전력","진도","고마워","좀 쉬어","다시 하자","재밌는 얘기 해 봐","얼마나 했지?","나는 뭐 하면 돼?","이리 와 줘","따라와 줘","하던 일 계속해","공장 점검해 줘"};
         private static readonly string[] Levels={"끄기","조금","보통","많이"};
         private static readonly string[] Stages={"전력","파랑","빨강","노랑","보라","초록","발사","완공"};
         private static readonly string[] Compass={"북","북동","동","남동","남","남서","서","북서"};
@@ -116,6 +116,7 @@ namespace DspLayoutPlanner
         private void Awake()
         {
             instance = this;
+            PlayerStock.SlotLimit=OriginalLimit;
             BindTaking();
             voice.CanDo=CanDo;
             voice.Pending=action=>npc!=null && npc.Quoting(action);
@@ -148,6 +149,20 @@ namespace DspLayoutPlanner
             RouteOptions.PrunePlots=Config.Bind("PhaseC","PrunePlots",true,"Skip impossible plot containment comparisons.").Value;
             RouteOptions.Skyline=Config.Bind("PhaseC","Skyline",true,"Recognize rectangular clear patches.").Value;
             RouteOptions.Profile=Config.Bind("PhaseC","ProfileRoutes",false,"Report search and plot counters for sphere orders.").Value;
+            try { InstallHooks(); }
+            catch(Exception ex)
+            {
+                // A renamed target must not leave only the save or construction hooks active.
+                enabled=false;
+                ReleaseHooks();
+                Logger.LogError("DSP Companion disabled during patch installation. Check game compatibility. "+ex);
+                return;
+            }
+            Logger.LogInfo("DSP Companion ready. " + key.Value + " opens companion orders.");
+        }
+
+        private void InstallHooks()
+        {
             harmony = new Harmony(Id);
             CampaignSave.Install(harmony, CaptureSession, OnWorldLoaded);
             Companion.Install(harmony);
@@ -158,14 +173,23 @@ namespace DspLayoutPlanner
             harmony.PatchAll(typeof(TypingGuard));
             harmony.PatchAll(typeof(StationFeed.OutputHook));
             harmony.PatchAll(typeof(RemoteTerrain.RawPatch));
-            Logger.LogInfo("DSP Companion ready. " + key.Value + " opens companion orders.");
+        }
+
+        private void ReleaseHooks()
+        {
+            CompanionNews.Listening=false;
+            instance=null;
+            PlayerStock.SlotLimit=null;
+            CampaignSave.ReleaseHooks();
+            Companion.Cleanup(ConstructionRecovery.Uninstall);
+            if (harmony != null) Companion.Cleanup(harmony.UnpatchSelf);
+            harmony=null;
         }
 
         private void OnDestroy()
         {
-            ClearWorld();
-            ConstructionRecovery.Uninstall();
-            if (harmony != null) harmony.UnpatchSelf();
+            Companion.Cleanup(ClearWorld);
+            ReleaseHooks();
             if (skin != null) Destroy(skin);
             if (background != null) Destroy(background);
             if (inset!=null) Destroy(inset);
@@ -173,7 +197,6 @@ namespace DspLayoutPlanner
             if (highlight!=null) Destroy(highlight);
             if (tail!=null) Destroy(tail);
             if (font != null) Destroy(font);
-            instance = null;
         }
 
         private byte[] CaptureSession(GameData game)
@@ -186,6 +209,8 @@ namespace DspLayoutPlanner
         private void ClearWindow()
         {
             useGUILayout=false;
+            look=results=null; markedSite=null; markUntil=0; reviewing=false;
+            inspectionPaused=-1;
             voice.Reset();
             heldClick=handHover=false; hitCount=0; hitQuestion=null; trading.Clear(); quoteRows.Clear();
             taking=false; nameEdit=NameText;
@@ -196,14 +221,17 @@ namespace DspLayoutPlanner
 
         private void ClearWorld()
         {
+            // A load or teardown can precede construction of the voice window.
+            CompanionNews.Listening=false;
             EndFlight();
             flightFailed=false;
 
             // A save can also be read before there is a window.
+            if(editing) try { ReleaseKeys(); } catch(Exception ex) { Companion.HookFailure("release keys",ex); }
             if(voice!=null) ClearWindow();
             open=confirming=sideJob=showTrip=hasTrouble=hudActive=false;
+            panelFrame=-1; panelDrag=0;
             InputGuard.Release();
-            RemoteProject.ForgetView();
             monitor = null;
             var previous = npc;
             npc = null;
@@ -218,23 +246,43 @@ namespace DspLayoutPlanner
             choice = null;
             if(choices!=null) choices.Clear();
             filtered = new Choice[0];
-            if (previous != null) previous.Unload(false);
+            try { if (previous != null) Companion.Cleanup(()=>previous.Unload(false)); }
+            finally
+            {
+                Companion.Cleanup(AutoBuilder.ResetWorkshop);
+                Companion.Cleanup(StationSupply.ResetHubs);
+                Companion.Cleanup(RemoteGas.ResetGiant);
+                Companion.Cleanup(SearchBudget.ForgetGame);
+                Companion.Cleanup(SurfaceWalk.ForgetWalk);
+                Companion.Cleanup(LegacyCleanup.EndCampaign);
+                Companion.Cleanup(RemoteProject.ForgetView);
+                Companion.Cleanup(RemoteIndustry.ForgetIndustry);
+                Companion.Cleanup(Companion.ForgetBody);
+                Companion.Cleanup(CompanionOre.ForgetPending);
+                Companion.Cleanup(InterplanetaryFlight.ForgetFlight);
+            }
         }
 
         private void OnWorldLoaded(GameData game, byte[] record)
         {
             ClearWorld();
             Companion restored;
-            try { restored = Companion.Read(game, ref record); }
+            try
+            {
+                BlockRecord blocks;
+                restored = Companion.ReadPending(game,ref record,out blocks);
+                // LoadPaid and LoadCell attach to the factory even if the worker is discarded.
+                ConstructionRecovery.Loaded(game, restored == null ? null : record);
+                if(restored!=null) restored.ReadBlocks(blocks);
+            }
             catch (Exception)
             {
                 // CampaignSave reports the damaged file. The next companion of
                 // this world still needs the build and removal events.
+                Companion.Cleanup(ClearWorld);
                 ConstructionRecovery.Loaded(game, null);
                 throw;
             }
-            // A non-companion sidecar belongs to the separate player plugin.
-            ConstructionRecovery.Loaded(game, restored == null ? null : record);
             npc = restored;
             CompanionNews.Listening=npc!=null;
         }
@@ -250,7 +298,8 @@ namespace DspLayoutPlanner
             {
                 var plugin = instance;
                 var worker = plugin == null ? null : plugin.npc;
-                if (worker == null || __instance != GameMain.mainPlayer || GameMain.isPaused) return;
+                if (worker == null || worker.World!=GameMain.data || DSPGame.IsMenuDemo ||
+                    __instance != GameMain.mainPlayer || GameMain.isPaused) return;
                 try
                 {
                     if (!plugin.diagnostics.Value) plugin.monitor = null;
@@ -259,16 +308,17 @@ namespace DspLayoutPlanner
                     worker.Support.Enabled = plugin.support.Value;
                     CompanionOre.Enabled = plugin.oreTrips.Value;
                     worker.Tick(time);
+                    if(time%60==1 && worker.Body!=null) SurfacePower.PruneMeters(worker.Body.factory,GameMain.gameTick);
                     if (plugin.monitor != null) plugin.monitor.Sample(worker,time);
                     else worker.Support.Event = null;
                 }
                 catch (Exception error)
                 {
                     if (plugin.monitor != null) plugin.monitor.Record(time,worker,"error-"+error.GetType().Name,0);
-                    plugin.Logger.LogWarning(error);
+                    Companion.Cleanup(()=>plugin.Logger.LogWarning(error));
                     Companion.Cleanup(()=>worker.Fault(time, error is InvalidOperationException ? error.Message :
                         "동료 작업 중 오류가 발생했습니다. " + error.GetType().Name + " · BepInEx 로그를 확인하세요."));
-                    plugin.FaultNotice(worker,time,error is InvalidOperationException ? error.Message : "작업 중 오류가 발생했습니다.");
+                    Companion.Cleanup(()=>plugin.FaultNotice(worker,time,error is InvalidOperationException ? error.Message : "작업 중 오류가 발생했습니다."));
                 }
             }
         }
@@ -292,7 +342,7 @@ namespace DspLayoutPlanner
             private static void Prefix(GameData __instance)
             {
                 if (instance != null && (instance.npc == null || instance.npc.World == __instance))
-                    instance.ClearWorld();
+                    Companion.Cleanup(instance.ClearWorld);
             }
         }
 
@@ -328,6 +378,7 @@ namespace DspLayoutPlanner
                 if (npc != null && npc.Body != null && !npc.Offscreen && npc.Body.mechaArmorModel!=null) npc.Body.mechaArmorModel._Update();
             }
             catch(Exception ex) { FlightFailure(ex); EndFlight(); }
+            if((look!=null || results!=null) && (GameMain.isPaused || GameMain.isFullscreenPaused) && inspectionPaused<0) inspectionPaused=Time.unscaledTime;
             if (!GameMain.isRunning || GameMain.data==null || GameMain.instance==null || GameMain.instance.isMenuDemo) return;
             try
             {
@@ -364,6 +415,8 @@ namespace DspLayoutPlanner
                 voice.Setting=chatter.Value;
                 if(npc!=null && npc.World==GameMain.data && !CompanionVoice.Paused)
                 {
+                    try { InspectionStep(time); }
+                    catch(Exception ex) { DropInspection("invalid"); Debug.LogWarning(ex); }
                     voice.Respond(time);
                     if(!VFInput.inFullscreenGUI && InterfaceVisible()) Interact();
                     else { handHover=false; hitCount=0; }
@@ -380,6 +433,8 @@ namespace DspLayoutPlanner
                     nextVoice=time+.25f;
                     bool first=string.IsNullOrEmpty(voice.Description);
                     voice.Observe(npc,time);
+                    if(voice.Open!=null && !open && !hudActive) voice.RefreshButtons(time);
+                    PowerWarning(time);
                     if(voice.Showing && voice.Open.At!=feedAt[0]) nextActivity=0;
                     if(first && !string.IsNullOrEmpty(voice.Description))
                     {
@@ -392,7 +447,7 @@ namespace DspLayoutPlanner
                 if(npc!=null)
                 {
                     float alpha;
-                    hudActive=marker.Value!=Marker.Off || handHover || showActivity.Value && Trip==null && !npc.Offscreen && npc.Body!=null ||
+                    hudActive=time<markUntil || marker.Value!=Marker.Off || handHover || showActivity.Value && Trip==null && !npc.Offscreen && npc.Body!=null ||
                         showBubble.Value && voice.Current(time,out alpha)!=null ||
                         showRadio.Value && (time-feedAt[0]<8 || voice.Current(time,out alpha)!=null);
                 }
@@ -597,7 +652,8 @@ namespace DspLayoutPlanner
                 var arrival=arrivalFrom;
                 if(arrival!=null && (trip!=null || npc==null || !npc.Running && !npc.Finished || !GameMain.isRunning || GameMain.gameTick>=arrivalEnd))
                     arrival=arrivalFrom=null;
-                if(flightFailed || trip==null && arrival==null || npc==null || npc.Body==null || npc.Offscreen || !GameMain.isRunning ||
+                bool unseen=npc!=null && npc.FlightDue && trip==null;
+                if(flightFailed || trip==null && arrival==null && !unseen || npc==null || npc.Body==null || npc.Offscreen || !GameMain.isRunning ||
                     GameMain.localPlanet==null || npc.Body.planetData!=GameMain.localPlanet || GameMain.data!=npc.World)
                 { if(flightBody!=null || hiddenFlight || arrivalFrom!=null) EndFlight(); return; }
                 var b=npc.Body;
@@ -626,7 +682,7 @@ namespace DspLayoutPlanner
                     }
                 }
                 // Only ease the visible child down once the whole leg has been paid.
-                float f=arrival==null ? trip.Elevation : Mathf.Clamp01((arrivalEnd-GameMain.gameTick)/210f);
+                float f=unseen ? 1 : arrival==null ? trip.Elevation : Mathf.Clamp01((arrivalEnd-GameMain.gameTick)/210f);
                 HideFlight(f>=1);
                 UpdateThrusters(b,!hiddenFlight);
                 if(hiddenFlight) return;
@@ -672,9 +728,9 @@ namespace DspLayoutPlanner
                 }
             }
             catch(Exception ex) { FlightFailure(ex); EndFlight(); }
-            if (npc == null || !npc.Running || npc.Body == null || npc.Following || npc.Escort!=null || npc.RetryAt>GameMain.gameTick || !(npc.SphereOrder || oreTrips.Value) ||
+            if (npc == null || !npc.Running || npc.Body == null || npc.Visiting || npc.Following || npc.Escort!=null || npc.RetryAt>GameMain.gameTick || !(npc.SphereOrder || oreTrips.Value) ||
                 !GameMain.isRunning || GameMain.isPaused || GameMain.data != npc.World) return;
-            try { CompanionOre.Receive(npc.Body); }
+            try { CompanionOre.SettleOre(npc.Body,true); }
             catch (Exception error)
             {
                 Logger.LogWarning(error);
@@ -744,7 +800,7 @@ namespace DspLayoutPlanner
             bool remote=npc!=null && planet!=null && npc.Planet!=planet.id;
             // Called to another planet, the companion lands where the person stands.
             if (npc==null || planet==null || !planet.factoryLoaded || planet.factory==null || planet.type==EPlanetType.Gas ||
-                npc.Following && npc.Running || (remote ? goal==CompanionGoal.Automatic || human==null || human.sailing ||
+                npc.Following || (remote ? goal==CompanionGoal.Automatic || human==null || human.sailing ||
                     human.planetData!=planet || !human.isAlive : npc.Body==null || npc.Body.planetData!=planet))
                 throw new InvalidOperationException("동료 합류 후 목표를 설정할 수 있습니다.");
             int target = choice == null ? 0 : choice.Id, count = 0;
@@ -767,9 +823,10 @@ namespace DspLayoutPlanner
                 throw new InvalidOperationException("이미 연구를 완료했습니다. 목록을 새로 고치세요.");
             if(goal==CompanionGoal.Automatic && (planet.type==EPlanetType.Gas || !planet.loaded))
                 throw new InvalidOperationException("건설 가능한 행성에 착륙한 후 다시 시도하세요.");
-            if(goal==CompanionGoal.Automatic && npc.SphereOrder && npc.Running && !confirming)
+            if(goal==CompanionGoal.Automatic && (npc.SphereOrder || npc.Visiting) && npc.Running && !confirming)
             { confirming=true; pageScroll=Vector2.zero; return; }
             confirming=false;
+            bool request=npc.CanWish(goal,order!=null && order.Kind==ProductionOrderKind.Chain && !remote);
             try { npc.Assign(goal, target, count, order); }
             catch(Exception error)
             {
@@ -781,6 +838,7 @@ namespace DspLayoutPlanner
             if(remote) npc.Unload(true);
             // The rest is for the window.
             if(voice==null) return;
+            if(request && (npc.RequestWait!=null || npc.RequestLabel==null)) { Navigate(0); return; }
             var research=goal==CompanionGoal.Research && LDB.techs!=null ? LDB.techs.Select(target) : null;
             voice.Say("order."+CompanionVoice.Goals[tab],order!=null ? order.Product :
                 goal==CompanionGoal.Supply ? target : 0,count,research==null ? null : research.name);
@@ -819,9 +877,244 @@ namespace DspLayoutPlanner
             nextActivity=0;
         }
 
+        private FactoryInspection look,results;
+        private int spoken;
+        private float lookLimit,reportAt,reviewAt,expireAt,markUntil,dialogAt;
+        private float inspectionPaused=-1;
+        private bool reviewing;
+        private Vector3 marked;
+        private PlanetFactory markedSite;
+        private readonly GUIContent inspectionPin=new GUIContent();
+        private readonly GUIContent[] findings=Rows(3);
+        private static PlanetFactory InspectionSite()
+        {
+            var planet=GameMain.localPlanet;
+            var p=GameMain.mainPlayer;
+            return planet!=null && planet.loaded && planet.factoryLoaded && p!=null && p.isAlive && !p.sailing &&
+                p.planetData==planet && planet.factory!=null && planet.factory.entityPool!=null &&
+                planet.factory.factorySystem!=null && planet.factory.powerSystem!=null ? planet.factory : null;
+        }
+        internal static bool InspectionIdle(PlanetFactory site)
+        {
+            var p=instance;
+            return p!=null && p.look==null && (p.results==null || p.results.Site!=site || Time.unscaledTime>=p.expireAt) &&
+                !p.open && Time.unscaledTime-p.dialogAt>30 &&
+                InspectionSite()==site && InterfaceVisible();
+        }
+        private bool InspectFactory(bool asked)
+        {
+            var site=InspectionSite();
+            if(site==null) return false;
+            if(look!=null && look.Site!=site || results!=null && results.Site!=site) DropInspection("planet");
+            bool busy=look!=null;
+            if(!busy)
+            {
+                if(voice.Open!=null && (voice.Open.Finding!=null || voice.Open.Cue=="inspect.hint")) voice.Open=null;
+                look=new FactoryInspection(site) { HydrogenWait=()=>npc!=null && npc.InspectionHydrogen(site) };
+                lookLimit=Time.unscaledTime+300; reportAt=Time.unscaledTime+4; spoken=0;
+            }
+            string key=!busy ? "inspect.start" : look==results ? "inspect.reporting" : "inspect.busy";
+            voice.Inspection(key,new CompanionLines.Values { N=look.Progress },null,"",asked);
+            Debug.Log("DSP Layout Planner site search: "+key+" planet="+site.planetId+" percent="+look.Progress);
+            nextActivity=0;
+            return true;
+        }
+        private void DropInspection(string reason)
+        {
+            if(look!=null || results!=null) Debug.Log("DSP Layout Planner site search: inspect drop reason="+reason);
+            bool interrupted=look!=null && look!=results;
+            if(npc!=null) npc.ClearInspectionQuotes();
+            look=results=null; markedSite=null; markUntil=0; reviewing=false; nextActivity=0;
+            inspectionPaused=-1;
+            if(voice.Open!=null && (voice.Open.Finding!=null || voice.Open.Cue=="inspect.hint")) voice.Open=null;
+            if(interrupted) voice.Inspection("inspect.drop",new CompanionLines.Values(),null,"",false);
+        }
+        private static string InspectionPlace(Vector3 at)
+        {
+            var p=GameMain.mainPlayer;
+            if(p==null || p.planetData==null) return "";
+            return Bearing(p.position,at)+" "+Mathf.RoundToInt(SurfaceGround.ArcLength(p.planetData,p.position,at))+"m";
+        }
+        private static string InspectionReason(FactoryInspection.Sample s)
+        {
+            string item=CompanionActivity.ItemName(s.Item);
+            switch(s.Cause)
+            {
+                case "grid": return "전력망 미연결";
+                case "power": return "전력 공급 10% 미만";
+                case "waiting": return item+" 입고 대기";
+                case "energy": return item+" 대기 · 충전량 없음";
+                case "uncharged": return "전력망 미연결 · 드론 출발 전력 없음";
+                case "drones": return item+" 대기 · 드론 없음";
+                case "ships": return item+" 대기 · 운반선 없음";
+                case "full": return item+" 적재 한도 도달";
+                case "fuel": return "연료 소진 · 전력 부족";
+                case "vein": return "채굴 가능한 광맥 없음";
+                case "recipe": return "생산법 미지정";
+                default: return item+" 부족";
+            }
+        }
+        private void SpeakFinding(FactoryInspection.Row row,bool gone)
+        {
+            var s=row.First;
+            string key=gone ? row.Members.Count==1 ? "gone.one" : "gone" :
+                s.Missing && row.Behind>0 ? "chain" : s.Cause=="grid" ? "power" :
+                s.Cause=="drones" || s.Cause=="ships" || s.Cause=="energy" || s.Cause=="waiting" ? "tower" : s.Cause;
+            string at=InspectionPlace(s.At);
+            var words=new CompanionLines.Values { N=gone ? row.Members.Count : row.Remaining,M=row.Behind,Planet=at,
+                What=CompanionActivity.ItemName(s.Proto),Item=CompanionActivity.ItemName(s.Item) };
+            string hydrogen="";
+            if(key=="hydrogen")
+            {
+                words.Tech=row.Rate;
+                var grid=row.Site.powerSystem.netPool[s.Grid];
+                hydrogen=" grid="+s.Grid+" capacityAfter="+(grid.energyCapacity-row.Capacity)+
+                    " load="+(grid.energyRequired+grid.energyExport+grid.energyCharge)+
+                    " hydrogenPM="+row.Burn.ToString("F2",CultureInfo.InvariantCulture);
+            }
+            if(key=="power" || key=="tower") words.Tech=CompanionLines.InspectionNote(s.Cause,0);
+            string tail=!gone && key!="chain" && row.Behind>0 ? " "+CompanionLines.InspectionNote("behind",row.Behind) : "";
+            if(!voice.Inspection("inspect."+key,words,gone ? null : row,tail,false)) return;
+            if(!gone) row.Reported=true;
+            nextActivity=0;
+            if(gone) Debug.Log("DSP Layout Planner site search: inspect gone at="+at);
+            else Debug.Log("DSP Layout Planner site search: inspect finding cause="+s.Cause+" item="+s.Item+
+                " machine="+s.Proto+" count="+row.Remaining+" behind="+row.Behind+" at="+at+
+                hydrogen+
+                " answers="+string.Join(",",voice.Open.Buttons.Select(b=>b.Action).ToArray()));
+        }
+        private void InspectionStep(float time)
+        {
+            var ui=UIRoot.instance==null ? null : UIRoot.instance.uiGame;
+            if(open || VFInput.inputing || VFInput.onGUI || VFInput.inFullscreenGUI || ui==null || ui.isCursorNeeded)
+                dialogAt=time;
+            if(markedSite!=null && (time>=markUntil || markedSite!=InspectionSite())) { markedSite=null; markUntil=0; }
+            if(look==null && results==null) return;
+            if(GameMain.isPaused || GameMain.isFullscreenPaused) return;
+            if(inspectionPaused>=0)
+            {
+                float duration=time-inspectionPaused;
+                if(look!=null && results!=look) lookLimit+=duration;
+                reportAt+=duration; reviewAt+=duration; expireAt+=duration;
+                inspectionPaused=-1;
+                Debug.Log("DSP Layout Planner site search: inspect resume seconds="+duration);
+            }
+            var site=InspectionSite();
+            if(look!=null && look.Site!=site || results!=null && results.Site!=site) { DropInspection("planet"); return; }
+            if(look!=null)
+            {
+                if(results!=look)
+                {
+                    if(time>=lookLimit) { DropInspection("timeout"); return; }
+                    int before=look.Slices;
+                    if(look.Advance())
+                    {
+                        npc.ClearInspectionQuotes();
+                        results=look; reviewing=false; expireAt=time+1200; reviewAt=time+10; nextActivity=0;
+                    }
+                    else if(before!=look.Slices) return;
+                }
+                if(results==look && (time>=expireAt || !reviewing && (time<reviewAt || results.Rows.Count==0) &&
+                    time>=reportAt && voice.InspectionReady)) ReportInspection(time);
+            }
+            if(results==null) return;
+            if(time>=expireAt && results!=look)
+            {
+                if(voice.Open!=null && voice.Open.Finding!=null) voice.Open=null;
+                npc.ClearInspectionQuotes();
+                results=null; nextActivity=0; return;
+            }
+            if(results.Recovered.Count>0 && look==null && voice.InspectionReady)
+            {
+                var recovered=results.Recovered.Dequeue();
+                if(voice.Setting!=CompanionVoice.Amount.Off) SpeakFinding(recovered,true);
+            }
+            if(results.Rows.Count==0 || time<reviewAt) return;
+            if(!reviewing) { results.Recheck(); reviewing=true; }
+            if(!results.Advance()) return;
+            reviewing=false; reviewAt=time+10;
+            if(voice.Open!=null && voice.Open.Finding!=null && (voice.Open.Finding.Retire ||
+                voice.Open.Finding.Question!=voice.Open)) voice.Open=null;
+            nextActivity=0;
+        }
+        private void ReportInspection(float time)
+        {
+            // At the end of the results window, count any unsaid rows in the summary.
+            if(time>=expireAt) look.OtherGroups+=look.Rows.Count(r=>!r.Reported && !r.Retire);
+            var row=time>=expireAt ? null : look.Rows.Find(r=>!r.Reported);
+            if(row!=null)
+            {
+                if(!row.Current() || row.First.Cause=="hydrogen" && (!row.SparePower() || !look.HydrogenWait()))
+                { reportAt=reviewAt; return; }
+                SpeakFinding(row,false);
+                if(!row.Reported) { reportAt=time+1; return; }
+                spoken++;
+                reportAt=time+10;
+                return;
+            }
+            string tail=look.Rest>0 ? " "+CompanionLines.InspectionNote("rest",look.Rest) : "";
+            int grid=look.SlowGrid;
+            var ps=look.Site.powerSystem;
+            if(grid>0 && ps.netPool!=null && grid<ps.netCursor && grid<ps.netPool.Length &&
+                ps.netPool[grid]!=null && ps.netPool[grid].id==grid)
+            {
+                double ratio=ps.netPool[grid].consumerRatio;
+                if(ratio>=.1 && ratio<.9) tail+=" "+CompanionLines.InspectionNote("slow",(int)(100*ratio));
+            }
+            if(look.Own>0) tail+=" "+CompanionLines.InspectionNote("own",look.Own);
+            string cue=look.OtherGroups>0 ? (spoken>0 ? "inspect.more" : "inspect.unspoken") : spoken>0 ? "inspect.done" :
+                tail.Length>0 ? "inspect.summary" : "inspect.none";
+            voice.Inspection(cue,new CompanionLines.Values { N=look.OtherGroups },null,tail,false);
+            Debug.Log("DSP Layout Planner site search: inspect done machines="+look.Machines+" still="+look.Still+
+                " slices="+look.Slices+" ms="+look.Milliseconds.ToString("F2",CultureInfo.InvariantCulture)+
+                " own="+look.Own+" rest="+look.Rest+" other="+look.OtherGroups+" cue="+cue);
+            look=null; expireAt=time+1200; nextActivity=0;
+        }
+        private bool ShowInspection(FactoryInspection.Row row)
+        {
+            if(results==null || results.Site!=InspectionSite() || !results.Rows.Contains(row) || row.Retire) return false;
+            markedSite=results.Site; marked=row.First.At; markUntil=Time.unscaledTime+60; nextActivity=0;
+            Debug.Log("DSP Layout Planner site search: inspect show at="+marked);
+            return true;
+        }
+        private float InspectionHeight
+        {
+            get { return results==null || results.Rows.Count==0 ? 0 : 44+results.Rows.Count*82; }
+        }
+        private void DrawInspection(float y)
+        {
+            if(InspectionHeight==0) return;
+            Card(y,InspectionHeight,"점검 결과");
+            for(int i=0;i<results.Rows.Count;i++)
+            {
+                var row=results.Rows[i];
+                GUI.Label(new Rect(13,y+29+i*82,278,81),findings[i],detail);
+                if(Button(295,y+31+i*82,82,"위치 표시")) pending=()=>ShowInspection(row);
+                var q=row.Question;
+                if(q!=null && row.Offer && Button(295,y+65+i*82,82,
+                    row.Favour=="link" ? "전기 연결" : row.Favour=="fuel" ? "연료 보충" : "드론 보충"))
+                    pending=()=>{
+                        if(!Execute(row.Favour,q)) message=npc.AwayNote(false) ?? "지원 대상 또는 자재 변경";
+                        else if(voice.Open==q) voice.Open=null;
+                    };
+            }
+        }
+
         private void Talk(string topic)
         {
             if(npc==null) return;
+            if(topic=="inspect") { InspectFactory(true); return; }
+            npc.ActivityAlong();
+            if((topic=="come" || topic=="follow" || topic=="along") && npc.Across)
+            {
+                npc.AskAlong();
+                return;
+            }
+            if((topic=="work" || topic=="home" || topic=="go") && npc.AlongPending)
+            {
+                npc.WorkAlong(topic);
+                return;
+            }
             if(topic=="come" || topic=="follow" || topic=="work")
             {
                 string reason=topic=="work" ? null : CannotCome();
@@ -846,7 +1139,7 @@ namespace DspLayoutPlanner
         private void ToggleWork()
         {
             if(npc==null) return;
-            if(npc.Escort!=null) { Talk("work"); return; }
+            if(npc.Escort!=null) { Talk(npc.Visiting ? "home" : "work"); return; }
             if(npc.Finished) return;
             bool resume=hasTrouble || !npc.Running;
             npc.SetRunning(resume,resume ? "작업을 재개합니다." : "작업을 일시 정지했습니다.");
@@ -858,19 +1151,25 @@ namespace DspLayoutPlanner
         private bool InReach(Player p)
         {
             var b=npc==null ? null : npc.Body;
-            return npc!=null && Trip==null && !npc.Following && p!=null && b!=null && !npc.Offscreen && p.isAlive && b.isAlive && p.package!=null && b.package!=null &&
+            return npc!=null && !npc.OnExpedition && npc.Expedition==null && !npc.Following && p!=null && b!=null && !npc.Offscreen && p.isAlive && b.isAlive && p.package!=null && b.package!=null &&
                 p.package!=b.package && p.planetData!=null && p.planetData==b.planetData && !p.sailing && !b.sailing && (p.position-b.position).sqrMagnitude<=900;
         }
 
+        internal static int OriginalLimit(PlanetFactory site,StationComponent h,StationStore s)
+        {
+            var worker=instance==null ? null : instance.npc;
+            return worker==null || site==null || site.planet==null || worker.World!=site.gameData || s.localLogic!=ELogisticStorage.Demand ?
+                s.max : worker.OriginalLimit(site,h,s);
+        }
         private bool SamePlanet()
         {
             var p=GameMain.mainPlayer;
             return npc!=null && p!=null && p.isAlive && p.planetData!=null && p.planetData==GameMain.localPlanet &&
-                !npc.Offscreen && Trip==null && npc.Body!=null && npc.Body.isAlive && npc.Body.planetData==p.planetData;
+                !npc.Offscreen && !npc.OnExpedition && npc.Expedition==null && npc.Body!=null && npc.Body.isAlive && npc.Body.planetData==p.planetData;
         }
         private string CannotCome()
         {
-            return arrivalFrom!=null || approachFrom!=null ? "지금 착륙 중이야" : npc.CannotCome();
+            return npc.Expedition==null && (arrivalFrom!=null || approachFrom!=null) ? "지금 착륙 중이야" : npc.CannotCome();
         }
         private void OpenPage(int target)
         {
@@ -884,11 +1183,78 @@ namespace DspLayoutPlanner
         }
         private bool CanResume()
         {
-            return npc!=null && (npc.BuildStatus!=null || npc.Escort!=null || !npc.Running && !npc.Finished);
+            return npc!=null && (npc.AlongPending || npc.BuildStatus!=null || npc.Escort!=null || !npc.Running && !npc.Finished);
         }
+        // Some variants of the same warning have no replies. Reuse the cue's
+        // own replies on those texts only, after normal dialogue cooldowns.
+        private void PowerWarning(float time)
+        {
+            if(voice.Log.Count==0) return;
+            var line=voice.Log[voice.Log.Count-1];
+            if(line.Human || line.At!=time || line.Text==null) return;
+            // Safety can queue a percentage several seconds before it is spoken.
+            // Match the spoken number, then let CanDo recheck the live grid.
+            int end=line.Text.IndexOf('%'),start=end;
+            while(start>0 && char.IsDigit(line.Text[start-1])) start--;
+            int percent=0;
+            if(start>=0 && !int.TryParse(line.Text.Substring(start,end-start),out percent)) return;
+            var values=new CompanionLines.Values { N=percent };
+            string cue="power.low";
+            var lines=CompanionLines.Find(ref cue);
+            if(lines==null || !lines.Any(raw=>CompanionLines.Format(raw,values)==line.Text))
+            {
+                cue="power.out";
+                lines=CompanionLines.Find(ref cue);
+                if(lines==null || !lines.Any(raw=>CompanionLines.Format(raw,values)==line.Text)) return;
+            }
+            var planet=GameMain.localPlanet;
+            var f=planet==null ? null : planet.factory;
+            var ps=f==null ? null : f.powerSystem;
+            if(ps==null || ps.netPool==null) return;
+            PowerNetwork grid=null;
+            for(int i=1;i<ps.netCursor && i<ps.netPool.Length;i++)
+            {
+                var g=ps.netPool[i];
+                if(g!=null && g.id==i && g.consumers!=null && (grid==null || g.consumers.Count>grid.consumers.Count)) grid=g;
+            }
+            if(grid==null || grid.consumerRatio>=.97) return;
+            if(!voice.Showing && !voice.Deferred("later/power",time))
+            {
+                var q=new CompanionVoice.Question { Text=line.Text,At=time,Cue=cue,Subject="later/power",
+                    Grid=grid.id,Factory=f,Asked=GameMain.gameTick };
+                if(CanDo("power",q))
+                {
+                    var replies=lines.Select(CompanionLines.Answers).FirstOrDefault(r=>r!=null && r.Any(a=>a.Action=="power"));
+                    if(replies!=null)
+                    {
+                        q.Options.AddRange(replies);
+                        voice.Open=q;
+                        voice.RefreshButtons(time);
+                    }
+                }
+            }
+            Debug.Log("DSP Layout Planner site search: help warning cue="+cue+" grid="+grid.id+
+                " powerButton="+(voice.Showing && voice.Open.Buttons.Any(a=>a.Action=="power")));
+        }
+
         private bool CanDo(string action,CompanionVoice.Question q)
         {
             if(npc==null || npc.World!=GameMain.data) return false;
+            if(action=="inspect") return InspectionSite()!=null && (q==null || q.Cue!="inspect.hint" || q.Factory==InspectionSite());
+            if(q!=null && q.Finding!=null)
+            {
+                if(results==null || q.Factory!=InspectionSite() || !results.Rows.Contains(q.Finding) ||
+                    q.Finding.Question!=q || q.Finding.Retire) return false;
+                if(action=="show") return true;
+                // During the initial wording check this row is just opening its question.
+                if(action=="link" && q.Finding.Reported && voice.Open!=q && !(open && page==0)) return false;
+                if(action!=q.Finding.Favour || !SamePlanet() || q.ValidTarget==null || q.Requote ||
+                    !q.Finding.Target(q.Factory,q.Finding.First.Id) ||
+                    npc.Body.package==null || npc.Body.package.grids==null || q.Factory.factoryStorage==null ||
+                    q.Factory.factoryStorage.storagePool==null) return false;
+            }
+            else if(action=="show") return false;
+            if(q!=null && q.Cue=="hint.drain") return q.Drain!=null && (action=="share" || action=="keep");
             var human=GameMain.mainPlayer;
             switch(action)
             {
@@ -896,7 +1262,9 @@ namespace DspLayoutPlanner
                 case "give": return SamePlanet() && npc.Waiting && q.Item>0 && q.Item==npc.WaitingItem &&
                     voice.Remaining(npc)>0 && human.package!=null && human.package.GetItemCount(q.Item)>0 &&
                     (InReach(human) || CannotCome()==null) && Companion.Room(npc.Body.package,q.Item,1,true)>0;
-                case "come": case "follow": return CannotCome()==null;
+                case "along": return npc.Across && !npc.AlongPending && !npc.OtherStar();
+                case "home": return npc.Visiting && !npc.GoingHome;
+                case "come": case "follow": return npc.Across ? !npc.AlongPending && !npc.OtherStar() : CannotCome()==null;
                 case "work": return npc.Escort!=null || !npc.Finished;
                 case "rest": return npc.Escort==null || npc.BuildStatus!=null;
                 case "trade": return SamePlanet() && (InReach(human) || npc.Escort!=null || CannotCome()==null);
@@ -919,7 +1287,16 @@ namespace DspLayoutPlanner
         }
         private bool Execute(string action,CompanionVoice.Question q)
         {
-            if(!CanDo(action,q)) return false;
+            string price=q==null ? null : q.Cost;
+            if(!CanDo(action,q) || q!=null && q.Finding!=null && action!="show" && (price==null || price!=q.Cost)) return false;
+            if(action=="inspect") return InspectFactory(false);
+            if(action=="show") return ShowInspection(q.Finding);
+            npc.ActivityAlong();
+            if(q!=null && q.Cue=="hint.drain") return action=="keep" ? npc.KeepDrain(q) : SamePlanet() && npc.Drain(q,action);
+            if((action=="along" || action=="come" || action=="follow") && npc.Across)
+            { npc.AskAlong(); return true; }
+            if((action=="home" || action=="work") && npc.AlongPending)
+            { npc.WorkAlong(q!=null && q.Cue=="along.wait" ? "home" : action); return true; }
             if(npc.BuildStatus!=null && (action=="come" || action=="work" || action=="rest" || action=="follow" ||
                 (action=="trade" || action=="give") && !InReach(GameMain.mainPlayer)))
             {
@@ -966,11 +1343,41 @@ namespace DspLayoutPlanner
         private bool Answer(CompanionVoice.Question q,CompanionLines.Reply reply)
         {
             float time=Time.unscaledTime;
-            if(q==null || voice.Open!=q || time>=q.At+180 || !q.Buttons.Contains(reply)) return false;
+            string shown=q==null ? null : q.Cost;
+            if(q==null || voice.Open!=q || !voice.RefreshButtons(time) || voice.Open!=q ||
+                q.Finding!=null && reply.Action!="show" && shown!=q.Cost ||
+                !q.Buttons.Contains(reply) && (q.Finding==null || !q.Options.Contains(reply))) return false;
             bool done=false;
             try
             {
-                done=Execute(reply.Action,q);
+                if(reply.Action=="inspect" && CanDo("inspect",q))
+                {
+                    voice.Answered(reply,time); hitCount=0;
+                    return done=Execute(reply.Action,q);
+                }
+                done=q.Buttons.Contains(reply) && Execute(reply.Action,q);
+                if(!done && (reply.Action=="trade" || reply.Action=="give" || reply.Action=="come" ||
+                    reply.Action=="follow" || reply.Action=="build" || reply.Action=="fuel" || reply.Action=="link" ||
+                    reply.Action=="power" || reply.Action=="drones" || reply.Action=="restore" || reply.Action=="share" ||
+                    reply.Action=="keep" && q.Cue!="hint.drain") &&
+                    npc.AwayNote(true)!=null)
+                {
+                    voice.Open=null;
+                    voice.Say("say.away",name:npc.AwayNote(true));
+                    hitCount=0; nextActivity=0;
+                    return false;
+                }
+                if(!done && q.Finding!=null)
+                {
+                    voice.RefuseInspection(reply,time);
+                    hitCount=0; nextActivity=0;
+                    Debug.Log("DSP Layout Planner site search: inspect stale action="+reply.Action+" cost="+q.Cost);
+                }
+                if(!done && q.Cue=="hint.drain")
+                {
+                    voice.RefuseDrain(reply,time);
+                    hitCount=0; nextActivity=0;
+                }
                 if(done) { voice.Answered(reply,time); hitCount=0; nextActivity=0; }
                 return done;
             }
@@ -986,12 +1393,16 @@ namespace DspLayoutPlanner
             try
             {
                 p.nextActivity=0;
+                if(command=="inspect") return p.InspectFactory(true) ? "ok" : "unavailable";
                 if(command=="build") return p.Execute("build",null) ? "ok" : "unavailable";
                 if(command=="give" || command=="take") return "moved "+p.Trade(command=="give",item,count<=0 ? int.MaxValue : count,false);
+                if(command=="along" && p.npc.Across) command="follow";
+                if(command=="along" || command=="home") return p.Execute(command,null) ? "ok" : "unavailable";
                 if(command=="come" || command=="follow" || command=="work")
                 {
                     if(command=="work" && !p.CanResume()) return "already working";
-                    string reason=command=="work" ? null : p.CannotCome();
+                    string reason=command=="work" ? null : p.npc.Across ?
+                        (p.npc.OtherStar() ? "다른 항성계에는 갈 수 없어" : null) : p.CannotCome();
                     p.Talk(command); return reason ?? "ok";
                 }
                 if(command=="answer")
@@ -1012,10 +1423,20 @@ namespace DspLayoutPlanner
             catch(Exception ex) { CompanionVoice.Fail(ex); return ex.Message; }
         }
 
+        private string TradeDistance()
+        {
+            string away=npc==null ? null : npc.AwayNote(false);
+            return away==null ? "같은 행성에서 동료와 30m 이내에 있어야 합니다." : away+" · 같은 행성 30m 이내에서 거래 가능";
+        }
         private void Give()
         {
             if(!InReach(GameMain.mainPlayer))
-            { voice.Say("give.far",need,remaining); message="같은 행성에서 동료와 30m 이내에 있어야 합니다."; return; }
+            {
+                string away=npc.AwayNote(true);
+                if(away!=null) voice.Say("say.away",name:away);
+                else voice.Say("give.far",need,remaining);
+                message=TradeDistance(); return;
+            }
             int n=Math.Min(remaining,voice.Remaining(npc));
             if(need<=0 || npc.WaitingItem!=need || n<=0) { voice.Say("give.useless"); return; }
             Trade(true,need,n,false);
@@ -1025,7 +1446,7 @@ namespace DspLayoutPlanner
             var human=GameMain.mainPlayer;
             if(item<=0 || count<=0 || !InReach(human))
             {
-                message="같은 행성에서 동료와 30m 이내에 있어야 합니다.";
+                message=TradeDistance();
                 return 0;
             }
             if(give && !hand && (human.package==null || human.package.GetItemCount(item)==0))
@@ -1087,7 +1508,7 @@ namespace DspLayoutPlanner
             }
             if(!InReach(GameMain.mainPlayer))
             {
-                GUI.Label(new Rect(10,45,368,45),C("같은 행성에서 동료와 30m 이내에 있어야 합니다."),detail);
+                GUI.Label(new Rect(10,45,368,45),C(TradeDistance()),detail);
                 GUI.enabled=CannotCome()==null && npc.Escort!="come";
                 if(Button(10,94,366,npc.Escort=="come" ? "합류 중" : "불러서 주고받기")) pending=()=>Talk("come");
                 GUI.enabled=true; return;
@@ -1242,9 +1663,28 @@ namespace DspLayoutPlanner
             bool same=human!=null && p!=null && p==human.planetData && !npc.Offscreen;
             bool visible=same && body!=null && body.planetData==p;
             int metres=visible ? Mathf.RoundToInt((body.position-human.position).magnitude) : 0;
+            if(results!=null && open && page==0)
+                for(int i=0;i<results.Rows.Count;i++)
+                {
+                    var row=results.Rows[i];
+                    var s=row.First;
+                    if(row.Remaining==0)
+                    {
+                        row.Offer=false;
+                        findings[i].text=CompanionActivity.ItemName(s.Proto)+" · "+InspectionPlace(s.At)+
+                            "\n"+CompanionActivity.ItemName(s.Item)+" 운송 중";
+                        continue;
+                    }
+                    row.Offer=row.Question!=null && row.Favour!=null && CanDo(row.Favour,row.Question);
+                    findings[i].text=CompanionActivity.ItemName(s.Proto)+" "+row.Remaining+"대 · "+InspectionPlace(s.At)+
+                        "\n"+(s.Cause=="hydrogen" ? "수소 소비 분당 "+row.Rate+" · 전력 여유\n동료 생산 라인 수소 대기" :
+                            InspectionReason(s))+(row.Offer ? "\n"+row.Question.Cost : "");
+                }
+            if(time<markUntil) inspectionPin.text="점검 위치 · "+InspectionPlace(marked);
             voice.RefreshButtons(time);
-            nowText.text=npc.BuildStatus ?? (npc.Helping!=null ? (npc.Helping=="fuel" ? "발전기 연료 지원" :
-                npc.Helping=="drones" ? "물류 드론 지원" : "전력망 지원") :
+            nowText.text=npc.BuildStatus ?? npc.PowerStatus ?? (npc.Helping!=null ? (npc.Helping=="fuel" ? "발전기 연료 지원" :
+                npc.Helping=="drones" ? "물류 드론 지원" : npc.HelpNeedsLine ? "전력망 지원 · 필요한 부품의 생산 라인부터 건설 중" : "전력망 지원") :
+                npc.AlongPending ? npc.AlongStatus :
                 npc.Escort!=null ? (npc.Escort=="follow" ? "플레이어 동행" : npc.NearPlayer ? "근처 대기" : "플레이어에게 이동")+
                 " · 공장 작업 일시 정지" : body==null ? "준비 중" : CompanionActivity.Current(npc));
             RefreshPin();
@@ -1314,7 +1754,7 @@ namespace DspLayoutPlanner
                 state.text=npc.Running || npc.Finished ? "합류 중" : "휴식 중";
                 nowText.text=(target==null ? "다른 행성" : target.displayName)+" 쪽으로 합류";
                 location.text=npc.FollowLeft==0 ? npc.Status!=null && npc.Status.Contains("추진기") ?
-                    "추진기 준비 대기" : "착륙 지점 확인 중" : "남은 비행 "+secs/60+"분 "+secs%60+"초";
+                    "드라이브 엔진 준비 대기" : "착륙 지점 확인 중" : "남은 비행 "+secs/60+"분 "+secs%60+"초";
                 tripShare=npc.FollowShare;
             }
             else if(showTrip)
@@ -1328,22 +1768,41 @@ namespace DspLayoutPlanner
                     "  ·  남은 비행 "+(seconds/60)+"분 "+(seconds%60)+"초";
                 tripShare=trip.Share;
             }
-            goal.text=GoalLabel();
+            if(npc.AlongPending && !hasTrouble)
+            {
+                state.text=!npc.Visiting ? "합류 대기" : !npc.Running ? "휴식 중" : npc.Waiting ? "연료 대기" :
+                    npc.HomeFlight ? "복귀 중" : npc.Following ? "합류 중" : npc.GoingHome ? "복귀 중" : "동행 중";
+                if(npc.Following && npc.Destination!=null)
+                    nowText.text=npc.Destination.displayName+" · "+npc.AlongStatus;
+            }
+            string requestWait=npc.RequestWait;
+            if(!hasTrouble && requestWait!=null)
+            {
+                nowText.text=requestWait;
+                location.text="동료 복귀 대기";
+            }
+            goal.text=npc.Visiting ? "다이슨 스피어 한 겹 완공 및 발전" : GoalLabel();
             sideHeight=0;
             if(sideJob)
             {
-                sideText.text="스피어 건설 보류 중 · 현재 목표 "+goal.text+".";
+                sideText.text=npc.Visiting ? "본진 작업 대기 중" : "스피어 건설 보류 중 · 현재 목표 "+goal.text+".";
                 sideHeight=(detail.CalcHeight(sideText,364)+6)+50;
+            }
+            else if(npc.RequestLabel!=null)
+            {
+                sideText.text=npc.RequestLabel;
+                sideHeight=detail.CalcHeight(sideText,270)+16;
+                sideHeight=Math.Max(48,sideHeight);
             }
             progress=voice.Percent; steps=voice.Steps;
             bool assigned=npc.SphereOrder || npc.Goal!=CompanionGoal.Automatic;
-            percent.text=assigned ? progress+"%" : "";
+            percent.text=assigned || npc.Visiting ? progress+"%" : "";
             if(assigned && !npc.Finished && npc.Running)
                 goal.text+="\n"+(npc.SphereOrder ? steps<1 ? "전력망 연결" : steps<6 ?
                     Stages[steps]+" 큐브 생산" : steps<7 ? "로켓 발사 준비" : steps<8 ? "골조 및 외피 건설" : "스피어 완공 확인 중" :
                     npc.Goal==CompanionGoal.Supply ? "물품 확보 및 플레이어에게 전달" :
                     npc.Goal==CompanionGoal.Research ? "연구소 큐브 공급 및 연구" : "설비 건설 및 생산 확인");
-            if(!showTrip && !hasTrouble)
+            if(!showTrip && !hasTrouble && requestWait==null)
             {
                 string where=p==null ? "우주" : p.displayName;
                 location.text=where+"  ·  "+(visible ? Bearing(human.position,body.position)+" "+metres+"m" :
@@ -1371,7 +1830,6 @@ namespace DspLayoutPlanner
                 chatHeight+=chatRows[i];
             }
             if(conversationCount==0) chatHeight=22;
-            remote.text=npc.RemoteError!=null ? "원격 완공이 중단되었습니다. 다시 켜세요." : "자재를 지불한 설비만 건설합니다. 이번 세션에 "+npc.RemoteCompleted+"개 완공했습니다.";
             rawHeight=0;
             if(developer.Value && page==4)
             {
@@ -1394,8 +1852,8 @@ namespace DspLayoutPlanner
                 questionHeight=detail.CalcHeight(questionText,364)+52;
             }
             if(page==5 && !Input.GetMouseButton(0)) QuoteTrade();
-            contentHeight=page==5 ? Math.Max(145,80+52*trading.Count) : page==1 ? (confirming ? 134 : tab==0 ? 238 : tab==1 ? 478 : 438) : page==2 ? 874 :
-                page==3 ? chatHeight+52 : page==4 ? developer.Value ? rawHeight+50 : 108 : NowSize+GoalSize+SharedSize+82+missingHeight+264+questionHeight+44;
+            contentHeight=page==5 ? Math.Max(145,80+52*trading.Count) : page==1 ? (confirming ? 134 : tab==0 ? 238 : tab==1 ? 478 : 438) : page==2 ? (EnemyGround.Active ? 843 : 807) :
+                page==3 ? chatHeight+52 : page==4 ? developer.Value ? rawHeight+50 : 108 : NowSize+GoalSize+SharedSize+82+missingHeight+InspectionHeight+300+questionHeight+44;
             contentHeight+=noticeHeight;
         }
         private float NowSize { get { return 84+nowHeight+locationHeight+(showTrip ? 14 : 0); } }
@@ -1408,6 +1866,7 @@ namespace DspLayoutPlanner
         private CompanionVoice.Question hitQuestion;
         private int hitCount,hitFrame=-10,consumedFrame=-10;
         private bool heldClick;
+        private int panelFrame=-1,panelDrag;
         private bool handHover;
         private int handItem,handCount;
         private readonly GUIContent handTip=new GUIContent(),questionText=new GUIContent(),pin=new GUIContent();
@@ -1520,11 +1979,18 @@ namespace DspLayoutPlanner
         private Rect feedArea;
         private void DrawPin()
         {
-            if(marker.Value==Marker.Off || pinWidth<=0) return;
-            var planet=MarkerPlanet();
+            DrawMarker(false);
+            if(Time.unscaledTime<markUntil && markedSite!=null && markedSite==InspectionSite()) DrawMarker(true);
+        }
+        private void DrawMarker(bool inspection)
+        {
+            var pin=inspection ? inspectionPin : this.pin;
+            float pinWidth=inspection ? activityStyle.CalcSize(pin).x+24 : this.pinWidth;
+            if(!inspection && marker.Value==Marker.Off || pinWidth<=0) return;
+            var planet=inspection ? GameMain.localPlanet : MarkerPlanet();
             var mode=UIGame.viewMode;
             if(planet==null || GameCamera.main==null) return;
-            bool map=mode==EViewMode.Starmap,globe=mode==EViewMode.Globe,local=SamePlanet();
+            bool map=mode==EViewMode.Starmap,globe=mode==EViewMode.Globe,local=inspection || SamePlanet();
             Vector3 pos;
             bool farSide=false;
             if(map)
@@ -1532,7 +1998,7 @@ namespace DspLayoutPlanner
                 var starmap=UIRoot.instance.uiGame.starmap;
                 if(starmap==null || !starmap.isFullOpened) return;
                 Vector2 pt;
-                Vector3 world=(MarkerPosition(planet)-starmap.viewTargetUPos)*.00025;
+                Vector3 world=((inspection ? planet.uPosition : MarkerPosition(planet))-starmap.viewTargetUPos)*.00025;
                 if(!starmap.WorldPointIntoScreen(world,out pt)) return;
                 // IMGUI wants physical screen pixels, before the map's canvas transform.
                 pos=starmap.screenCamera.WorldToScreenPoint(world);
@@ -1540,7 +2006,7 @@ namespace DspLayoutPlanner
             else if(local)
             {
                 var b=npc.Body;
-                Vector3 world=b.position,bearing=world.normalized;
+                Vector3 world=inspection ? marked : b.position,bearing=world.normalized;
                 farSide=Vector3.Dot(GameCamera.main.transform.position-world,bearing)<-.5f;
                 pos=GameCamera.main.WorldToScreenPoint(world+bearing*(globe ? 0 : 4.4f));
             }
@@ -1552,7 +2018,7 @@ namespace DspLayoutPlanner
             float scale=Scale,w=Screen.width/scale,h=Screen.height/scale;
             Vector2 at=new Vector2(pos.x/scale,h-pos.y/scale);
             bool edge=!map && !globe && (farSide || pos.z<=0 || at.x<0 || at.y<0 || at.x>w || at.y>h);
-            if(!edge && local && !map && !globe && marker.Value==Marker.Far &&
+            if(!inspection && !edge && local && !map && !globe && marker.Value==Marker.Far &&
                 (npc.Body.position-GameMain.mainPlayer.position).sqrMagnitude<=3600) return;
             Vector2 dir=at-new Vector2(w/2,h/2);
             if(pos.z<0) dir=-dir;
@@ -1781,6 +2247,8 @@ namespace DspLayoutPlanner
             if(destination!=null && destination!=GameMain.localPlanet && Button(198,34+nowHeight+locationHeight,179,"행성 안내"))
                 pending=()=>{ var p=GameMain.mainPlayer; if(p!=null && p.navigation!=null) p.navigation.indicatorAstroId=destination.id; };
             y+=NowSize;
+            DrawInspection(y);
+            y+=InspectionHeight;
             Card(y,GoalSize,"목표");
             GUI.Label(new Rect(13,y+30,308,goalHeight),goal,detail);
             GUI.Label(new Rect(329,y+30,50,goalHeight),percent,accent);
@@ -1798,6 +2266,12 @@ namespace DspLayoutPlanner
                 float top=y+GoalSize-sideHeight-13;
                 GUI.Label(new Rect(13,top,364,sideHeight-50),sideText,detail);
                 if(Button(13,top+sideHeight-43,364,"스피어로 돌아가기")) pending=BackToSphere;
+            }
+            else if(sideHeight>0)
+            {
+                float top=y+GoalSize-sideHeight-7;
+                GUI.Label(new Rect(13,top,270,sideHeight),sideText,detail);
+                if(Button(293,top,84,"요청 취소")) pending=npc.CancelWish;
             }
             y+=GoalSize;
             Card(y,SharedSize,"함께 한 일");
@@ -1818,7 +2292,7 @@ namespace DspLayoutPlanner
             else GUI.Label(new Rect(13,y+30,364,22),C("필요한 물품 없음"),muted);
             if(Button(13,y+34+missingHeight,364,"물건 주고받기")) pending=()=>Navigate(5);
             y+=82+missingHeight;
-            Card(y,264+questionHeight,"말 걸기");
+            Card(y,300+questionHeight,"말 걸기");
             var q=voice.Open;
             if(questionHeight>0 && q!=null && Time.unscaledTime<q.At+180)
             {
@@ -1833,7 +2307,7 @@ namespace DspLayoutPlanner
             y+=questionHeight;
             for(int i=0;i<Topics.Length;i++)
             {
-                GUI.enabled=i==14 ? CanResume() : i<7 || i>=9 || !npc.Finished && (!hasTrouble || RetryAt<=GameMain.gameTick);
+                GUI.enabled=Topics[i]=="inspect" ? CanDo("inspect",null) : i==14 ? CanResume() : i<7 || i>=9 || !npc.Finished && (!hasTrouble || RetryAt<=GameMain.gameTick);
                 if(Button(13+i%3*123,y+33+i/3*36,117,TopicLabels[i]))
                 {
                     string topic=Topics[i];
@@ -1842,10 +2316,10 @@ namespace DspLayoutPlanner
             }
             string reason=npc.BuildReason();
             GUI.enabled=reason==null;
-            if(Button(13,y+213,364,"건설 예정 함께 짓기"+(reason==null ? "" : " · "+reason)))
-                pending=()=>Execute("build",null);
+            if(Button(13,y+249,364,"건설 예정 함께 짓기"+(reason==null ? "" : " · "+reason)))
+                pending=()=>{ if(!Execute("build",null)) message=npc.BuildReason(); };
             GUI.enabled=true;
-            y+=264;
+            y+=300;
             if(Button(0,y,146,"목표 바꾸기",true)) pending=()=>Navigate(1);
             if(Button(153,y,124,"최근 대화")) pending=()=>Navigate(3);
             if(Button(284,y,106,"설정")) pending=()=>Navigate(2);
@@ -1865,9 +2339,9 @@ namespace DspLayoutPlanner
 
         private bool Option(int i,string label,GUIContent help,bool value)
         {
-            float y=92+i*67+(i>5 ? 45 : 0);
+            float y=92+i*67+(i>4 ? 45 : 0);
             GUI.Label(new Rect(13,y,282,24),C(label),detail);
-            GUI.Label(new Rect(13,y+23,362,i==5 ? 83 : 41),help,muted);
+            GUI.Label(new Rect(13,y+23,362,i==4 ? 83 : 41),help,muted);
             return Button(303,y,74,value ? "켜짐" : "꺼짐",value) ? !value : value;
         }
         private void Setting(int i,string label,string help,ConfigEntry<bool> value)
@@ -1880,35 +2354,34 @@ namespace DspLayoutPlanner
             Card(0,84,"말수");
             for(int i=0;i<4;i++) if(Button(13+92*i,33,87,Levels[i],(int)chatter.Value==i))
                 chatter.Value=(CompanionVoice.Amount)i;
-            Card(84,634,"");
+            Card(84,567,"");
             Setting(0,"말풍선","동료의 말을 머리 위에 표시합니다.",showBubble);
             Setting(1,"무전","동료가 화면에 없을 때 화면 왼쪽에 표시합니다.",showRadio);
             Setting(2,"이름과 하는 일","가까이 있을 때 현재 작업을 함께 표시합니다.",showActivity);
             Setting(3,"공장 돕기","작업 중 전력이나 원료가 부족한 설비를 지원합니다.",support);
-            bool finish=Option(4,"다른 행성에서도 마저 짓기",remote,npc.RemoteFinish);
-            if(npc.RemoteFinish!=finish) { npc.RemoteFinish=finish; if(finish) npc.RemoteError=null; }
-            Setting(5,"다른 행성 광석 가져오기","부족한 광석을 다른 행성에서 직접 캐 옵니다. 동료의 에너지를 사용합니다. 다이슨 스피어 목표에서는 이 설정이 꺼져 있어도 광석을 가져옵니다.",oreTrips);
-            GUI.Label(new Rect(13,537,364,22),C("플레이어 상자 사용"),detail);
+            Setting(4,"다른 행성 광석 가져오기","부족한 광석을 다른 행성에서 직접 캐 옵니다. 동료의 에너지를 사용합니다. 다이슨 스피어 목표에서는 이 설정이 꺼져 있어도 광석을 가져옵니다.",oreTrips);
+            GUI.Label(new Rect(13,470,364,22),C("플레이어 상자 사용"),detail);
             for(int i=0;i<3;i++)
-                if(Button(13+123*i,563,117,TakeLabels[i],i==takeIndex))
+                if(Button(13+123*i,496,117,TakeLabels[i],i==takeIndex))
                 {
                     int index=i;
                     pending=()=>ChangeTaking(index);
                 }
-            Setting(7,"개발자 정보 보기","작업 기록과 가방, 연료 정보를 표시합니다.",developer);
-            if(developer.Value && Button(13,672,364,"개발자 정보")) pending=()=>Navigate(4);
-            Card(718,76,"동료 이름");
+            Setting(6,"개발자 정보 보기","작업 기록과 가방, 연료 정보를 표시합니다.",developer);
+            if(developer.Value && Button(13,605,364,"개발자 정보")) pending=()=>Navigate(4);
+            Card(651,76,"동료 이름");
             GUI.SetNextControlName("companion-name");
-            nameEdit=GUI.TextField(new Rect(13,748,266,30),nameEdit,12);
-            if(Button(286,748,91,"적용",true))
+            nameEdit=GUI.TextField(new Rect(13,681,266,30),nameEdit,12);
+            if(Button(286,681,91,"적용",true))
             {
                 GUI.FocusControl(null);
                 companionName.Value=CleanName(nameEdit);
                 ReadName();
             }
-            Card(794,80,"동료 위치 표시");
+            Card(727,80,"동료 위치 표시");
+            if(EnemyGround.Active) GUI.Label(new Rect(13,811,374,28),C("다크 포그가 있는 세계는 아직 충분히 시험하지 않았습니다."),detail);
             for(int i=0;i<3;i++)
-                if(Button(13+123*i,826,117,MarkLabels[i],(int)marker.Value==i))
+                if(Button(13+123*i,759,117,MarkLabels[i],(int)marker.Value==i))
                 { marker.Value=(Marker)i; nextActivity=0; }
         }
         private void GoalPage()
@@ -1929,11 +2402,17 @@ namespace DspLayoutPlanner
                 GUI.Label(new Rect(10,48,370,78),C("연구와 생산을 진행합니다. 다른 행성에도 광산과 물류 기지를 건설해 다이슨 스피어 한 겹을 완성합니다."),detail);
             else DrawTargets();
             float y=tab==0 ? 136 : tab==1 ? 389 : 349;
-            GUI.enabled=!refreshList && !(npc.Following && npc.Running) &&
+            GUI.enabled=!refreshList && !npc.Following &&
                 (tab==0 ? npc.Body!=null && !npc.Offscreen : choice!=null);
             if(Button(0,y,390,"이 목표로 정하기",true)) { GUI.FocusControl(null); pending=Issue; }
             GUI.enabled=true;
-            GUI.Label(new Rect(10,y+33,370,48),C(tab!=0 && npc.SphereOrder ? "목표 완료 후 스피어 건설을 재개합니다." :
+            string hold=tab==0 ? null : npc.WishHold;
+            string away=npc.AwayNote(false);
+            bool request=hold==null && npc.CanWish((CompanionGoal)tab,mode==0);
+            GUI.Label(new Rect(10,y+33,370,48),C(hold!=null ? hold :
+                away!=null && npc.Following ? away+" · 착륙 후 목표 설정 가능" :
+                away!=null && request ? away+" · 복귀 후 요청 진행" : request ?
+                "스피어 건설과 함께 진행합니다." : tab!=0 && npc.SphereOrder ? "목표 완료 후 스피어 건설을 재개합니다." :
                 npc.Offscreen ? "다른 행성으로 이동할 때 시간과 에너지가 필요합니다." : "미완성 설비부터 확인합니다."),muted);
         }
         private void DrawTargets()
@@ -1998,9 +2477,49 @@ namespace DspLayoutPlanner
             internal static void Capture()
             {
                 forced=false;
-                if(instance!=null && instance.open && instance.editing && GameMain.isRunning &&
-                    !VFInput.inFullscreenGUI && !CompanionVoice.Paused && !VFInput.inputing)
+                if(!VFInput.inputing && PanelVisible() && instance.editing)
                     forced=VFInput.inputing=true;
+            }
+            private static bool PanelVisible()
+            {
+                return instance!=null && instance.open && !VFInput.inFullscreenGUI && !CompanionVoice.Paused &&
+                    GameMain.isRunning && !DSPGame.IsMenuDemo && InterfaceVisible();
+            }
+            // The first button owns the drag through its release frame. A positive
+            // mask belongs to the panel, a negative mask stays with the game.
+            private static int DragOwner(int previous,int down,int active,bool over)
+            {
+                if(active==0) return 0;
+                bool panel=(Math.Abs(previous)&active&~down)!=0 ? previous>0 : down!=0 && over;
+                return panel ? active : -active;
+            }
+            private static int FrameOwner(int previous,int down,int held,int released,bool over)
+            {
+                // A fresh press inherits only buttons still held, never a simultaneous release.
+                return DragOwner(previous,down,held|down|(down==0 ? released : 0),over);
+            }
+            private static bool PanelPointer()
+            {
+                var p=instance;
+                if(!PanelVisible())
+                {
+                    if(p!=null) p.panelDrag=0;
+                    return false;
+                }
+                bool over=p.panel.Contains(Mouse());
+                if(p.panelFrame!=Time.frameCount)
+                {
+                    int down=0,held=0,released=0;
+                    for(int b=0;b<3;b++)
+                    {
+                        if(Input.GetMouseButtonDown(b)) down|=1<<b;
+                        if(Input.GetMouseButtonUp(b)) released|=1<<b;
+                        else if(Input.GetMouseButton(b)) held|=1<<b;
+                    }
+                    p.panelDrag=FrameOwner(p.panelDrag,down,held,released,over);
+                    p.panelFrame=Time.frameCount;
+                }
+                return p.panelDrag==0 ? over : p.panelDrag>0;
             }
             private static void Prefix(out bool __state)
             {
@@ -2010,6 +2529,8 @@ namespace DspLayoutPlanner
                     Release();
                     Capture();
                     __state=forced;
+                    // OnUpdate reads the wheel before refreshing inScrollView from Unity.
+                    if(PanelPointer()) VFInput.inScrollView=true;
                     if(instance!=null && Input.GetKeyDown(KeyCode.F7) && BuildKeyBusy())
                         instance.buildKeyFrame=Time.frameCount;
                 }
@@ -2024,6 +2545,14 @@ namespace DspLayoutPlanner
             internal static void RefreshMouse()
             {
                 var plugin=instance;
+                // FixedUpdate and GameLogic recompute onGUI after OnUpdate, before the build tools.
+                if(PanelPointer())
+                {
+                    VFInput.onGUI=VFInput.onGUIOperate=true;
+                    VFInput.UseMouseLeft();
+                    VFInput.UseMouseRight();
+                    return;
+                }
                 if(plugin!=null && plugin.consumedFrame==Time.frameCount && !VFInput.inFullscreenGUI)
                 {
                     VFInput.onGUI=VFInput.onGUIOperate=true;
@@ -2042,8 +2571,7 @@ namespace DspLayoutPlanner
                     VFInput.UseMouseLeft();
                 }
                 if(!plugin.open) return;
-                var mouse = Input.mousePosition;
-                if (plugin.panel.Contains(new Vector2(mouse.x/Scale,(Screen.height-mouse.y)/Scale)))
+                if (PanelPointer())
                 {
                     VFInput.onGUI = VFInput.onGUIOperate = true;
                     VFInput.UseMouseLeft();

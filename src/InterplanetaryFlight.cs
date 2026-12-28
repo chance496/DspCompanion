@@ -8,6 +8,7 @@ namespace DspLayoutPlanner
     {
         internal const double Acceleration = 42;
         private static InterplanetaryFlight active;
+        internal static void ForgetFlight() { active=null; }
         private readonly Player player = AutomationActor.Current;
         private readonly GameData game = GameMain.data;
         private readonly PlanetData origin = AutomationActor.Planet;
@@ -16,6 +17,7 @@ namespace DspLayoutPlanner
         private readonly double cruise;
         private readonly bool gasDocking;
         private float surfaceAltitude;
+        internal string HopGoal;
         private bool descending;
         private bool diverted;
         private float bestApproach=float.MaxValue;
@@ -103,6 +105,8 @@ namespace DspLayoutPlanner
             if (GameMain.data != game || AutomationActor.Current != player || !player.isAlive || player.warping ||
                 player.inhandItemId != 0 || player.controller.actionBuild.active || player.currentOrder != null || player.navigation.hasTask)
                 throw new InvalidOperationException("다른 조작이 들어와 행성 간 비행을 정지했습니다.");
+            if(EnemyGround.Active && AutomationActor.IsCompanion && !launched && origin!=null && origin!=target &&
+                CompanionConstruction.Recent(origin.factory)) throw new ProductionSiteUnavailable("공격이 잦아든 뒤 출발합니다.");
             if (awaitingLift && player.movementState != EMovementState.Walk)
             {
                 awaitingLift = false;
@@ -157,7 +161,7 @@ namespace DspLayoutPlanner
                     float height=SurfaceGround.TryStand(target,player.position,out ground) ?
                         Mathf.Max(0,player.position.magnitude-ground.magnitude) : Mathf.Max(0,player.position.magnitude-target.realRadius);
                     Status=string.Format("{0} · 남은 거리 {1:0.#}m · 고도 {2:0.#}m",
-                        descending ? "작업지 착륙 중" : "작업지로 비행 중",LandingDistance(),height);
+                        (HopGoal==null ? "" : "목적지 · "+HopGoal+" · ")+(descending ? "작업지 착륙 중" : "작업지로 비행 중"),LandingDistance(),height);
                 }
                 else Status = string.Format("작업지까지 행성 비행 · 남은 거리 {0:N0}m", LandingDistance());
                 return;
@@ -648,7 +652,7 @@ namespace DspLayoutPlanner
             double share = 1.25 * hop.pace / top;
             if (!hop.descending) cost += mecha.walkPower * share * share * Math.Max(1, hop.pace / 6) / 60;
             if (climb > 0) cost += 15 * mecha.thrustPowerPerAcc * climb;
-            float paid = mecha.UseEnergy(cost * mecha.reactorPowerConsRatio);
+            float paid = EnergyLedger.Pay(mecha,cost * mecha.reactorPowerConsRatio,4);
             if (paid < 0.99f)
             {
                 // An empty core holds neither its height nor its speed. Come down
@@ -699,7 +703,7 @@ namespace DspLayoutPlanner
                             ReactorFuel.LoadForTravel(worker);
                             return;
                         }
-                        mecha.UseEnergy(extra);
+                        EnergyLedger.Pay(mecha,extra,4);
                         if (step > Math.Abs(climb))
                         {
                             worker.position = up * (float)(surface + height + Math.Min(step, lift));

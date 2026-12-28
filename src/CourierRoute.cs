@@ -38,7 +38,7 @@ namespace DspLayoutPlanner
         {
             if(entity<=0 || entity>=f.entityCursor || f.factoryStorage==null) return null;
             var e=f.entityPool[entity];
-            if(e.id!=entity || e.storageId<=0 || e.storageId>=f.factoryStorage.storageCursor) return null;
+            if(e.id!=entity || e.battleBaseId!=0 || e.storageId<=0 || e.storageId>=f.factoryStorage.storageCursor) return null;
             var s=f.factoryStorage.storagePool[e.storageId];
             if(s==null || s.id!=e.storageId || s.entityId!=entity || s.previous!=0 || s.next!=0 ||
                 s.bans!=0 || s.grids.Any(g=>g.filter!=0 && g.filter!=item || g.count>0 && g.itemId!=item)) return null;
@@ -211,7 +211,7 @@ namespace DspLayoutPlanner
                     var feed=CompactWorkshop.Link(arm,core,box,link,i,j,true,target.Item);
                     feed.output=null; feed.outputObjId=target.Entity;
                     if(!RemoteMineSite.Dry(factory,box) || !RemoteMineSite.Dry(factory,feed) ||
-                        !ConstructionClearance.Fits(factory,new[]{box,feed})) continue;
+                        !LandingGround.Fits(factory,new[]{box,feed})) continue;
                     newStore=box;sorter=feed;
                     return true;
                 }

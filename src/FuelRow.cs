@@ -62,6 +62,7 @@ namespace DspLayoutPlanner
                     string label="발전 단지 "+count+"대 증설 · "+LayoutPlanner.ItemName(feed.Fuel.ID)+
                         " 창고 #"+feed.Pickup+" → 연료 벨트 → 전력망 "+id;
                     var builder=SupplyPower(worker,stock,installed,parts,stand,label,feed.Plant,count);
+                    builder.KeepPaidFuel=SameChest(factory,feed.Pickup,feed.Fuel.ID);
                     builder.CheckDedicatedExport=box=>{
                         var store=box.Find(factory);
                         return box.Entity==feed.Pickup && box.Item==feed.Fuel.ID && store!=null &&
@@ -72,6 +73,16 @@ namespace DspLayoutPlanner
                     yield break;
                 }
             }
+        }
+
+        // The chest a paid row was planned for. One that was replaced, or that feeds a further belt by now, is another
+        // chest. The arms of the row itself do not count.
+        private static Func<MallStock.Box,int,bool> SameChest(PlanetFactory f,int entity,int item)
+        {
+            long paid=FactoryStock.Generation(f,entity);
+            var chest=MallStock.In(f).FirstOrDefault(b=>b.Entity==entity && b.Item==item);
+            int exports=chest==null ? 0 : chest.Exports;
+            return (box,own)=>box.Entity==entity && box.Item==item && FactoryStock.Generation(f,entity)==paid && box.Exports-own<=exports;
         }
 
         // Quote only the unreserved fuel of a live warehouse. The shared
@@ -200,7 +211,7 @@ namespace DspLayoutPlanner
                             taps.Add(i);
                             Vector3 center;
                             var parts=SupplyRow.Layout(grid,cells,belt,line.Fuel.ID,machines,arms,taps,0,storage,port,export,out center);
-                            if(!ConstructionClearance.Fits(factory,parts))
+                            if(!LandingGround.Fits(factory,parts))
                             {
                                 nodes.RemoveAt(nodes.Count-1);
                                 machines.RemoveAt(machines.Count-1);

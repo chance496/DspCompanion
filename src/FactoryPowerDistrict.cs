@@ -225,7 +225,7 @@ namespace DspLayoutPlanner
                 }
                 if (layout.Count!=spans-1) continue;
                 var parts=layout.ToArray();
-                if (!Phase.CanBuild(parts) || !ConstructionClearance.Fits(factory,parts) ||
+                if (!Phase.CanBuild(parts) || !LandingGround.Fits(factory,parts) ||
                     !MeetsMargin(new FactoryPowerSite { Production=parts },new BuildPreview[0])) continue;
                 Vector3 stand; float walk;
                 if (!SurfaceGround.Map(planet,worker.position).TryApproach(layout[layout.Count/2].lpos,6f,out stand,out walk,
@@ -265,7 +265,7 @@ namespace DspLayoutPlanner
                 TargetGrid=grid;
                 proposedLoad=debt.Draw;
                 var row=QuoteTargetRow(worker,stock,debt.LiveGap);
-                if (row==null || !ConstructionClearance.Fits(factory,row.Parts.Concat(consumer).ToArray())) continue;
+                if (row==null || !LandingGround.Fits(factory,row.Parts.Concat(consumer).ToArray())) continue;
                 var budget=new ConstructionBudget(worker,new SurfaceSupply(planet,GameMain.history,stock));
                 long ticks;
                 if (AutoBuilder.QuoteRoute(worker,budget,row.Parts,row.Stand,0,out ticks)) return row;
@@ -329,6 +329,7 @@ namespace DspLayoutPlanner
                 best=new PowerOffer(step,parts,stand,()=>{
                     var job=new AutoBuilder(parts,stand,"전력망 "+grid+" 전용 연료 공급·발전 설비 "+count+"대",stock,0.1);
                     long paid=FactoryStock.Generation(factory,source.id);
+                    job.KeepPaidFuel=SameChest(factory,source.id,line.Fuel.ID);
                     job.CheckDedicatedExport=box=>{
                         var store=box.Find(factory);
                         return box.Entity==source.id && box.Item==line.Fuel.ID && store!=null &&
@@ -411,6 +412,11 @@ namespace DspLayoutPlanner
         }
 
         internal IEnumerable<AutoBuilder> DistrictSteps(Player worker,SurfaceOutlet[] stock)
+        {
+            return SurfaceSupply.SurveySites(DistrictSites(worker,stock),()=>Offer==null);
+        }
+
+        private IEnumerable<AutoBuilder> DistrictSites(Player worker,SurfaceOutlet[] stock)
         {
             usableSites=0;
             DistrictSurvey="fuels="+fuelLines.Length;
@@ -526,11 +532,12 @@ namespace DspLayoutPlanner
                         if((other.Plant.lpos-site.Plant.lpos).sqrMagnitude<clearance*clearance) continue;
                         var combined=new[]{site.Plant,site.Arm,other.Plant,other.Arm};
                         if(!ConstructionWorksite.CanBuild(stand,combined,reach) ||
-                            !ConstructionClearance.Fits(factory,combined)) continue;
+                            !LandingGround.Fits(factory,combined)) continue;
                         parts=combined;
                         break;
                     }
                 }
+                if(!SurfaceSupply.KeepsMiners(factory,parts)) continue;
                 DistrictSurvey+=" units="+(parts.Length/2)+" planned="+site.Units+" source="+site.Arm.inputObjId;
                 string label="연료 공급지 발전소 "+(parts.Length/2)+"대 증설 · "+LayoutPlanner.ItemName(site.Arm.filterId)+
                     " 자동 공급 → 전력망 "+site.Grid+" · 전력탑으로 공장 연결";
@@ -827,9 +834,10 @@ namespace DspLayoutPlanner
                     var planner=new SurfacePower(worker.planetData,tech,0,false,opening)
                         { Phase=Phase, RouteFuelRow=true, FusionOutlet=box.Entity, FusionLimit=count };
                     if (planner.PrimeDistrict(work,grid)!=grid) continue;
-                    var offer=planner.QuoteTargetRow(worker,known);
-                    if (offer==null || !SurfacePower.JoinsOnly(f,offer.Parts,grid) ||
-                        !ConstructionClearance.Fits(f,offer.Parts)) continue;
+                    PowerOffer offer=null;
+                    if (!SurfaceSupply.TrySites(()=> (offer=planner.QuoteTargetRow(worker,known))!=null &&
+                        SurfaceSupply.KeepsMiners(f,offer.Parts)) || !SurfacePower.JoinsOnly(f,offer.Parts,grid) ||
+                        !LandingGround.Fits(f,offer.Parts)) continue;
                     long ticks;
                     var budget=new ConstructionBudget(worker,new SurfaceSupply(worker.planetData,tech,known));
                     if (!AutoBuilder.QuoteRoute(worker,budget,offer.Parts,offer.Stand,0,out ticks) ||
@@ -1062,7 +1070,7 @@ namespace DspLayoutPlanner
             if (box==null) return null;
             var group=extraction.Parts.Concat(box).ToArray();
             if (!SurfacePower.HasFuelPad(worker.planetData,box.Single(p=>p.desc.isStorage),group) ||
-                !planner.CanStartFuelLine(group) || !Phase.CanBuild(group) || !ConstructionClearance.Fits(worker.factory,group)) return null;
+                !planner.CanStartFuelLine(group) || !Phase.CanBuild(group) || !LandingGround.Fits(worker.factory,group)) return null;
             return new PowerOffer(P.Step.Fuel,extraction.Parts,extraction.Stand,()=>{
                 var job=new AutoBuilder(extraction.Parts,extraction.Stand,"발전 단지용 석탄 채굴·공급선 설치",stock,
                     extraction.MinimumPower,existingMiner:extraction.ExistingMiner);
@@ -1070,6 +1078,37 @@ namespace DspLayoutPlanner
                 mine=extraction; districtMineRate=rate;
                 return job;
             });
+        }
+
+        internal bool TryLoadRecovery(Player worker,SurfaceOutlet[] stock,int grid,Func<AutoBuilder,bool> fits)
+        {
+            if(!Scoped || Job!=null || !AutoBuilder.CanStartSurfaceOrder(worker) || !Phase.Claim()) return false;
+            var planner=new SurfacePower(worker.planetData,GameMain.history) { Phase=Phase, TargetGrid=grid };
+            try
+            {
+                var offer=planner.QuoteLoadBank(worker,stock);
+                long ticks;
+                if(offer==null || !LandingGround.Fits(worker.factory,offer.Parts) ||
+                    !AutoBuilder.QuoteRoute(worker,new ConstructionBudget(worker,new SurfaceSupply(worker.planetData,
+                        GameMain.history,stock)),offer.Parts,offer.Stand,0,out ticks)) return false;
+                var job=offer.Start();
+                if(job==null) return false;
+                if(!fits(job)) { job.Dispose(); return false; }
+                Box=job;
+                Box.Phase=Phase;
+                Box.CommissioningPower=true;
+                district=true;
+                item=offer.Parts.First(p=>p.desc.isPowerGen).item.ID;
+                forecastProject=researchComponent=false;
+                SurfacePower.LoadOrdered(worker.factory,grid);
+                return true;
+            }
+            catch(ProductionSiteUnavailable) { return false; }
+            finally
+            {
+                Debug.Log("DSP Layout Planner site search: load order tick="+GameMain.gameTick+
+                    " grid="+grid+" accepted="+(Box!=null)+" item="+(Box==null ? 0 : item));
+            }
         }
 
         internal bool TryPowerRecovery(Player worker,SurfaceOutlet[] stock,Func<AutoBuilder,bool> fits)
@@ -1090,7 +1129,7 @@ namespace DspLayoutPlanner
                 foreach (var offer in offers)
                 {
                     long ticks;
-                    if (ConstructionClearance.Fits(worker.factory,offer.Parts) &&
+                    if (LandingGround.Fits(worker.factory,offer.Parts) &&
                         AutoBuilder.QuoteRoute(worker,budget,offer.Parts,offer.Stand,0,out ticks))
                         options.Add(new P.Option(target,offer.Step,ticks,true));
                 }
@@ -1187,7 +1226,7 @@ namespace DspLayoutPlanner
             if (offer==null && grid>0) offer=planner.DebtBank(worker,stock,target,work);
             if (offer==null) offer=QuoteFuel(worker,stock,planner,target) ??
                 WindRetirement.QuoteOutskirt(worker,stock,target,Phase);
-            if (offer==null || !ConstructionClearance.Fits(worker.factory,offer.Parts)) return false;
+            if (offer==null || !LandingGround.Fits(worker.factory,offer.Parts)) return false;
             var budget=new ConstructionBudget(worker,new SurfaceSupply(worker.planetData,GameMain.history,stock));
             long ticks;
             if (!AutoBuilder.QuoteRoute(worker,budget,offer.Parts,offer.Stand,0,out ticks) || !Phase.Claim()) return false;

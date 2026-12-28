@@ -262,9 +262,30 @@ namespace DspLayoutPlanner
         private IEnumerator<int> detour;
         private Vector3 detourOrigin;
         private SurfaceWalkMap.Path detourResult;
+        // A local hop can outlive this walk. Retain its destination on the flight itself.
+        internal void DescribeHop(string status)
+        {
+            if(flight==null || flight.HopGoal!=null || string.IsNullOrEmpty(status)) return;
+            string line=status.Substring(status.LastIndexOf('\n')+1);
+            int split=line.IndexOf(" 수거",StringComparison.Ordinal);
+            if(split>0)
+            {
+                string item=line.Substring(0,split).Replace("제작과 병행해 ","");
+                int maker=item.IndexOf(" 생산 설비",StringComparison.Ordinal);
+                if(maker>0) item=item.Substring(0,maker);
+                if(item.Length<=30) flight.HopGoal=item+" 수거";
+            }
+            else if(line.Contains("조립기") || line.Contains("작업대")) flight.HopGoal="조립기";
+            else if(line.Contains("연구소")) flight.HopGoal="연구소";
+            else if(line.Contains("벨트")) flight.HopGoal="벨트 설치 지점";
+            else if(line.Contains("풍력")) flight.HopGoal="풍력 발전기 설치 지점";
+            else if(line.Contains("채굴")) flight.HopGoal="채굴 지점";
+            else if(canWork!=null || line.Contains("건설") || line.Contains("부지")) flight.HopGoal="건설 현장";
+        }
+
         internal bool LookingForRoute { get { return detour != null; } }
         internal bool Travelling { get { return flight!=null || plannedFlight!=null || jumping; } }
-        internal bool Driving { get { return issued!=null && player.currentOrder==issued && player.orders.orderCount==0; } }
+        internal bool Driving { get { return fuelWalk!=null ? fuelWalk.Driving : issued!=null && player.currentOrder==issued && player.orders.orderCount==0; } }
         internal static OrderNode Interrupted;
         private OrderNode issued;
         private long deadline;
@@ -275,6 +296,7 @@ namespace DspLayoutPlanner
         private int flightAttempts;
         private bool priced;
         private static SurfaceWalk jumpRequest;
+        internal static void ForgetWalk() { jumpRequest=null; Interrupted=null; }
         private readonly List<Vector3> jumpSites = new List<Vector3>();
         private Vector3? failedJumpSite;
         private bool jumping, airborne;
@@ -348,6 +370,44 @@ namespace DspLayoutPlanner
             interactionRange = range;
         }
 
+        // Keep the original pickup, mining order or worksite intact.
+        // Only a fresh companion leg may take one short side trip.
+        private SurfaceWalk fuelWalk;
+        internal bool FuelFirst(long tick,AutoBuilder owner,ref AutoBuilder.RoadFuel supply)
+        {
+            if(FlightReturn.Owed(player)) return false;
+            if(priced)
+            {
+                if(owner==null) supply.Visit(player,null,null,tick,ref fuelWalk,false);
+                return false;
+            }
+            if(exitingOverlap || player!=AutomationActor.Current || !CompanionTransit.On(planet)) return false;
+            if(fuelWalk==null)
+            {
+                if(supply.Destination!=0 || !supply.SelectFuel(player,owner,null,tick,ref fuelWalk,true,target,false))
+                    return false;
+                supply.Destination=0;
+                deadline=tick+3600;
+            }
+            else supply.Visit(player,owner,null,tick,ref fuelWalk,false);
+            try
+            {
+                if(tick<deadline && fuelWalk.Advance(tick)) return true;
+            }
+            catch(ProductionSiteUnavailable)
+            {
+                UnityEngine.Debug.Log("DSP Layout Planner site search: energy detour blocked tick="+tick);
+            }
+            fuelWalk.Dispose();
+            fuelWalk=null;
+            supply.EndFuelLeg(tick);
+            supply.Visit(player,owner,null,tick,ref fuelWalk,false);
+            // Replan from the fuel stop before issuing any old ground waypoint.
+            plannedFlight=null;
+            retryAt=1;
+            return false;
+        }
+
         // Return true while the native movement order is still active.
         internal bool Advance(long tick)
         {
@@ -362,6 +422,17 @@ namespace DspLayoutPlanner
             // The order was cleared to settle a conflict between two jobs. The
             // way is open, so the same leg is ordered once more.
             if (issued != null && issued == Interrupted) issued = Interrupted = null;
+            if(EnemyGround.Active && AutomationActor.IsCompanion && flight==null && !exitingOverlap &&
+                (CompanionConstruction.Unsafe(player.factory,target) || canWork!=null && CompanionConstruction.Unsafe(player.factory,workCenter)))
+            {
+                bool reached=interactionRange>0 && (player.position-target).sqrMagnitude<=interactionRange*interactionRange ||
+                    canWork!=null && canWork(player.position) || canWork==null && approachRadius<=0 &&
+                    (player.position-target).sqrMagnitude<=ArrivalSquared;
+                if(reached) { CancelOwnOrder(); return false; }
+                Dispose();
+                EnemyGround.Note(player.factory,"far","walk refused");
+                throw new SurfaceRouteUnavailable(EnemyGround.WalkHold);
+            }
             if (!priced)
             {
                 priced = true;
@@ -946,6 +1017,7 @@ namespace DspLayoutPlanner
 
         public void Dispose()
         {
+            if(fuelWalk!=null) { fuelWalk.Dispose(); fuelWalk=null; }
             EndJump();
             CancelDetour();
             if (flight != null) { flight.Dispose(); flight = null; }

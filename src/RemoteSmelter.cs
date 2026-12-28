@@ -190,10 +190,172 @@ namespace DspLayoutPlanner
             return lane.ToArray();
         }
 
+        // One standard three-furnace Diamond row. Both freights use ships
+        // based at home. Keep the passive terminal off the furnace circuit.
+        internal sealed class DiamondRow
+        {
+            internal BuildPreview[] Parts;
+            internal int Next,Failures;
+            internal bool Removing;
+            internal string Refusal="shape";
+            internal Dictionary<int,int> Remaining()
+            {
+                return Removing ? new Dictionary<int,int>() :
+                    Parts.Skip(Next).GroupBy(p=>p.item.ID).ToDictionary(g=>g.Key,g=>g.Count());
+            }
+            internal IEnumerable<int> Search(PlanetFactory f,Dictionary<int,int> kit)
+            {
+                var world=f.planet;
+                var sites=new RemoteMineSite.PowerSites{PackedGeneration=true};
+                for(int n=0;n<160;n++)
+                {
+                    yield return 0;
+                    float angle=137.5f*n*Mathf.Deg2Rad;
+                    var pos=world.aux.Snap(new Vector3(Mathf.Cos(angle),((n*13)%31-15)/32f,
+                        Mathf.Sin(angle)).normalized*world.realRadius,true);
+                    if(EnemyGround.Active && EnemyGround.Near(f,pos,48)) { Refusal="fog"; continue; }
+                    Refusal="shape";
+                    var row=new LayoutPlanner.StationRow(world,pos,2104,0);
+                    if(!row.Generate(60,3,0,0,false,true) || row.Filters.Count!=1 ||
+                        !row.Inputs.ContainsKey(1109) || !row.Products.ContainsKey(1112)) continue;
+                    var plan=row.Layout;
+                    Refusal="terrain or clearance";
+                    if(plan.Any(p=>!p.desc.isInserter && !RemoteMineSite.Dry(f,p)) ||
+                        !LandingGround.Fits(f,plan.ToArray())) continue;
+                    var machines=plan.Where(p=>p.item.ID==2302).ToArray();
+                    if(machines.Length!=3 || plan.Any(p=>p.item.ID!=2104 && p.item.ID!=2302 &&
+                        p.item.ID!=2001 && p.item.ID!=2011)) continue;
+                    var layout=plan.Skip(1).ToList();
+                    Refusal="power coverage";
+                    bool ok=false;
+                    foreach(bool done in RemoteMineSite.ExtendGridSteps(f,machines[1].lpos,layout,
+                        3*RemoteProject.FurnaceLoad(),new List<Vector3>(),row.Tower,true,sites))
+                    {
+                        if(done) ok=true;
+                        else yield return 0;
+                    }
+                    if(!ok) continue;
+                    layout.Insert(0,row.Tower);
+                    var over=layout.GroupBy(p=>p.item.ID).FirstOrDefault(g=>!kit.ContainsKey(g.Key) || g.Count()>kit[g.Key]);
+                    if(over!=null) { Refusal="kit "+over.Key+"x"+over.Count(); continue; }
+                    Refusal="grid or clearance";
+                    if(layout.Any(p=>!RemoteProject.ClearMinePower(f,p)) || !LandingGround.Fits(f,layout.ToArray())) continue;
+                    Parts=layout.OrderBy(p=>p.desc.isInserter ? 2 : p.desc.isBelt ? 1 : 0).ToArray();
+                    yield break;
+                }
+            }
+            internal bool Intact(PlanetFactory f)
+            {
+                if(f==null || f.entityPool==null || f.factorySystem==null || Parts==null || Next>Parts.Length) return false;
+                for(int i=0;i<Next;i++)
+                {
+                    var p=Parts[i];
+                    int id=p.objId;
+                    if(id<=0 || id>=f.entityCursor || f.entityPool[id].id!=id || f.entityPool[id].protoId!=p.item.ID ||
+                        (f.entityPool[id].pos-p.lpos).sqrMagnitude>.01f || FactoryStock.Foreign(f,id)) return false;
+                    if(p.item.ID==2302)
+                    {
+                        int a=f.entityPool[id].assemblerId;
+                        if(a<=0 || a>=f.factorySystem.assemblerCursor || f.factorySystem.assemblerPool[a].recipeId!=60) return false;
+                    }
+                }
+                return true;
+            }
+            // Only an unfinished, idle and untouched plan may be recovered.
+            // A player connection or a configured terminal ends our authority.
+            internal bool Recoverable(PlanetFactory f)
+            {
+                if(Next<=0 || !Intact(f)) return false;
+                var h=RemoteOreStation.Lookup(f,Parts[0].objId);
+                if(h==null || h.storage==null || h.storage.Any(s=>s.itemId!=0 || s.count!=0) ||
+                    h.idleShipCount+h.workShipCount+h.idleDroneCount+h.workDroneCount!=0 ||
+                    f.entityConnPool==null) return false;
+                var ids=new HashSet<int>(Parts.Take(Next).Select(p=>p.objId));
+                foreach(int id in ids)
+                {
+                    if(id>=f.entityConnPool.Length/16) return false;
+                    for(int slot=0;slot<16;slot++)
+                    {
+                        bool sends; int peer,other;
+                        f.ReadObjectConn(id,slot,out sends,out peer,out other);
+                        if(peer!=0 && !ids.Contains(peer)) return false;
+                    }
+                }
+                return true;
+            }
+            internal void Install(PlanetFactory f,Player worker)
+            {
+                var p=Parts[Next];
+                if(!Intact(f) || Next==0 && !LandingGround.Fits(f,Parts) || !RemoteProject.ClearMinePower(f,p) ||
+                    RemoteIndustry.Spendable(worker,p.item.ID)<1 || !p.desc.isInserter && !RemoteMineSite.Dry(f,p))
+                    throw new ProductionSiteUnavailable("remote Diamond plot changed");
+                if(EnemyGround.Active) EnemyGround.Require(f,new[]{p});
+                if(p.desc.isInserter) p.objId=PlaceFuelArm(f,worker,p);
+                else
+                {
+                    int take=p.input!=null ? p.input.objId :
+                        p.desc.isBelt && Next>0 && Parts[Next-1].output==p ? Parts[Next-1].objId : 0;
+                    int send=p.output==Parts[0] ? Parts[0].objId : 0;
+                    if(take>0 && p.input==null) p.input=Parts[Next-1];
+                    p.inputObjId=take; p.outputObjId=send;
+                    ConstructionClearance.Require(f,new[]{p});
+                    UnloadedConstruction.FreeSlot(f,take,p.inputFromSlot,false);
+                    UnloadedConstruction.FreeSlot(f,send,p.outputToSlot,false);
+                    p.objId=RemoteMineSite.Place(f,worker,UnloadedConstruction.Request(f,p),ghost=>{
+                        if(take>0) f.WriteObjectConn(ghost,p.inputToSlot,false,take,p.inputFromSlot);
+                        if(send>0) f.WriteObjectConn(ghost,p.outputFromSlot,true,send,p.outputToSlot);
+                    });
+                }
+                if(p.objId<=0) throw new ProductionSiteUnavailable("remote Diamond placement");
+                Next++;
+            }
+            internal StationComponent Commission(PlanetFactory f,Player worker,StationComponent buyer)
+            {
+                var station=RemoteOreStation.Lookup(f,Parts[0].objId);
+                var outlet=Parts.Single(p=>p.input==Parts[0]);
+                var inlet=Parts.Single(p=>p.output==Parts[0]);
+                inlet.outputObjId=Parts[0].objId;
+                if(station==null || station.storage==null || station.storage.Length<2 ||
+                    station.storage.Any(s=>s.itemId!=0) || !Intact(f) ||
+                    !RemoteOreStation.PaidExport(f,station,inlet.outputToSlot,inlet) ||
+                    !StationFeed.OutputPort(f,station,outlet.inputFromSlot,f.entityPool[outlet.objId].beltId,0))
+                    throw new ProductionSiteUnavailable("remote Diamond berth changed");
+                PlanetaryFreight.BlockWorks.Configure(station,buyer);
+                f.transport.SetStationStorage(station.id,0,1109,2000,ELogisticStorage.None,ELogisticStorage.Demand,worker);
+                f.transport.SetStationStorage(station.id,1,1112,3000,ELogisticStorage.None,ELogisticStorage.Supply,worker);
+                lock(station.storage) station.slots[outlet.inputFromSlot].storageIdx=1;
+                FactoryStock.Changed(f);
+                return station;
+            }
+            internal void Save(PlanetFactory f,BlockRecord record)
+            {
+                if(Parts==null || f==null) return;
+                record.Bytes=ConstructionLedger.Write(new[]{AutoBuilder.BlockPlan(f,Parts,Parts[0].lpos,"Diamond")});
+                record.I=Parts.Take(Next).Select(p=>p.objId).ToArray();
+                record.Add("stage",Failures,Removing ? 1 : 0);
+            }
+            internal static DiamondRow Read(BlockRecord r)
+            {
+                var row=new DiamondRow {Parts=ConstructionLedger.Read(r.Bytes).Single().Parts,Next=r.I.Length};
+                if(row.Parts.Length<10 || row.Parts.Length>120 || row.Next>row.Parts.Length ||
+                    row.Parts[0].item.ID!=2104) throw new System.IO.InvalidDataException("remote Diamond record");
+                var stage=r.Get("stage");
+                if(stage!=null && stage.I.Length==2) { row.Failures=stage.I[0]; row.Removing=stage.I[1]!=0; }
+                for(int i=0;i<row.Next;i++) row.Parts[i].objId=r.I[i];
+                return row;
+            }
+        }
+
+        internal bool MineTrip;
+        internal bool PrivateGrid()
+        {
+            return layout.All(p=>RemoteProject.ClearMinePower(f,p));
+        }
+
         private IEnumerable<int> Search()
         {
             var industry=RemoteIndustry.Current;
-            if (!assembling && industry!=null && industry.Scaling)
+            if (!MineTrip && !assembling && industry!=null && industry.Scaling)
             {
                 var actor=AutomationActor.Current;
                 var stock=FactoryStock.InstallationNeeds(actor.factory);
@@ -248,7 +410,7 @@ namespace DspLayoutPlanner
                 for(var cell=start;cells.Count<12 && grid.Contains(cell);cell=BeltSurfaceGrid.Step(cell,heading))
                 {
                     var point=grid.World(cell);
-                    if(!ConstructionClearance.BeltFits(f,point+point.normalized*0.4f,site.Station) ||
+                    if(!LandingGround.BeltFits(f,point+point.normalized*0.4f,site.Station) ||
                         !RemoteMineSite.Dry(f,new BuildPreview{lpos=point,desc=belt.prefabDesc})) break;
                     cells.Add(cell);
                     if(cells.Count<3 || cells.Count%3!=0 || !SurfaceSupply.OutsideFacility(point,terminal,0.6f)) continue;
@@ -258,7 +420,7 @@ namespace DspLayoutPlanner
                     var tail=spur.Last();
                     var forward=Vector3.ProjectOnPlane(point-spur[spur.Length-2].lpos,point.normalized);
                     tail.lrot=tail.lrot2=Quaternion.LookRotation(forward,point.normalized);
-                    if(!ConstructionClearance.Fits(f,spur) || assembling && !RoomForCharge(spur)) continue;
+                    if(!LandingGround.Fits(f,spur) || assembling && !RoomForCharge(spur)) continue;
                     foreach(int step in FromBelt(0,point,tail.lrot)) yield return step;
                     if(layout!=null) yield break;
                 }
@@ -285,7 +447,7 @@ namespace DspLayoutPlanner
                     yield return 0;
                     var machine=CompactWorkshop.Part(furnace,port.Center,port.Rotation);
                     machine.recipeId=recipe.ID;
-                    if(!RemoteMineSite.Dry(f,machine) || !ConstructionClearance.Fits(f,new[]{machine})) continue;
+                    if(!RemoteMineSite.Dry(f,machine) || !LandingGround.Fits(f,new[]{machine})) continue;
                     var tap=CompactWorkshop.Part(arm,position,Quaternion.LookRotation(port.Direction,position.normalized));
                     tap.inputObjId=id; tap.inputFromSlot=-1; tap.inputToSlot=1;
                     if(spur!=null) tap.input=spur.Last();
@@ -293,7 +455,7 @@ namespace DspLayoutPlanner
                     tap.filterId=ore; tap.parameters=new[]{port.Span}; tap.paramCount=1;
                     var obstacle=new[]{machine,tap};
                 var assembly=spur==null?obstacle:spur.Concat(obstacle).ToArray();
-                if(assembling ? !RoomForCharge(assembly) : !ConstructionClearance.Fits(f,assembly)) continue;
+                if(assembling ? !RoomForCharge(assembly) : !LandingGround.Fits(f,assembly)) continue;
                     foreach(int step in Connect(machine,tap,sockets))
                     {
                         if(layout!=null) yield break;
@@ -315,7 +477,7 @@ namespace DspLayoutPlanner
                 var p=grid.World(cell);
                 return clear[cell]=SurfaceSupply.OutsideFacility(p,machine,0.45f) &&
                     (spur==null || !spur.Any(tile=>(tile.lpos-p).sqrMagnitude<0.85f)) &&
-                    ConstructionClearance.BeltFits(f,p+p.normalized*0.4f,site.Station) &&
+                    LandingGround.BeltFits(f,p+p.normalized*0.4f,site.Station) &&
                     RemoteMineSite.Dry(f,new BuildPreview{lpos=p,desc=belt.prefabDesc});
             };
             var outputs=Enumerable.Range(0,sockets.Length).Where(k=>k!=tap.outputToSlot)
@@ -365,7 +527,7 @@ namespace DspLayoutPlanner
                         parts.AddRange(run);
                         parts.Add(tap);
                         parts.Add(export);
-                        if(!ConstructionClearance.Fits(f,parts.ToArray())) continue;
+                        if(!LandingGround.Fits(f,parts.ToArray())) continue;
                         clearances++;
                     if(assembling)
                     {
@@ -376,7 +538,23 @@ namespace DspLayoutPlanner
                     }
                         long work=machine.desc.workEnergyPerTick+2*arm.prefabDesc.workEnergyPerTick;
                         int lengths=parts.Count;
-                        if(!RemoteMineSite.ExtendGrid(f,machine.lpos,parts,work,new List<Vector3>(),terminal))
+                        if(MineTrip)
+                        {
+                            powerSites.PackedGeneration=true;
+                            bool ready=false;
+                            for(int pass=0;pass<2 && !ready;pass++)
+                            {
+                                if(parts.Count>lengths) parts.RemoveRange(lengths,parts.Count-lengths);
+                                foreach(bool done in RemoteMineSite.ExtendGridSteps(f,machine.lpos,parts,work,
+                                    new List<Vector3>(),terminal,pass!=0,powerSites))
+                                {
+                                    if(done) { ready=true; break; }
+                                    yield return 0;
+                                }
+                            }
+                            if(!ready || parts.Any(p=>!RemoteProject.ClearMinePower(f,p))) continue;
+                        }
+                        else if(!RemoteMineSite.ExtendGrid(f,machine.lpos,parts,work,new List<Vector3>(),terminal))
                         {
                             if(f.planet.windStrength<=0 || !GameMain.history.ItemUnlocked(2201)) continue;
                             if(parts.Count>lengths) parts.RemoveRange(lengths,parts.Count-lengths);
@@ -463,7 +641,7 @@ namespace DspLayoutPlanner
             if(Bill.Any(e=>worker.package.GetItemCount(e.Key)<e.Value))return false;
             if(layout.Any(p=>!p.desc.isInserter && !RemoteMineSite.Dry(f,p)))
                 throw new ProductionSiteUnavailable("원격 제련소의 설치 지형이 변경됐습니다.");
-            ConstructionClearance.RequireUnpaid(f,layout);
+            LandingGround.RequireUnpaid(f,layout);
             var tail=layout.Last(p=>p.desc.isBelt);
             // Walk checks the reciprocal graph. Also pin the original miner
             // lane's terminal socket, which can change without changing tile IDs.

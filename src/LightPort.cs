@@ -162,7 +162,7 @@ namespace DspLayoutPlanner
                     terminal.slots[branch.SendSlot].beltId!=option.Factory.entityPool[tail].beltId ||
                     !PhotonSupply.SetMode(option.Factory,machine.objId,machine))
                     throw new ProductionSiteUnavailable("원격 광선 수신기와 물류 입구를 확인합니다.");
-                option.Factory.transport.SetStationStorage(terminal.id,option.Slot,PhotonSupply.Item,option.Batch,
+                option.Factory.transport.SetStationStorage(terminal.id,option.Slot,PhotonSupply.Item,ImportStationPower.SlotLimit(option.Batch),
                     ELogisticStorage.None,ELogisticStorage.Supply,worker);
                 FactoryStock.Changed(option.Factory);
                 FactoryStock.Changed(worker.factory);

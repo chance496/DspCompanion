@@ -84,6 +84,13 @@ namespace DspLayoutPlanner
             return true;
         }
 
+        private bool FootFits(PrefabDesc desc,Vector3 pos,List<Vector3> wet)
+        {
+            Vector3 ground;
+            if(TryDryGround(pos,out ground)) return !SurfaceGround.Sunk(planet,desc,ground);
+            return SupportPoint(pos,wet);
+        }
+
         private bool PrepareCoast(long tick)
         {
             var work=coast.Strokes[coastalStep];
@@ -104,7 +111,7 @@ namespace DspLayoutPlanner
             var parts=steps.SelectMany(group=>group).ToArray();
             var pool=GameMain.statistics.production.factoryStatPool;
             var stat=factory.index>=0 && factory.index<pool.Length ? pool[factory.index] : null;
-            if(stat==null || !ConstructionClearance.Fits(factory,parts) ||
+            if(stat==null || !LandingGround.Fits(factory,parts) ||
                 player.package.GetItemCount(FoundationWork.Item)<coast.Strokes.Skip(coastalStep).Sum(s=>s.Tiles) ||
                 !work.TryApply(player,stat.consumeRegister))
                 throw new ProductionSiteUnavailable("토대·모래 또는 매립 예정지 변경으로 공장 위치를 다시 확인합니다.");

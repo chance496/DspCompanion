@@ -105,7 +105,7 @@ namespace DspLayoutPlanner
                 return;
             }
             long tick = GameMain.gameTick;
-            if (tick < nextTick) return;
+            if (tick < nextTick || MuzzleClearance.WaitForGround(factory)) return;
             nextTick = tick + 60;
             int count = 0, capacity = 0;
             if (box == null)

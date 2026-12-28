@@ -22,7 +22,15 @@ namespace DspLayoutPlanner
             }
         }
         internal static StarData Star { get { return IsCompanion && Planet!=null ? Planet.star : GameMain.localStar; } }
-        internal static bool Away { get { return IsCompanion && Planet!=null && Planet!=GameMain.localPlanet; } }
+        internal static bool Away
+        {
+            get
+            {
+                // Planet already falls back to the local planet outside a worker scope.
+                var world=Planet;
+                return world!=null && world!=GameMain.localPlanet;
+            }
+        }
         internal static Player ForGame(GameData game)
         {
             return executing != null && executing.controller.gameData == game ? executing : game.mainPlayer;

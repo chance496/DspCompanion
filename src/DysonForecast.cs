@@ -593,6 +593,31 @@ namespace DspLayoutPlanner
                 ResearchMaterials(stress, stress.GetHashNeeded(level + step), new HashSet<int>());
         }
 
+        // Component slots recycle independently. Restore entity order for
+        // equal-score sites, ownership checks and floating point accumulation.
+        internal static List<int> LaunchEntities(PlanetFactory f,int type)
+        {
+            var ids=new List<int>();
+            var sys=f.factorySystem;
+            if(sys==null || f.entityPool==null) return ids;
+            if(type==Silo && sys.siloPool!=null)
+                for(int i=1;i<sys.siloCursor && i<sys.siloPool.Length;i++)
+                {
+                    int id=sys.siloPool[i].entityId;
+                    if(sys.siloPool[i].id==i && id>0 && id<f.entityCursor && id<f.entityPool.Length &&
+                        f.entityPool[id].id==id && f.entityPool[id].siloId==i && f.entityPool[id].protoId==type) ids.Add(id);
+                }
+            if(type==Ejector && sys.ejectorPool!=null)
+                for(int i=1;i<sys.ejectorCursor && i<sys.ejectorPool.Length;i++)
+                {
+                    int id=sys.ejectorPool[i].entityId;
+                    if(sys.ejectorPool[i].id==i && id>0 && id<f.entityCursor && id<f.entityPool.Length &&
+                        f.entityPool[id].id==id && f.entityPool[id].ejectorId==i && f.entityPool[id].protoId==type) ids.Add(id);
+                }
+            ids.Sort();
+            return ids;
+        }
+
         private static HashSet<int> FindLaunchEquipment(StarData star)
         {
             var present = new HashSet<int>();
@@ -601,12 +626,8 @@ namespace DspLayoutPlanner
                 PlanetFactory factory = planet.factory;
                 if (factory == null)
                     continue;
-                for (int id = 1; id < factory.entityCursor; id++)
-                {
-                    EntityData entity = factory.entityPool[id];
-                    if (entity.id == id && (entity.protoId == Silo || entity.protoId == Ejector))
-                        present.Add(entity.protoId);
-                }
+                if(!present.Contains(Silo) && LaunchEntities(factory,Silo).Count>0) present.Add(Silo);
+                if(!present.Contains(Ejector) && LaunchEntities(factory,Ejector).Count>0) present.Add(Ejector);
             }
             return present;
         }

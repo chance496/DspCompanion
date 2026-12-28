@@ -4,6 +4,94 @@ namespace DspLayoutPlanner
 {
     internal static class FuelBudget
     {
+        // PlayerMove_Walk charges for the requested stride, then caps velocity.
+        internal static float PaidSpeed(float speed,float paid)
+        {
+            return paid<.99f ? Math.Min(speed,2f) : speed;
+        }
+
+        // Allow a full crossing of a starter planet (about 53 MJ on
+        // foot) plus work on either side. A charged core is not fuel.
+        internal static bool RoadReserve(double stored,double charge,double work)
+        {
+            return work>0 && (stored<work || stored-charge<work/3);
+        }
+
+        // Stored heat does not help an empty battery: the reactor's power is
+        // the limit, and coal gives the least of it.
+        internal static bool Hungry(double charge,double capacity,double bonus)
+        {
+            return capacity>0 && charge<capacity*.25 && bonus<.3;
+        }
+
+        // Seconds of way that the additional power of a better load is worth.
+        // A stack of graphite adds 225 MJ to what coal would give meanwhile.
+        internal static double BetterFuelWay(double joules,double bonus,double now)
+        {
+            return bonus-now<.3 ? 0 : Math.Min(30,30*Math.Max(0,joules)*(bonus-now)/(1+bonus)/225e6);
+        }
+
+        internal static int RoadLoad(int room,int stock,int keep)
+        {
+            return Math.Max(0,Math.Min(room,stock-Math.Max(0,keep)));
+        }
+
+        internal static double RoadScore(double bonus,double joules,double seconds)
+        {
+            // Prefer charging power for a useful load, not a distant remnant.
+            return Math.Max(0,1+bonus)*Math.Min(800e6,Math.Max(0,joules))/(120+Math.Max(0,seconds));
+        }
+
+        // Price one minute at the job and a walk back to the nearest
+        // stocked source. A planned flight must also pay takeoff and landing.
+        internal static double LegReserve(double meters,double back,double speed,double walkWatts,double flight,double workWatts)
+        {
+            double perMeter=Math.Max(0,walkWatts)*Math.Max(1,speed/6)/Math.Max(.1,speed);
+            return Math.Max(Math.Max(0,meters)*perMeter,flight)+Math.Max(0,back)*perMeter+
+                60*Math.Max(1e6,workWatts);
+        }
+
+        internal static bool FuelFirst(double stored,double need,double distance,double back,bool forging)
+        {
+            if(distance>80 || stored>=need) return false;
+            return forging ? distance<=40 : back>=distance+32;
+        }
+
+        // A small remainder is worth taking in reach. For a separate
+        // trip require a useful load and compare travel with the coal stop.
+        internal static bool PreferGraphite(double seconds,double coalSeconds,double joules)
+        {
+            return joules>0 && (seconds<=0 || joules>=100e6 && seconds<=coalSeconds*1.25+2);
+        }
+
+        internal static int CoalWait(int units,double rate,double watts,double heat,double travel)
+        {
+            if(units<=0 || heat<=0 || travel<=0) return 0;
+            double net=rate-60*Math.Max(0,watts)/heat;
+            if(net<=0 || 60*units/net>2*travel) return 0;
+            return (int)Math.Min(36000,Math.Floor(120*travel));
+        }
+
+        internal static int CoalRoom(int room,int stack,bool graphite)
+        {
+            return graphite ? Math.Max(0,room-stack) : room;
+        }
+
+        // Incidental bag contents can belong to another job. Send the
+        // bench for a full parcel, or release a real pickup after a short
+        // review window. At the source there is no extra outbound trip.
+        internal static bool StoneParcel(int available,int due,bool released)
+        {
+            return available>0 && (available>=due || released);
+        }
+
+        internal static int PumpWait(int missing,int period,int speed)
+        {
+            // One bounded service window, using the native pump period.
+            if(missing<=0 || speed<=0 || period<=0) return 0;
+            return (int)Math.Min(2400L,120L+((long)missing*period+speed-1)/speed);
+        }
+
         internal static double ReserveTarget(double coreCapacity, double operationWatts)
         {
             return Math.Max(coreCapacity, Math.Max(0, operationWatts) * 60);

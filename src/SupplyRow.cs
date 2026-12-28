@@ -12,12 +12,11 @@ namespace DspLayoutPlanner
     {
         internal static bool FreeTile(PlanetData planet,Vector3 belt,List<BuildPreview> machines)
         {
-            Vector3 ground;
             var probe=belt+belt.normalized*0.4f;
             const int mask=(1<<(int)Layer.BuildingCollider)|(1<<(int)Layer.BuildPreview)|
                 (1<<(int)Layer.Prebuild)|(1<<(int)Layer.Vein);
-            return SurfaceGround.TryDry(planet,belt,out ground) && machines.All(m=>SurfaceSupply.OutsideFacility(belt,m)) &&
-                ConstructionClearance.BeltFits(planet.factory,probe,0) &&
+            return SurfaceGround.CarriesBelt(planet,belt) && machines.All(m=>SurfaceSupply.OutsideFacility(belt,m)) &&
+                LandingGround.BeltFits(planet.factory,probe,0) &&
                 !ConstructionClearance.CheckSphere(probe,0.48f,mask,QueryTriggerInteraction.Collide);
         }
 

@@ -97,9 +97,11 @@ namespace DspLayoutPlanner
                 int served=0;
                 foreach (int count in lab.served) served+=count;
                 long dt=now-Tick;
-                if (Tick==0 || dt<=0 || dt>1 || hashes<Hash)
+                // A trip of the companion leaves some seconds out. They are
+                // not counted, and what was measured before them stays.
+                if (Tick==0 || dt<=0 || dt>3600 || hashes<Hash)
                 { History.Clear(); Current=null; Started=false; }
-                else if (Started)
+                else if (Started && dt==1)
                 {
                     if (Current==null) Current=new Minute { Start=Tick };
                     var m=Current;
@@ -112,7 +114,7 @@ namespace DspLayoutPlanner
                     if (power>=.95) m.Power+=dt;
                     if (lab.produced[0]==0) m.Room+=dt;
                     if (!lab.replicating && lab.produced[0]==0 && power>=.95) m.Dry+=dt;
-                    if (now-m.Start>=3600)
+                    if (m.Requested>=3600)
                     {
                         if (History.Count==10) History.Dequeue();
                         History.Enqueue(m);
@@ -279,7 +281,8 @@ namespace DspLayoutPlanner
                     served+=lab.matrixServed[index];
                     identity=unchecked(identity*31+lab.entityId);
                 }
-                bool intact=row.Tick+1==tick && identity==row.Topology;
+                bool step=row.Tick+1==tick;
+                bool intact=row.Tick>0 && tick>row.Tick && tick-row.Tick<=3600 && identity==row.Topology;
                 bool same=row.Tech==Topic && row.Level==Level && Hashes>=row.LastHashes;
                 if (!intact || !same || !working && !row.Blocked)
                 {
@@ -288,7 +291,7 @@ namespace DspLayoutPlanner
                     row.Restart();
                 }
                 if (made>0 && row.FirstOutput==0) row.FirstOutput=tick;
-                if (intact && same && row.FirstOutput>0 && tick>row.FirstOutput)
+                if (step && intact && same && row.FirstOutput>0 && tick>row.FirstOutput)
                 {
                     int k=tech!=null && tech.IsLabTech && tech.Items!=null ? Array.IndexOf(tech.Items,item) : -1;
                     long hashes=k<0 ? 0 : Hashes-row.LastHashes;
@@ -1597,7 +1600,7 @@ namespace DspLayoutPlanner
                 !history.ItemUnlocked(2901) || !history.RecipeUnlocked(27) || player.factory!=home.factory) return false;
             nextTierSurvey=tick+900;
             if (active.Items.Any(item=>MissingItems(active,item)>ResearchStock(item)) &&
-                !(Scaling && (!history.TechUnlocked(1605) && PaidLaunchTicks(active)>=1200 ||
+                !(Scaling && (!history.TechUnlocked(1605) && (Phase!=null || PaidLaunchTicks(active)>=1200) ||
                     history.TechUnlocked(1312) && !history.TechUnlocked(1141) && !expansion.KitDue() &&
                     StationSupply.HasOwnedHub(home) && PaidLaunchTicks(active)>=7200)))
             {
@@ -1735,7 +1738,7 @@ namespace DspLayoutPlanner
             internal long SourceGeneration;
             internal readonly CompanionSupport.MatrixTransfer Receipt=new CompanionSupport.MatrixTransfer();
             internal SurfaceWalk Walk;
-            internal long Until;
+            internal long Until,Since;
             public void Dispose()
             {
                 if (Walk!=null) Walk.Dispose();
@@ -1752,6 +1755,7 @@ namespace DspLayoutPlanner
             internal SurfaceWalk Walk;
             public void Dispose() { if (Walk!=null) Walk.Dispose(); Walk=null; }
         }
+        private AutoBuilder.RoadFuel studyFuel;
         private FeedRun feedRun;
         private long nextFeedSurvey, nextUnpaid;
         private void ObserveUnpaid(long tick)
@@ -1805,6 +1809,7 @@ namespace DspLayoutPlanner
                 if (feedQuarantined || !Parity(f.entityPool[g.Entity],g) || LDB.items.Select(g.Item).IsFluid ||
                     !P.Funded(cycle,id=>FreeFeed(id)+(id==g.Item ? MallStock.OwnedReserves(f,id)
                         .Select(b=>MallStock.LivePickupCount(f,b)).DefaultIfEmpty().Max() : 0))) continue;
+                if(g.Count>AutoBuilder.ManualRoom(f,g.Entity,g.Item)) continue;
                 int pickup=Math.Max(0,g.Count-FreeFeed(g.Item));
                 var box=pickup==0 ? null : MallStock.OwnedReserves(f,g.Item).FirstOrDefault(b=>MallStock.LivePickupCount(f,b)>=pickup);
                 if (pickup>0 && (box==null || ReactorFuel.Room(player.package,LDB.items.Select(g.Item))<pickup) || !Phase.Claim()) continue;
@@ -1820,7 +1825,9 @@ namespace DspLayoutPlanner
             {
                 if (Phase==null || tick>=run.Until || Support==null || !Support.Enabled || active==null ||
                     active.ID!=run.Topic || Phase.Topic!=run.Topic || Phase.Level!=run.Level) return false;
-                if (SurfaceWalk.Pending(ref run.Walk,tick)) { pending=true; return true; }
+                if (run.Walk!=null && run.Walk.FuelFirst(tick,null,ref studyFuel))
+                { run.Until++; pending=true; return true; }
+                if (run.Walk!=null && SurfaceWalk.Pending(ref run.Walk,tick)) { pending=true; return true; }
                 var f=player.factory;
                 var target=run.Trace.Request;
                 if (!AutoBuilder.CanStartSurfaceOrder(player) || !target.Matches(f) ||
@@ -2732,8 +2739,9 @@ namespace DspLayoutPlanner
 
         private bool TryFeedMatrixLine(long tick)
         {
-            if (ProtectBatch) return false;
+            if (ProtectBatch || studyRoutes!=null || labBuilder!=null && labBuilder.BuildingStudyBelt && !labBuilder.StockParked) return false;
             if (KeepLinesFed(tick)) return true;
+            if (studyRoutes!=null) return false;
             if (!AutomationActor.IsCompanion || tick<matrixScanAt || active==null || !active.IsLabTech ||
                 active.Items==null || active.ID!=history.currentTech || home!=AutomationActor.Planet ||
                 player.factory!=home.factory || fetchingResearchStock || labRecovery!=null || launch!=null ||
@@ -2751,6 +2759,7 @@ namespace DspLayoutPlanner
                 nextMatrixLab++;
                 matrixWaitSince=tick;
             }
+            int blueWaits=-1;
             for (int i=0;i<Math.Min(64,labs);i++)
             {
                 if (nextMatrixLab>labs) nextMatrixLab=1;
@@ -2765,6 +2774,11 @@ namespace DspLayoutPlanner
                 if (Array.IndexOf(active.Items,product)<0 || !history.RecipeUnlocked(unit.recipeId)) continue;
                 long deficit=MissingItems(active,product)-ResearchStock(product);
                 if (deficit<=0) continue;
+                if (product==6001)
+                {
+                    if (blueWaits<0) blueWaits=BlueCanWait() ? 1 : 0;
+                    if (blueWaits==1) continue;
+                }
                 if (matrixWaitKey!=target.Key)
                 {
                     matrixWaitKey=target.Key;
@@ -2787,6 +2801,7 @@ namespace DspLayoutPlanner
                     matrixWaitKey=0;
                     return AdvanceMatrixRun(tick);
                 }
+                if (studyRoutes!=null) return false;
                 int amount=MatrixInputCount(unit,target.Item,deficit);
                 var source=player.package.GetItemCount(target.Item)>0 ? null :
                     MallStock.StudySources(f,target.Item)
@@ -2824,6 +2839,13 @@ namespace DspLayoutPlanner
                     bool separate=(target.Position-from).sqrMagnitude>16f*16f;
                     amount=ResearchSupply.InputPickup(amount,deficit,data.requireCounts[slot],data.productCounts[0],
                         unit.served[slot],target.Demand,LDB.items.Select(target.Item).StackSize,separate);
+                    if (amount>0 && separate && product<=6003 && source!=null && !parcel &&
+                        data.requires.All(id=>id==target.Item || MatrixBuffers.FedLab(f,unit.entityId,id)))
+                    {
+                        long cycles=1+(deficit-1)/data.productCounts[0];
+                        int room=ReactorFuel.Room(player.package,LDB.items.Select(target.Item));
+                        amount=(int)Math.Min(Math.Min(room,source.PickupCount(f)),cycles*data.requireCounts[slot]-unit.served[slot]);
+                    }
                 }
                 matrixRun=new MatrixRun { Tech=active.ID, Target=target, Product=product, Amount=amount,
                     Source=source, Finished=finished, MatrixParcel=parcel,
@@ -2890,6 +2912,7 @@ namespace DspLayoutPlanner
             return Math.Min(10*proto.StackSize,ReactorFuel.Room(player.package,proto)-3*proto.StackSize);
         }
 
+        private readonly Dictionary<int,int> askedChest=new Dictionary<int,int>();
         private bool PlanRefill(PlanetFactory f,MallStock.Box to,int product,long tick)
         {
             if (to==null || to.Exports<1 || to.UnfilteredExport || SurfaceWalk.UnreachableDepot(f,to.Entity)) return false;
@@ -2899,14 +2922,79 @@ namespace DspLayoutPlanner
                 stock>=LowFeed) return false;
             int room=Math.Min(BulkRoom(proto),capacity-stock);
             if (room<proto.StackSize) return false;
-            var from=MallStock.StudySources(f,to.Item).Where(b=>b.Entity!=to.Entity && !handFed.ContainsKey(b.Entity) &&
+            var stocks=MallStock.StudySources(f,to.Item).Where(b=>b.Entity!=to.Entity && !handFed.ContainsKey(b.Entity) &&
                 b.PickupCount(f)>=3*proto.StackSize).OrderByDescending(b=>Math.Min(room,b.PickupCount(f)-proto.StackSize))
-                .ThenBy(b=>(f.entityPool[b.Entity].pos-player.position).sqrMagnitude).FirstOrDefault();
+                .ThenBy(b=>(f.entityPool[b.Entity].pos-player.position).sqrMagnitude).ToArray();
+            var from=stocks.FirstOrDefault();
             if (from==null) return false;
+            // Prefer a permanent second inlet over repeated bulk refills of a
+            // production box. An exporting or shared source can only spare stock.
+            if (Scaling && physicalLayerOnly && product>=6001 && product<=6003 && !StationSupply.HasOwnedHub(home) &&
+                !from.Shelf && from.Dock==0 && from.CanBranch(f) && FactoryStock.Generation(f,from.Entity)>0 &&
+                FactoryStock.Generation(f,to.Entity)>0 && !MatrixBuffers.Reserved(f,from.Entity))
+            {
+                var key=Tuple.Create(to.Entity,to.Item);
+                long next;
+                if (labBuilder==null && StudyLinkSpace() && (!nextLabInletSurvey.TryGetValue(key,out next) || tick>=next) &&
+                    !MatrixBuffers.FedBox(f,to.Entity,to.Item,2))
+                {
+                    nextLabInletSurvey[key]=tick+36000;
+                    studyRoutesAt=GameMain.gameTick;
+                    // The last search began at this chest and found no way. Ask another one.
+                    int asked;
+                    var start=!askedChest.TryGetValue(to.Entity,out asked) || asked!=from.Entity ? from :
+                        stocks.FirstOrDefault(b=>b.Entity!=asked && !b.Shelf && b.Dock==0 && b.CanBranch(f) &&
+                            FactoryStock.Generation(f,b.Entity)>0 && !MatrixBuffers.Reserved(f,b.Entity)) ?? from;
+                    if (start!=from) Debug.Log("DSP Layout Planner site search: other chest tick="+tick+" item="+to.Item+
+                        " to="+to.Entity+" from="+start.Entity+" closed="+from.Entity);
+                    askedChest[to.Entity]=start.Entity;
+                    studyRoutes=SurveyStudyLink(key,new SurfaceSupply(home,history).StudyRoutes(null,to.Item,
+                        KnownSources(),0,null,to,start));
+                    studySweep=true;
+                    return false;
+                }
+                if (stock>0) return false;
+            }
+            if (product==6001)
+            {
+                long blue=BlueInBoxes(f);
+                if (blue>=2000 || BlueCanWait() && (blue>=400 || MatrixBuffers.FedBox(f,to.Entity,to.Item))) return false;
+            }
             matrixRun=new MatrixRun { Tech=active==null ? 0 : active.ID, Product=product, Source=from, Restock=to, Bulk=true,
                 Amount=Math.Min(room,from.PickupCount(f)-proto.StackSize),
                 DestinationGeneration=FactoryStock.Generation(f,to.Entity), Until=tick+10800 };
             return true;
+        }
+
+        // Every box counts, also one a belt draws from: those feed the study towers.
+        private static long BlueInBoxes(PlanetFactory f)
+        {
+            long n=0;
+            foreach (var b in MallStock.In(f))
+            {
+                if (b.Item!=6001) continue;
+                var stock=b.Find(f);
+                if (stock!=null) n+=stock.GetItemCount(6001);
+            }
+            return n;
+        }
+
+        // From the first interstellar station on, blue cubes are made in surplus and a later color decides when a
+        // study ends. While one is further behind, a line of blue cubes waits for its belt.
+        private bool BlueCanWait()
+        {
+            if (!history.TechUnlocked(1605) || active==null || !active.IsLabTech || active.Items==null) return false;
+            long need=MissingItems(active,6001);
+            double mine=need<=0 ? double.MaxValue : ResearchStock(6001)/(double)need;
+            foreach (int id in active.Items)
+            {
+                if (id==6001 || Array.IndexOf(LabComponent.matrixIds,id)<0) continue;
+                long open=MissingItems(active,id);
+                if (open<=0) continue;
+                long stock=ResearchStock(id);
+                if (stock<open && stock/(double)open<mine) return true;
+            }
+            return false;
         }
 
         // Every own box that a line of cubes draws from.
@@ -2957,6 +3045,7 @@ namespace DspLayoutPlanner
                     continue;
                 }
                 if (PlanRefill(f,to,fed.Value.Product,tick)) return AdvanceMatrixRun(tick);
+                if (studyRoutes!=null) return false;
             }
             return false;
         }
@@ -3022,9 +3111,17 @@ namespace DspLayoutPlanner
             int input=Array.IndexOf(data.requires,item);
             if (input<0 || data.productCounts==null || data.productCounts.Length!=1 || data.productCounts[0]<=0) return 0;
             long cycles=1+(deficit-1)/data.productCounts[0];
-            // Do not overfill the lab beyond what its other inputs can process.
+            // A few sets in the lab imply a continuing supply only when
+            // the corresponding material also has an incoming sorter.
+            var worker=AutomationActor.Current;
+            var f=worker==null ? null : worker.factory;
             for(int i=0;i<data.requires.Length;i++)
-                if (i!=input) cycles=Math.Min(cycles,lab.served[i]/data.requireCounts[i]);
+            {
+                if (i==input) continue;
+                long sets=lab.served[i]/data.requireCounts[i];
+                if (sets<1 || f==null || !MatrixBuffers.FedLab(f,lab.entityId,data.requires[i]))
+                    cycles=Math.Min(cycles,sets);
+            }
             return (int)Math.Max(0,Math.Min(ResearchSupply.DeliveryBatch,cycles*data.requireCounts[input]-lab.served[input]));
         }
 
@@ -3078,15 +3175,27 @@ namespace DspLayoutPlanner
             return AdvanceMatrixRun(tick);
         }
 
+        internal int MatrixParcelReserve(Player worker,int item)
+        {
+            var run=matrixRun;
+            if (worker!=player || run==null || run.Source!=null || run.Finished!=null ||
+                GameMain.gameTick>run.Until) return 0;
+            return (run.Restock!=null ? run.Restock.Item : run.Target!=null ? run.Target.Item : 0)==item ?
+                Math.Max(0,run.Amount) : 0;
+        }
+
         private bool AdvanceMatrixRun(long tick)
         {
             var run=matrixRun;
             var target=run.Target;
             var f=player.factory;
             bool moving=false;
+            if (run.Since==0) run.Since=tick;
             try
             {
-                if (SurfaceWalk.Pending(ref run.Walk,tick)) { moving=true; return true; }
+                if (run.Walk!=null && run.Walk.FuelFirst(tick,null,ref studyFuel))
+                { run.Until++; moving=true; return true; }
+                if (run.Walk!=null && SurfaceWalk.Pending(ref run.Walk,tick)) { moving=true; return true; }
                 if (run.Bulk) return CarryBulk(run,f,tick,out moving);
                 if (run.Restock!=null) return CarryMetal(run,f,tick,out moving);
                 if (run.MatrixParcel && (feedQuarantined || !SharedShift || !StressShift(tick,run.Tech) ||
@@ -3101,6 +3210,12 @@ namespace DspLayoutPlanner
                     OpeningYellowDebt() : MissingItems(active,run.Product)-ResearchStock(run.Product);
                 if (run.Diamond!=null || run.RefillMachine) deficit=ScaleDeficit(run.Product);
                 if (deficit<=0) return false;
+                if(run.RefillMachine || run.Motor || run.Crystal || run.Processors || target.Lab>0)
+                {
+                    int room=AutoBuilder.ManualRoom(f,target.Entity,target.Item);
+                    if(room<=0) return false;
+                    run.Amount=Math.Min(run.Amount,room);
+                }
                 for(int step=0;step<2;step++)
                 {
                     var box=run.Source;
@@ -3325,11 +3440,20 @@ namespace DspLayoutPlanner
                 var receipt=run.Receipt;
                 receipt.Destination=target.Entity;
                 receipt.BagBefore=player.package.GetItemCount(target.Item);
+                if (receipt.Collected>receipt.BagBefore)
+                {
+                    Debug.Log("DSP Layout Planner site search: parcel shrunk tick="+tick+" item="+target.Item+
+                        " collected="+receipt.Collected+" carried="+receipt.BagBefore+" source="+receipt.Source);
+                    receipt.Collected=receipt.BagBefore;
+                    if (receipt.Collected==0) return false;
+                }
                 receipt.LabBefore=unit.served[slot];
                 int budget=FactoryExpansion.FreeForMatrix(run.Amount,receipt.BagBefore,
                     expansion.BandClaim(target.Item));
                 int delivered=FeedMatrix(player,target,deficit,budget);
                     if (delivered==0) return false;
+                    Debug.Log("DSP Layout Planner site search: matrix rescue tick="+tick+" lab="+target.Entity+
+                        " item="+target.Item+" units="+delivered);
                     if (Support!=null)
                     {
                     receipt.Delivered=delivered;
@@ -3353,6 +3477,10 @@ namespace DspLayoutPlanner
                     run.Dispose();
                     matrixRun=null;
                     matrixScanAt=tick+600;
+                    // The site that was left gets its share of the time before the next walk.
+                    if ((run.Product==6001 || run.Product==6002) && !run.Bulk && target!=null && target.Lab>0 && (HasSiteWork ||
+                        labBuilder!=null || research!=null && research.HasCommittedConstruction))
+                        matrixScanAt=Math.Max(matrixScanAt,tick+BuildingTurn(tick-run.Since));
                 }
             }
         }

@@ -53,12 +53,15 @@ namespace DspLayoutPlanner
 
         internal static long CountReserves(PlanetFactory factory,int item,Func<int,bool> exclude,IEnumerable<Box> boxes)
         {
-            return boxes.Where(b => (exclude==null || !exclude(b.Entity)) &&
-                !AutoBuilder.LogisticsBench.Reserved(factory,b.Entity)).Sum(b => {
-                var stock = b.Find(factory);
-                return stock == null ? 0L : FactoryStock.Generation(factory,b.Entity)>0 &&
+            long count=0;
+            foreach(var b in boxes)
+            {
+                if(exclude!=null && exclude(b.Entity) || AutoBuilder.LogisticsBench.Reserved(factory,b.Entity)) continue;
+                var stock=b.Find(factory);
+                if(stock!=null) count+=FactoryStock.Generation(factory,b.Entity)>0 &&
                     PlayerStock.Allowed(factory,b.Entity,item) ? stock.GetItemCount(item) : b.PickupCount(factory);
-            }) + PlayerStock.ShelfCount(factory,item);
+            }
+            return count+PlayerStock.ShelfCount(factory,item);
         }
 
         internal static long CollectableCount(PlanetFactory factory, int item)
@@ -72,6 +75,8 @@ namespace DspLayoutPlanner
                 !SurfaceWalk.UnreachableDepot(factory,b.Entity)).Sum(b =>
             {
                 int count = b.PickupCount(factory);
+                if(count>0 && RemoteProject.BuyingKit!=null &&
+                    AutoBuilder.PickupParked(factory,AutomationActor.Current,b.Entity,GameMain.gameTick)) return 0L;
                 return b.Exports == 0 || count >= 12 ? (long)count : 0;
             }) + PlayerStock.ShelfCount(factory,item,excludeEntity);
         }
@@ -173,13 +178,43 @@ namespace DspLayoutPlanner
             return taken;
         }
 
+        // Fuel may be drawn down to the fuel floor of a line's chest, below the limit of other pickups.
+        internal static int TakeFuel(Player player, Box box, int requested)
+        {
+            var factory = player.factory;
+            if (box.Shelf) return PlayerStock.TakeShelf(player,box,requested);
+            var stock = box.Find(factory);
+            if (stock == null || (factory.entityPool[box.Entity].pos - player.position).sqrMagnitude > 64f) return 0;
+            requested = Math.Min(requested, LiveFuelCount(factory, box));
+            int taken = Transfer(stock, player.package, box.Item, requested);
+            FactoryStock.Collected(factory, stock, box.Item, taken);
+            return taken;
+        }
+
         internal static int LivePickupCount(PlanetFactory factory, Box box)
         {
             if (factory==null || factory.factoryStorage==null || box==null) return 0;
             if (box.Shelf || !box.FeedsAnotherLine(factory)) return box.PickupCount(factory);
             FactoryStock.BeforePickup(factory,"LivePickupCount");
             var live = In(factory).FirstOrDefault(b => b.Entity == box.Entity && b.Storage == box.Storage && b.Item == box.Item);
-            return live == null ? 0 : live.PickupCount(factory);
+            return live == null ? 0 : box.Lent ? live.LineSpare(factory) : live.PickupCount(factory);
+        }
+
+        internal static int LiveFuelCount(PlanetFactory factory, Box box)
+        {
+            if (factory==null || factory.factoryStorage==null || box==null) return 0;
+            if (box.Shelf || !box.FeedsAnotherLine(factory)) return box.FuelCount(factory);
+            // Apply the graphite allowance to the same live export rules as an ordinary pickup.
+            FactoryStock.BeforePickup(factory,"LiveFuelCount");
+            var live=In(factory).FirstOrDefault(b=>b.Entity==box.Entity && b.Storage==box.Storage && b.Item==box.Item);
+            return live==null ? 0 : live.FuelCount(factory);
+        }
+
+        // Chests of the companion's own cube lines that hold more than their line needs soon.
+        internal static Box[] LineBoxes(PlanetFactory factory)
+        {
+            return In(factory).Where(b=>!b.Shelf && Box.LineGood(b.Item) && MatrixBuffers.Reserved(factory,b.Entity) &&
+                b.LineSpare(factory)>=12).Select(b=>b.Lend()).ToArray();
         }
 
         internal static int Transfer(StorageComponent from, StorageComponent to, int item, int requested)
@@ -188,6 +223,7 @@ namespace DspLayoutPlanner
             var worker=AutomationActor.Current;
             var f=worker==null ? null : worker.factory;
             bool take=IsDepot(f,from),put=IsDepot(f,to);
+            if(take && PlayerStock.Battlefield(f,from.entityId) || put && PlayerStock.Battlefield(f,to.entityId)) return 0;
             if(take) requested=Math.Min(requested,PlayerStock.Free(f,from.entityId,item,from.GetItemCount(item),from));
             int count = Math.Min(requested, from.GetItemCount(item)), inc, remainder;
             if (count <= 0) return 0;
@@ -306,6 +342,8 @@ namespace DspLayoutPlanner
             public void Tick()
             {
                 if(steps==null) return;
+                var actor=AutomationActor.Current;
+                if(actor!=null && MuzzleClearance.WaitForGround(actor.factory)) return;
                 long allowance=SearchBudget.Ticks(2);
                 if(allowance<=0) return;
                 long start=System.Diagnostics.Stopwatch.GetTimestamp();
@@ -462,7 +500,7 @@ namespace DspLayoutPlanner
                 bool fits;
                 if (!boxFootprints.TryGetValue(footprint, out fits))
                     boxFootprints.Add(footprint, fits = SurfaceGround.FacilityFits(planet, box.desc, box.lpos, box.lrot));
-                if (!fits || !ConstructionClearance.Fits(planet.factory, layout)) return null;
+                if (!fits || !LandingGround.Fits(planet.factory, layout)) return null;
                 Func<Vector3, bool> inRange = pt => layout.All(b => (b.lpos - pt).sqrMagnitude <= reach * reach &&
                     (b.lpos2 - pt).sqrMagnitude <= reach * reach) && SurfaceSupply.OutsideFacility(pt, box, 0.8f);
                 Vector3 stand; float walked;
@@ -492,7 +530,7 @@ namespace DspLayoutPlanner
                 if (gridParts == null || !funded(gridParts.Concat(layout))) return null;
                 var proposal = gridParts.Concat(layout).ToArray();
                 if(watch!=null) watch(outlet.Position,proposal);
-                if (gridParts.Length > 0 && !ConstructionClearance.Fits(planet.factory, proposal)) return null;
+                if (gridParts.Length > 0 && !LandingGround.Fits(planet.factory, proposal)) return null;
                 Func<AutoBuilder> quote=()=>{
                     var job = new AutoBuilder(proposal, stand, LayoutPlanner.ItemName(item) +
                         " 전용 보관함 · 목표 " + Target(item) + "개", supplies ?? known, minimumPower, beltSource: outlet, stockBox: box, stockItem: item, stockRate: stockRate);
@@ -525,9 +563,9 @@ namespace DspLayoutPlanner
                 {
                     bool open;
                     if (terrain.TryGetValue(cell, out open)) return open;
-                    Vector3 tile = grid.World(cell), ground;
-                    open = SurfaceGround.TryDry(planet, tile, out ground) &&
-                        ConstructionClearance.BeltFits(planet.factory, tile + tile.normalized * 0.4f, 0) &&
+                    Vector3 tile = grid.World(cell);
+                    open = SurfaceGround.CarriesBelt(planet, tile) &&
+                        LandingGround.BeltFits(planet.factory, tile + tile.normalized * 0.4f, 0) &&
                         !ConstructionClearance.CheckSphere(tile + tile.normalized * 0.45f, 0.4f, (1 << (int)Layer.BuildingCollider) |
                             (1 << (int)Layer.Vein) | (1 << (int)Layer.Prebuild), QueryTriggerInteraction.Collide);
                     terrain[cell] = open;
@@ -637,10 +675,10 @@ namespace DspLayoutPlanner
                 {
                     bool usable;
                     if (terrain.TryGetValue(cell, out usable)) return usable;
-                    Vector3 tile = grid.World(cell), ground;
+                    Vector3 tile = grid.World(cell);
                     var area = new DepotFootprint(tile);
-                    usable = !occupied.Any(area.Overlaps) && SurfaceGround.TryDry(planet, tile, out ground) &&
-                        ConstructionClearance.BeltFits(planet.factory, tile + tile.normalized * 0.4f, 0) &&
+                    usable = !occupied.Any(area.Overlaps) && SurfaceGround.CarriesBelt(planet, tile) &&
+                        LandingGround.BeltFits(planet.factory, tile + tile.normalized * 0.4f, 0) &&
                         !ConstructionClearance.CheckSphere(tile + tile.normalized * 0.45f, 0.4f, DepotObstacles, QueryTriggerInteraction.Collide);
                     return terrain[cell] = usable;
                 };

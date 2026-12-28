@@ -23,11 +23,20 @@ namespace DspLayoutPlanner
                 installed.GetOrCreateValue(factory)[entity]=Tuple.Create(e.pos,e.labId);
         }
 
+        private static bool ReachableAfterWalk(Vector3 worker,Vector3 box,Vector3 target,float reach)
+        {
+            // The route can stop eight metres short of the chest on the far side.
+            if((worker-box).sqrMagnitude<=64) return (target-worker).sqrMagnitude<=reach*reach;
+            return reach>=8 && (target-box).sqrMagnitude<=(reach-8)*(reach-8);
+        }
+
         internal static FinalStudyDelivery Plan(Player worker,TechProto tech,StorageComponent store,long remaining)
         {
             var f=worker.factory;
             Dictionary<int,Tuple<Vector3,int>> own;
-            if(!installed.TryGetValue(f,out own) || tech.Items.Any(id=>store.GetItemCount(id)>0)) return null;
+            if(f==null || f.factorySystem==null || f.factorySystem.inserterPool==null || f.entityPool==null ||
+                store==null || store.entityId<=0 || store.entityId>=f.entityCursor || store.entityId>=f.entityPool.Length ||
+                !installed.TryGetValue(f,out own) || tech.Items.Any(id=>store.GetItemCount(id)>0)) return null;
             var sys=f.factorySystem;
             var plan=new FinalStudyDelivery();
             var seen=new HashSet<int>();
@@ -42,6 +51,10 @@ namespace DspLayoutPlanner
                 foreach(var lab in LabStack.Members(sys,f.entityPool[arm.insertTarget].labId))
                 {
                     if(!seen.Add(lab.id)) continue;
+                    float reach=Math.Min(worker.mecha.buildArea,AutoBuilder.SelectRange(f,lab.entityId));
+                    if(reach<=0) return null;
+                    if(!ReachableAfterWalk(worker.position,f.entityPool[store.entityId].pos,
+                        f.entityPool[lab.entityId].pos,reach)) continue;
                     Tuple<Vector3,int> id;
                     if(!lab.researchMode || lab.techId!=tech.ID || lab.replicating || !own.TryGetValue(lab.entityId,out id) ||
                         id.Item2!=lab.id || (f.entityPool[lab.entityId].pos-id.Item1).sqrMagnitude>0.01f ||
@@ -73,7 +86,12 @@ namespace DspLayoutPlanner
         {
             float reach=worker.mecha.buildArea;
             if(!AutomationActor.IsCompanion || worker!=AutomationActor.Current || GameMain.history.currentTech!=tech.ID ||
-                labs.Any(l=>(worker.factory.entityPool[l.entityId].pos-worker.position).sqrMagnitude>reach*reach)) return 0;
+                labs.Any(l=>!AutoBuilder.WithinSelectRange(worker,l.entityId) ||
+                    worker.factory.entityPool[l.entityId].labId!=l.id ||
+                    worker.factory.factorySystem==null || worker.factory.factorySystem.labPool==null ||
+                l.id<=0 || l.id>=worker.factory.factorySystem.labCursor || l.id>=worker.factory.factorySystem.labPool.Length ||
+                worker.factory.factorySystem.labPool[l.id].matrixServed!=l.matrixServed ||
+                    (worker.factory.entityPool[l.entityId].pos-worker.position).sqrMagnitude>reach*reach)) return 0;
             // Native lab UI also denominates an unproliferated cube in 3,600 points.
             // All donors are debited before any credit. No statistic or tech state is edited.
             int moved=0;

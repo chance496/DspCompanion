@@ -83,6 +83,20 @@ namespace DspLayoutPlanner
             return a.item.ID == b.item.ID && (a.lpos - b.lpos).sqrMagnitude < 0.0025f;
         }
 
+        private static bool PlacedAssembler(PlanetFactory factory,int recipe,BuildPreview machine)
+        {
+            var sys=factory.factorySystem;
+            for(int i=1;i<sys.assemblerCursor && i<sys.assemblerPool.Length;i++)
+            {
+                var a=sys.assemblerPool[i];
+                int id=a.entityId;
+                if(a.id!=i || a.recipeId!=recipe || id<=0 || id>=factory.entityCursor || id>=factory.entityPool.Length) continue;
+                var e=factory.entityPool[id];
+                if(e.id==id && e.assemblerId==i && e.protoId==machine.item.ID && (e.pos-machine.lpos).sqrMagnitude<.05f) return true;
+            }
+            return false;
+        }
+
         internal static StagedPowerRequired Find(PlanetFactory factory, int recipe, int product)
         {
             List<Entry> entries;
@@ -92,8 +106,7 @@ namespace DspLayoutPlanner
                 factory.factorySystem.assemblerPool == null) return null;
             entry.Loaded = false;
             var machines = entry.Plan.Site.Production.Where(p => p.desc.isAssembler && p.recipeId == recipe);
-            if (machines.Any(p => factory.entityPool.Take(factory.entityCursor).Any(e => e.id > 0 && e.protoId == p.item.ID &&
-                (e.pos - p.lpos).sqrMagnitude < 0.05f && e.assemblerId > 0 && factory.factorySystem.assemblerPool[e.assemblerId].recipeId == recipe)))
+            if (machines.Any(p => PlacedAssembler(factory,recipe,p)))
             {
                 entries.Remove(entry);
                 return null;

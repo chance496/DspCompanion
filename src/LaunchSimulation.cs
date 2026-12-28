@@ -52,6 +52,7 @@ namespace DspLayoutPlanner
             private long deadline, lastDelivered, lastFlight;
 
             internal void Reset() { deadline = 0; }
+            internal void Extend(long ticks) { if (deadline != 0) deadline += ticks; }
 
             internal bool Stalled(long tick, long demand, long delivered, long flight, long grace)
             {

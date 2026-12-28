@@ -9,6 +9,8 @@ namespace DspLayoutPlanner
     {
         internal enum Policy { All, Surplus, None }
         internal static Policy FromPlayer=Policy.Surplus;
+        // Set by the plugin: the limit the person gave a slot before a temporary rationing.
+        internal static System.Func<PlanetFactory,StationComponent,StationStore,int> SlotLimit;
 
         private sealed class Projects
         {
@@ -19,10 +21,17 @@ namespace DspLayoutPlanner
         }
         private static readonly ConditionalWeakTable<PlanetFactory,Projects> projects=new ConditionalWeakTable<PlanetFactory,Projects>();
 
+        internal static bool Battlefield(PlanetFactory f,int entity)
+        {
+            if(f==null || f.entityPool==null || entity<=0 || entity>=f.entityPool.Length) return true;
+            if(f.entityPool[entity].battleBaseId==0) return false;
+            if(EnemyGround.Active) EnemyGround.Note(f,"storage","excluded entity="+entity);
+            return true;
+        }
         internal static bool Allowed(PlanetFactory f,int entity,int item)
         {
             if(f==null || f.entityPool==null || entity<=0 || entity>=f.entityCursor || entity>=f.entityPool.Length ||
-                f.entityPool[entity].id!=entity || f.factorySystem==null) return false;
+                f.entityPool[entity].id!=entity || f.factorySystem==null || Battlefield(f,entity)) return false;
             return !FactoryStock.Foreign(f,entity) || FromPlayer!=Policy.None && Unneeded(f,item);
         }
         private static bool Unneeded(PlanetFactory f,int item)
@@ -214,7 +223,7 @@ namespace DspLayoutPlanner
                 if(store==null || store.id!=i || store.grids==null || store.entityId<=0 || store.entityId>=f.entityCursor) continue;
                 var e=f.entityPool[store.entityId];
                 // The upper boxes of a tall stack are out of reach.
-                if(e.id!=store.entityId || e.storageId!=i || strict.Contains(e.id) || !FactoryStock.Foreign(f,e.id) ||
+                if(e.id!=store.entityId || e.storageId!=i || Battlefield(f,e.id) || strict.Contains(e.id) || !FactoryStock.Foreign(f,e.id) ||
                     e.pos.magnitude>f.planet.realRadius+6) continue;
                 kinds.Clear();
                 foreach(var g in store.grids)
@@ -543,7 +552,7 @@ namespace DspLayoutPlanner
             }
             internal bool FullBox(PlanetFactory f,int box)
             {
-                if(Item<6001 || Item>6003 || !Live(f,box) || !FactoryStock.Foreign(f,box) ||
+                if(Item<6001 || Item>6003 || !Live(f,box) || Battlefield(f,box) || !FactoryStock.Foreign(f,box) ||
                     f.factoryStorage==null || f.factoryStorage.storagePool==null || f.factorySystem==null) return false;
                 int id=f.entityPool[box].storageId;
                 if(id<=0 || id>=f.factoryStorage.storageCursor || id>=f.factoryStorage.storagePool.Length) return false;
@@ -672,7 +681,7 @@ namespace DspLayoutPlanner
                 }
                 else
                 {
-                    if(!Live(f,-key)) yield break;
+                    if(!Live(f,-key) || Battlefield(f,-key)) yield break;
                     int k=f.entityPool[-key].storageId;
                     if(k<=0 || k>=f.factoryStorage.storageCursor) yield break;
                     var s=f.factoryStorage.storagePool[k];
@@ -1223,6 +1232,7 @@ namespace DspLayoutPlanner
             m.Rest[entity]=GameMain.gameTick+216000;
         }
         private static readonly int[] Staples={1101,1102,1103,1104,1105,1106,1109,1114,1115,1201,1202,1203,1301,1303,6001,6002,6003};
+        internal static bool IsStaple(int item) { return Array.IndexOf(Staples,item)>=0; }
         internal static bool SharedHome(PlanetFactory f)
         {
             Market m;
@@ -1496,13 +1506,14 @@ namespace DspLayoutPlanner
                             s.remoteLogic!=ELogisticStorage.Supply) continue;
                         int n=RemoteOreStation.Unreserved(s);
                         bool spare=n>0 && Allowed(f,i,s.itemId);
-                        m.Add(s.itemId,n,spare,0,0,s.max);
+                        // Judge remote supply against the player's target during temporary local rationing.
+                        m.Add(s.itemId,n,spare,0,0,SlotLimit==null ? s.max : SlotLimit(f,h,s));
                         if(s.localLogic==ELogisticStorage.Supply) m.Add(100000+s.itemId,n,spare,0,0,s.max);
                         // Track actual imports separately from domestic production.
                         if(s.remoteLogic==ELogisticStorage.Demand) m.Add(-s.itemId,n,spare,0,0,s.max);
                     }
                 }
-                else if(e.storageId>0 && FactoryStock.Foreign(f,i))
+                else if(e.storageId>0 && !Battlefield(f,i) && FactoryStock.Foreign(f,i))
                 {
                     budget--;
                     m.Found=true;
@@ -1560,7 +1571,7 @@ namespace DspLayoutPlanner
             if(item!=1003 && item!=1004) return false;
             int target=item==1003 ? 420 : 300;
             // Two ore make one ingot. A person often ships or smelts only ingots.
-            return Rate(f,item,target)>=target || Rate(f,item==1003 ? 1105 : 1106)>=target/2;
+            return Rate(f,item)>=target || Rate(f,item==1003 ? 1105 : 1106)>=target/2;
         }
 
         internal static double Rate(PlanetFactory f,int item,double target=0)
@@ -1616,7 +1627,11 @@ namespace DspLayoutPlanner
         }
         internal static void Used(PlanetFactory f,int entity,int item,int n)
         {
-            if(entity>0 && FactoryStock.Foreign(f,entity) && used.GetOrCreateValue(f).Add(entity))
+            // A completed row connection is independent of any earlier manual pickup.
+            if(n==0 && FromPlayer==Policy.All && item>0 && Live(f,entity) && f.entityPool[entity].beltId>0 &&
+                FactoryStock.Foreign(f,entity) && used.GetOrCreateValue(f).Add(-entity))
+                CompanionNews.Tell("coop.end",item);
+            if(n>0 && f!=null && entity>0 && FactoryStock.Foreign(f,entity) && used.GetOrCreateValue(f).Add(entity))
                 CompanionNews.Tell("coop.use",item,n);
         }
     }
@@ -1630,8 +1645,8 @@ namespace DspLayoutPlanner
             internal int Item;
             internal long LastWithdrawal = -1;
             private double observed = double.PositiveInfinity;
-            private int exportEntity, exportItem, lowStock;
-            private long exportStart;
+            private int exportEntity, exportItem, lowStock, calmStock;
+            private long exportStart, calmSince = -1;
             private long packedSince = -1;
             private int packedItem, packedCapacity;
             private double packedDraw;
@@ -1642,6 +1657,7 @@ namespace DspLayoutPlanner
                 shortfalls=source.shortfalls; emptyWindows=source.emptyWindows;
                 Item=source.Item; LastWithdrawal=source.LastWithdrawal; observed=source.observed;
                 exportEntity=source.exportEntity; exportItem=source.exportItem; lowStock=source.lowStock;
+                calmStock=source.calmStock; calmSince=source.calmSince;
                 exportStart=source.exportStart; packedSince=source.packedSince; packedItem=source.packedItem;
                 packedCapacity=source.packedCapacity; packedDraw=source.packedDraw;
             }
@@ -1650,8 +1666,8 @@ namespace DspLayoutPlanner
             // reload. Purchases still recheck the live count and capacity.
             internal void SaveSamples(BlockRecord r)
             {
-                r.I=new[]{Item,initial,previous,shortfalls,emptyWindows,exportEntity,exportItem,lowStock,packedItem,packedCapacity};
-                r.T=new[]{start,LastWithdrawal,exportStart,packedSince};
+                r.I=new[]{Item,initial,previous,shortfalls,emptyWindows,exportEntity,exportItem,lowStock,packedItem,packedCapacity,calmStock};
+                r.T=new[]{start,LastWithdrawal,exportStart,packedSince,calmSince};
                 r.D=new[]{observed,packedDraw};
             }
             internal void LoadSamples(BlockRecord r)
@@ -1659,6 +1675,9 @@ namespace DspLayoutPlanner
                 Item=r.I[0]; initial=r.I[1]; previous=r.I[2]; shortfalls=r.I[3]; emptyWindows=r.I[4];
                 exportEntity=r.I[5]; exportItem=r.I[6]; lowStock=r.I[7]; packedItem=r.I[8]; packedCapacity=r.I[9];
                 start=r.T[0]; LastWithdrawal=r.T[1]; exportStart=r.T[2]; packedSince=r.T[3];
+                // Older records know nothing of a calm level.
+                bool calm=r.I.Length>10 && r.T.Length>4;
+                calmStock=calm ? r.I[10] : 0; calmSince=calm ? r.T[4] : -1;
                 observed=r.D[0]; packedDraw=r.D[1];
             }
             internal int PackedReserve(int item, long tick, int held, int capacity, int stack, double draw)
@@ -1679,12 +1698,24 @@ namespace DspLayoutPlanner
                 if (arm <= 0 || exportEntity != arm || exportItem != item || tick < exportStart)
                 {
                     exportEntity = arm; exportItem = item; exportStart = tick; lowStock = held;
+                    calmSince = tick; calmStock = held;
                 }
                 lowStock = Math.Min(lowStock, held);
                 // Only the measured increase after the line started is available. Always
                 // leave at least a minute of full-speed export in case the inlet pauses.
                 if (arm <= 0 || tick - exportStart < 1800 || maximumDraw <= 0) return int.MaxValue;
-                return Math.Max(lowStock, (int)Math.Min(int.MaxValue, Math.Ceiling(maximumDraw)));
+                int minute = (int)Math.Min(int.MaxValue, Math.Ceiling(maximumDraw));
+                int floor = Math.Max(lowStock, minute);
+                if (calmSince < 0 || tick < calmSince || held < calmStock - minute) { calmSince = tick; calmStock = held; }
+                // Measured from the highest level: a box that filled up and drains again is not calm.
+                if (held > calmStock) calmStock = held;
+                // A level that has not fallen for ten minutes would lie there for
+                // ever while its owner crosses the planet for two ingots. Three
+                // minutes of the line's draw stay. Fuel keeps its whole reserve,
+                // a cold power plant costs more than a walk.
+                if (tick - calmSince < 36000 || minute > 100000) return floor;
+                var kind = LDB.items.Select(item);
+                return kind == null || kind.HeatValue > 0 ? floor : Math.Min(floor, 3 * minute);
             }
 
             internal void Reset() { start = -1; }
@@ -1695,6 +1726,7 @@ namespace DspLayoutPlanner
             {
                 if (item != Item || units <= 0) return;
                 LastWithdrawal=GameMain.gameTick;
+                calmStock = Math.Max(0, calmStock - units);
                 if (start < 0) return;
                 initial -= units;
                 previous -= units;
@@ -1761,7 +1793,7 @@ namespace DspLayoutPlanner
                 var system = factory.factoryStorage;
                 if (system == null || system.storagePool==null || factory.entityPool==null || Entity <= 0 ||
                     Entity >= factory.entityCursor || factory.entityPool[Entity].id != Entity ||
-                    factory.entityPool[Entity].storageId != Storage || Storage <= 0 || Storage >= system.storageCursor) return null;
+                    PlayerStock.Battlefield(factory,Entity) || factory.entityPool[Entity].storageId != Storage || Storage <= 0 || Storage >= system.storageCursor) return null;
                 var stock = system.storagePool[Storage];
                 if(stock==null || Locker!=null && !Locker(factory,stock)) return null;
                 // Goods are only carried away from a shelf. Its lid and its stack do not matter.
@@ -1796,6 +1828,30 @@ namespace DspLayoutPlanner
                 return capacity > 0;
             }
 
+            internal bool Brimful(PlanetFactory factory,int percent)
+            {
+                if(factory==null || factory.factoryStorage==null || Shelf || Dock!=0 || Locker!=null || UnfilteredExport ||
+                    FactoryStock.Generation(factory,Entity)<=0 || AutoBuilder.MotorReserved(factory,Entity)) return false;
+                var proto=LDB.items.Select(Item);
+                int held,room;
+                return proto!=null && ProductCapacity(Find(factory),proto.StackSize,out held,out room) && held*100L>=room*(long)percent;
+            }
+
+            // What may be carried away by the bag may as well flow through a second belt.
+            internal bool CanBranch(PlanetFactory factory)
+            {
+                return Exports==0 || Exports==1 && !UnfilteredExport &&
+                    (SpareExport(FactoryStock.RefillRate(factory,Entity))>=30 || PickupCount(factory)>=600);
+            }
+
+            // A well filled chest of cubes can serve a second tower, and a third.
+            internal bool Stocked(PlanetFactory factory,int least)
+            {
+                if(Item<6001 || Item>6006 || Exports>2 || !Brimful(factory,0)) return false;
+                int held,room;
+                return ProductCapacity(Find(factory),LDB.items.Select(Item).StackSize,out held,out room) && held>=least;
+            }
+
             internal bool FreePort(PlanetFactory factory, int slot)
             {
                 bool output; int other, otherSlot;
@@ -1810,12 +1866,53 @@ namespace DspLayoutPlanner
                 // Final cubes still have to reach research. Intermediate
                 // chests on the same paid line are never general inventory.
                 if (Item==1802 && !FactoryStock.RodSource(factory,Entity,false)) return 0;
-                if ((Item<6001 || Item>6006) && MatrixBuffers.Reserved(factory,Entity)) return 0;
+                if ((Item<6001 || Item>6006) && MatrixBuffers.Reserved(factory,Entity)) return Lent ? LineSpare(factory) : 0;
                 var store = Find(factory);
                 if (store == null) return 0;
                 int count = store.GetItemCount(Item);
                 return Math.Min(PlayerStock.Free(factory,Entity,Item,count,store),
                     Exports == 0 ? count : Math.Max(0, count - Protected));
+            }
+
+            // A cube line owns what lies in its chests. Coils pile up there by
+            // the thousand all the same, while the builder beside it makes
+            // magnets by hand. Whoever builds may ask for a lent copy of the
+            // box. Half an hour of the line's own need always stays inside.
+            internal bool Lent;
+            internal const int LineKeep=600;
+            internal Box Lend()
+            {
+                var copy=(Box)MemberwiseClone();
+                copy.Lent=true;
+                return copy;
+            }
+            internal static bool LineGood(int item)
+            {
+                return item==1101 || item==1102 || item==1104 || item==1108 || item==1110 ||
+                    item==1201 || item==1202 || item==1301;
+            }
+            internal int LineSpare(PlanetFactory factory)
+            {
+                if(factory==null || factory.factoryStorage==null || Shelf || Dock!=0 || Locker!=null || UnfilteredExport || !LineGood(Item) ||
+                    FactoryStock.Generation(factory,Entity)<=0 || AutoBuilder.MotorReserved(factory,Entity)) return 0;
+                var store=Find(factory);
+                if(store==null) return 0;
+                int held=store.GetItemCount(Item);
+                int keep=Math.Max(LineKeep*Math.Max(1,Exports),Protected==int.MaxValue ? 0 : Protected);
+                return Math.Max(0,Math.Min(PlayerStock.Free(factory,Entity,Item,held,store),held-keep));
+            }
+
+            // A full chest of graphite may warm the companion even when a line draws from it. Half of the chest stays.
+            internal const int FuelKeep=1500;
+            internal int FuelCount(PlanetFactory factory)
+            {
+                int free=PickupCount(factory);
+                if (Item!=1109 || factory==null || factory.factoryStorage==null || Shelf || Dock!=0 || Locker!=null || UnfilteredExport ||
+                    FactoryStock.Generation(factory,Entity)<=0 || AutoBuilder.LogisticsBench.Reserved(factory,Entity)) return free;
+                var store=Find(factory);
+                if (store==null) return free;
+                int held=store.GetItemCount(Item);
+                return Math.Max(free,Math.Min(PlayerStock.Free(factory,Entity,Item,held,store),held-FuelKeep));
             }
 
             internal bool FeedsAnotherLine(PlanetFactory factory)
@@ -1862,6 +1959,7 @@ namespace DspLayoutPlanner
                 bool put = arm.insertTarget > 0 && arm.insertTarget < factory.entityCursor && factory.entityPool[arm.insertTarget].id == arm.insertTarget;
                 if (put && factory.entityPool[arm.insertTarget].storageId > 0)
                 {
+                    if(pick && factory.entityPool[arm.pickTarget].assemblerId>0) FactoryStock.CheckCompact(factory,arm);
                     Record(boxes, excluded, factory.entityPool[arm.insertTarget], arm.filter == 0 && pick && beltItem != null ? beltItem(arm.pickTarget) : arm.filter, false,
                         !arm.bidirectional && pick && factory.entityPool[arm.pickTarget].beltId > 0);
                     if (pick && !arm.bidirectional && arm.itemCount > 0 && arm.itemId > 0 &&

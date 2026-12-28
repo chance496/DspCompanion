@@ -53,12 +53,64 @@ namespace DspLayoutPlanner
             var next=angle>=arc ? goal : up*(float)Math.Cos(angle)+tangent*(float)Math.Sin(angle);
             Vector3 ground;
             if(!Project(worker.planetData,next,out ground)) return here;
-            float paid=mecha.UseEnergy(mecha.walkPower/60);
-            return Vector3.MoveTowards(here,ground,stride*paid);
+            float paid=PayStride(mecha);
+            if(GameMain.gameTick%43200==0) Debug.Log("DSP Layout Planner site search: walk tick="+GameMain.gameTick+
+                " speed="+mecha.walkSpeed+" joules="+(paid*StrideCost(mecha)).ToString("F1"));
+            return Vector3.MoveTowards(here,ground,FuelBudget.PaidSpeed(mecha.walkSpeed,paid)/60f);
+        }
+
+        // PlayerMove_Drift ends with the last charge and PlayerMove_Walk takes over:
+        // the mecha sinks and crosses the sea floor, at 2 m/s without energy.
+        internal static Vector3 Wade(Player worker,Vector3 target)
+        {
+            var here=worker.position;
+            var mecha=worker.mecha;
+            var data=AutomationActor.Current.planetData.data;
+            long rest=GameMain.gameTick-touchdown;
+            if(data==null || here.sqrMagnitude<1 || target.sqrMagnitude<1 || mecha.walkSpeed<=0 || rest>=0 && rest<42) return here;
+            // The surface lies meters above and must not use up the stride.
+            float pace=FuelBudget.PaidSpeed(mecha.walkSpeed,PayStride(mecha))/60f;
+            var up=Turn(here.normalized,target.normalized,pace/here.magnitude);
+            float floor=data.QueryModifiedHeight(up);
+            if(!(floor>0) || float.IsInfinity(floor)) return here;
+            return floor<here.magnitude ? up*Mathf.MoveTowards(here.magnitude,floor,.15f) :
+                Vector3.MoveTowards(here,up*floor,pace);
         }
 
         // Use atan2 for the last few centimetres as well as nearly opposite points.
         // Both cases can round to a dot product of +/-1 on a 200 m planet.
+        // PlayerMove_Walk.UseWalkEnergy at full stride, including the speed surcharge.
+        internal static float PayStride(Mecha mecha)
+        {
+            double cost=StrideCost(mecha);
+            if(mecha.energyChanges!=null) mecha.MarkEnergyChange(3,-cost);
+            return mecha.UseEnergy(cost);
+        }
+
+        // Resting on the projected water surface needs the same support as a moving drift.
+        internal static bool SupportDrift(Player worker)
+        {
+            if(worker==null || worker.mecha==null) return false;
+            // The flight to another planet carries its own price.
+            if(FlightReturn.Owed(worker)) return true;
+            var planet=worker.planetData;
+            if(worker.movementState>=EMovementState.Fly || planet==null || planet.waterItemId==0 ||
+                !Active || planet.type==EPlanetType.Gas || worker.position.magnitude>planet.radius+planet.waterHeight+.05f) return true;
+            if(planet.data==null) return false;
+            float height=planet.data.QueryModifiedHeight(worker.position.normalized);
+            if(height>=planet.radius+planet.waterHeight-.4f && height>=planet.realRadius-.8f) return true;
+            var mecha=worker.mecha;
+            if(mecha.coreEnergy<=500000) return false;
+            double cost=3.5*Math.Sqrt(planet.realRadius)*mecha.thrustPowerPerAcc*mecha.reactorPowerConsRatio/60;
+            if(mecha.energyChanges!=null) mecha.MarkEnergyChange(4,-cost);
+            return mecha.UseEnergy(cost)>=.99f;
+        }
+
+        private static double StrideCost(Mecha mecha)
+        {
+            return mecha.walkPower/60*Math.Max(1f,mecha.walkSpeed/6f)*mecha.reactorPowerConsRatio;
+        }
+
         internal static Vector3 Turn(Vector3 up,Vector3 goal,double angle)
         {
             var axis=Vector3.Cross(up,goal);
@@ -110,10 +162,20 @@ namespace DspLayoutPlanner
             return saved>=(cost-walk*mecha.walkPower)*0.45e-6*Math.Max(0,(0.7-left)*2);
         }
 
+        internal static float WalkSpeed(Player worker)
+        {
+            var m=worker.mecha;
+            float speed=Math.Max(.1f,m.walkSpeed);
+            if(!AutomationActor.IsCompanion || worker!=AutomationActor.Current) return speed;
+            double cost=StrideCost(m);
+            if(cost<=0 || m.coreEnergy>=cost) return speed;
+            return FuelBudget.PaidSpeed(speed,(float)((m.coreEnergy+ReactorFuel.Income(m)/60)/cost));
+        }
+
         internal static double TravelSeconds(Player worker,double arc)
         {
-            double saved,walk=arc/Math.Max(0.1f,worker.mecha.walkSpeed);
-            return Flies(worker,arc,out saved) ? walk-saved : walk;
+            double saved;
+            return Flies(worker,arc,out saved) ? FlightSeconds(worker.mecha,arc,15) : arc/WalkSpeed(worker);
         }
 
         internal static SurfaceWalkMap.Path Flight(Player worker,Vector3 stand)

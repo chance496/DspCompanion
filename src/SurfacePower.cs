@@ -55,11 +55,11 @@ namespace DspLayoutPlanner
                     Vector3 center=candidate.normalized*radius;
                     if (links.Any(link=>(center-link.Key).sqrMagnitude>link.Value)) continue;
                     var rotation=Maths.SphericalRotation(candidate,0);
-                    if (!SurfaceGround.FacilityFits(planet,node.desc,candidate,rotation) ||
+                    if (!SurfaceSupply.ClearMiner(f,node.desc,candidate) || !SurfaceGround.FacilityFits(planet,node.desc,candidate,rotation) ||
                         pending.Any(p=>p.desc.isEjector && !MuzzleClearance.Apart(f,p.lpos,node.desc,candidate,rotation))) continue;
                     node.lpos=node.lpos2=candidate;
                     node.lrot=node.lrot2=rotation;
-                    if (!SurfaceSupply.OutsideFacility(stand,node,0.8f) || !ConstructionClearance.Fits(f,pending)) continue;
+                    if (!SurfaceSupply.OutsideFacility(stand,node,0.8f) || !LandingGround.Fits(f,pending)) continue;
                     node.nearestPowerObjId=null;
                     node.condition=EBuildCondition.Ok;
                     moved=true;
@@ -96,9 +96,29 @@ namespace DspLayoutPlanner
                 var grid=factory.powerSystem.netPool[group.Key];
                 long booked=group.Sum(h=>(long)factory.powerSystem.consumerPool[h.pcId].workEnergyPerTick);
                 // Budget continuous drone traffic plus the current recharge.
-                long design=Design(factory,grid)-booked+group.Count()*25000L+75000L;
-                demand[group.Key]=Math.Min(demand[group.Key],design);
+                // Replace station ratings only in the full ledger, never subtract them from a peak.
+                long design=OpeningDemand(factory,grid,0,true)-booked+group.Count()*25000L+75000L;
+                long metered=OpeningLoad(factory,grid,0,false,25000L)+75000L;
+                demand[group.Key]=Math.Min(demand[group.Key],Math.Min(design,metered));
+                if(group.Count()>=12 && !PlayerStock.SharedHome(factory)) BookDistrict(grid);
             }
+        }
+        // Only station quotes on an established private grid. New consumers
+        // still cost their full draw. Use the intact window, never a quiet tick.
+        private void BookDistrict(PowerNetwork grid)
+        {
+            long peak,low;
+            if(!StableWindow(grid,GameMain.gameTick,out peak,out low) || peak<=0 ||
+                peak>=Math.Min(low,firm[grid.id]) || grid.consumerRatio<.9999) return;
+            long booked=peak+Math.Max(300000L,peak/15);
+            long before=demand[grid.id];
+            if(booked>=before) return;
+            demand[grid.id]=booked;
+            var recent=studyLoads.GetOrCreateValue(grid);
+            if(GameMain.gameTick-recent.LastQuote<36000) return;
+            recent.LastQuote=GameMain.gameTick;
+            UnityEngine.Debug.Log("DSP Layout Planner site search: district meter grid="+grid.id+" peakMW="+
+                peak*.00006+" firmMW="+firm[grid.id]*.00006+" beforeMW="+before*.00006+" bookedMW="+booked*.00006);
         }
         // The general fuel ledger covers solid fuels. A private Heat row
         // can also carry load while its PLS and its generators hold hydrogen.
@@ -226,7 +246,7 @@ namespace DspLayoutPlanner
                         var model=new PowerSimulation.Node {Position=Position(p),Cover=d.powerCoverRadius,
                             Clearance=Clearance(d),Connect=d.powerConnectDistance};
                         if(existing.Any(n=>PowerSimulation.Conflicts(model,n)) ||
-                            relays.Any(t=>(t.lpos-p).sqrMagnitude<12.26f) || !FitsWorld(d,p)) continue;
+                            relays.Any(t=>(t.lpos-p).sqrMagnitude<12.26f) || !SurfaceSupply.ClearMiner(factory,d,p) || !FitsWorld(d,p)) continue;
                         var rot=Maths.SphericalRotation(p,0);
                         var one=new BuildPreview {item=pole,desc=d,lpos=p,lpos2=p,lrot=rot,lrot2=rot,
                             condition=EBuildCondition.Ok,parameters=new int[0]};
@@ -247,6 +267,55 @@ namespace DspLayoutPlanner
         internal BuildPreview[] SprayPoles(BuildPreview[] layout,BuildPreview[] addons,Vector3 center,
             Vector3 approach,float reach,int main,out long work)
         {
+            var quote=new PoleQuote();
+            foreach(int step in PoleSteps(layout,addons,center,approach,reach,main,quote,false)) { }
+            work=quote.Work;
+            return quote.Parts;
+        }
+        internal sealed class PoleQuote
+        {
+            internal long Work;
+            internal BuildPreview[] Parts;
+        }
+        // Match the mature constructor's grid and projected nodes without
+        // rebuilding the fuel and consumer ledgers just to verify a route.
+        internal bool SamePoleGrid(int main)
+        {
+            var ps=factory.powerSystem;
+            if(ps==null || ps.nodePool==null || ps.nodeCursor>ps.nodePool.Length ||
+                ps.netPool==null || ps.netCursor>ps.netPool.Length || !PlayerStock.SliceHome(factory)) return false;
+            int networks=0;
+            for(int i=1;i<ps.netCursor;i++)
+            {
+                var net=ps.netPool[i];
+                if(net==null || net.id!=i || net.generators==null || net.consumers==null) continue;
+                if(!firm.ContainsKey(i)) return false;
+                networks++;
+            }
+            if(networks!=firm.Count || networks>1 &&
+                firm.Keys.OrderByDescending(i=>Firm(factory,ps.netPool[i])).First()!=main) return false;
+            int index=0;
+            for(int i=1;i<ps.nodeCursor;i++)
+            {
+                var node=ps.nodePool[i];
+                if(node.id!=i || node.entityId<=0 || !firm.ContainsKey(node.networkId)) continue;
+                if(node.entityId>=factory.entityCursor) return false;
+                var entity=factory.entityPool[node.entityId];
+                var item=LDB.items.Select(entity.protoId);
+                if(entity.id!=node.entityId || item==null || item.prefabDesc==null) continue;
+                if(entity.powerAccId>0 && FactoryStock.ReservedCell(factory,node.entityId)) continue;
+                if(index>=existing.Count) return false;
+                var prior=existing[index++];
+                var pos=Position(entity.pos);
+                if(prior.Network!=node.networkId || prior.Cover!=node.coverRadius || prior.Connect!=node.connectDistance ||
+                    prior.Wind!=IsWind(item) || prior.Clearance!=Clearance(item.prefabDesc) ||
+                    prior.Position.X!=pos.X || prior.Position.Y!=pos.Y || prior.Position.Z!=pos.Z) return false;
+            }
+            return index==existing.Count;
+        }
+        internal IEnumerable<int> PoleSteps(BuildPreview[] layout,BuildPreview[] addons,Vector3 center,
+            Vector3 approach,float reach,int main,PoleQuote quote,bool generator)
+        {
             int cost;
             var loads=Loads(addons==null ? layout : layout.Concat(addons).ToArray(),1,null);
             // A generator is a node rather than a consumer. Include its
@@ -257,9 +326,12 @@ namespace DspLayoutPlanner
             foreach(var load in loads)
                 if(layout.Any(p=>p.desc.isStation && Position(p.lpos).DistanceSquared(load.Position)<.01f))
                     load.Work=ImportStationPower.MinimumCharge(layout.First(p=>p.desc.isStation).desc);
-            work=loads.Sum(l=>l.Work);
+            quote.Work=loads.Sum(l=>l.Work);
             var pole=equipment.FirstOrDefault(m=>!m.prefabDesc.isPowerGen);
-            if(pole==null || main<=0 || !PowerProject && BlockReserve(main)<work) return null;
+            if(pole==null || main<=0) yield break;
+            // A generator row can use Link's plain routing without changing the ledger across yields.
+            bool link=!PowerProject && BlockReserve(main)<quote.Work;
+            if(link && (!generator || quote.Work>1000000000L)) yield break;
             var d=pole.prefabDesc;
             var relays=new List<BuildPreview>();
             var grid=existing.Where(n=>n.Network==main).ToList();
@@ -271,7 +343,9 @@ namespace DspLayoutPlanner
             float cover=d.powerCoverRadius-(pad ? .005f : .1f), hop=d.powerConnectDistance-.2f;
             var remaining=loads.Where(l=>!grid.Any(n=>n.Position.DistanceSquared(l.Position)<n.Cover*n.Cover))
                 .Select(l=>new Vector3(l.Position.X,l.Position.Y,l.Position.Z)).Distinct().ToList();
-            if(active.Count==0 || active.Min(p=>(p-center).magnitude)>reach+50) return null;
+            if(active.Count==0 || active.Min(p=>(p-center).magnitude)>reach+50) yield break;
+            if(remaining.Count==0) { quote.Parts=relays.ToArray(); yield break; }
+            yield return 1;
             var accept=MuzzleClearance.PowerExtension(factory,Standing ? new BuildPreview[0] : layout);
             Func<Vector3,bool> install=p=>{
                 if(addons!=null && addons.Any(a=>(p-a.lpos).sqrMagnitude<6.76f)) return false;
@@ -281,7 +355,7 @@ namespace DspLayoutPlanner
                 var model=new PowerSimulation.Node {Position=Position(p),Cover=d.powerCoverRadius,
                     Clearance=Clearance(d),Connect=d.powerConnectDistance};
                 if(existing.Any(n=>PowerSimulation.Conflicts(model,n)) ||
-                    relays.Any(t=>(t.lpos-p).sqrMagnitude<12.26f) || !FitsWorld(d,p)) return false;
+                    relays.Any(t=>(t.lpos-p).sqrMagnitude<12.26f) || !SurfaceSupply.ClearMiner(factory,d,p) || !FitsWorld(d,p)) return false;
                 var rot=Maths.SphericalRotation(p,0);
                 var part=new BuildPreview {item=pole,desc=d,lpos=p,lpos2=p,lrot=rot,lrot2=rot,
                     condition=EBuildCondition.Ok,parameters=new int[0]};
@@ -289,35 +363,68 @@ namespace DspLayoutPlanner
                 relays.Add(part);
                 return true;
             };
+            // Preserve first-on-ties for both loads and nodes. Only the latest relay
+            // can improve a load's nearest source after the first pass.
+            var nearest=new Dictionary<Vector3,Vector3>();
+            foreach(var load in remaining)
+            {
+                if(nearest.Count%8==0) yield return 1;
+                var best=active[0];
+                float distance=(load-best).sqrMagnitude;
+                for(int i=1;i<active.Count;i++)
+                {
+                    float next=(load-active[i]).sqrMagnitude;
+                    if(next<distance) { distance=next; best=active[i]; }
+                }
+                nearest.Add(load,best);
+            }
             while(remaining.Count>0 && relays.Count<(Standing ? 4 : 26))
             {
-                var target=remaining.OrderBy(p=>active.Min(x=>(p-x).sqrMagnitude)).First();
-                var source=active.OrderBy(x=>(target-x).sqrMagnitude).First();
+                yield return 1;
+                var target=remaining.OrderBy(p=>(p-nearest[p]).sqrMagnitude).First();
+                var source=nearest[target];
                 bool nearby=(source-target).magnitude<hop+cover;
                 var mid=nearby ? target : source+(target-source).normalized*(hop-2);
                 var sites=PlanetPowerSites.Near(planet,mid,nearby ? 10 : 7);
                 if(pad && nearby) sites=sites.Concat(PlanetPowerSites.Covering(planet,target,cover,approach,reach+35)).Distinct();
-                var candidates=sites.Where(p=>
-                    (p-approach).magnitude<reach+35 && (nearby ? (p-target).magnitude<cover :
-                    (p-target).magnitude<(source-target).magnitude-2) &&
-                    ((p-source).magnitude<hop || nearby && active.Any(x=>(x-p).magnitude<hop)))
-                    .OrderByDescending(p=>remaining.Count(x=>(p-x).magnitude<cover))
-                    .ThenBy(p=>(p-target).sqrMagnitude);
-                if(!candidates.Any(install))
+                // Any alternate source is within hop + cover of the target.
+                // Leave rounding slack here and keep the exact tests below.
+                var close=nearby ? active.Where(x=>(x-target).magnitude<hop+cover+1).ToArray() : null;
+                float limit=nearby ? cover : (source-target).magnitude-2;
+                var ranked=new List<KeyValuePair<Vector3,int>>();
+                int seen=0;
+                foreach(var p in sites)
                 {
-                    if(!pad || !nearby || (source-target).magnitude<=hop ||
-                        !PlanetPowerSites.Near(planet,(source+target)*.5f,8).Where(p=>
-                            (p-approach).magnitude<reach+35 && (p-source).magnitude<hop &&
-                            (p-target).magnitude<(source-target).magnitude-2).OrderBy(p=>(p-target).sqrMagnitude).Any(install))
-                        return null;
+                    if(++seen%64==0) yield return 1;
+                    if((p-approach).magnitude<reach+35 && (p-target).magnitude<limit &&
+                        ((p-source).magnitude<hop || nearby && close.Any(x=>(x-p).magnitude<hop)))
+                        ranked.Add(new KeyValuePair<Vector3,int>(p,remaining.Count(x=>(p-x).magnitude<cover)));
                 }
+                var candidates=ranked.OrderByDescending(k=>k.Value).ThenBy(k=>(k.Key-target).sqrMagnitude).Select(k=>k.Key);
+                if(pad && nearby && (source-target).magnitude>hop)
+                    candidates=candidates.Concat(PlanetPowerSites.Near(planet,(source+target)*.5f,8).Where(p=>
+                        (p-approach).magnitude<reach+35 && (p-source).magnitude<hop &&
+                        (p-target).magnitude<(source-target).magnitude-2).OrderBy(p=>(p-target).sqrMagnitude));
+                bool placed=false;
+                int tries=0;
+                foreach(var p in candidates)
+                {
+                    if(tries++%8==0) yield return 1;
+                    if(install(p)) { placed=true; break; }
+                }
+                if(!placed) yield break;
                 var latest=relays.Last().lpos;
                 active.Add(latest);
                 remaining.RemoveAll(x=>(x-latest).magnitude<cover);
+                foreach(var load in remaining)
+                    if((load-latest).sqrMagnitude<(load-nearest[load]).sqrMagnitude) nearest[load]=latest;
             }
-            if(remaining.Count==0) return relays.ToArray();
-            if(addons!=null || plain) return null;
-            return PlanForLoads(layout,center,approach,reach,loads,false,out work,out cost,null,main);
+            if(remaining.Count==0) quote.Parts=relays.ToArray();
+            else if(addons==null && !plain && !link)
+            {
+                yield return 1;
+                quote.Parts=PlanForLoads(layout,center,approach,reach,loads,false,out quote.Work,out cost,null,main);
+            }
         }
         // Grow a connected field away from the reserved rectangle. Every
         // turbine has an earlier neighbour on the main grid within reach.
@@ -336,6 +443,14 @@ namespace DspLayoutPlanner
         private const float WellRoom=24f;
         private const float WindStep=10.6f;
         private static readonly float[] WindRings={11f,12.2f,13.6f,15.2f};
+        // Two connected lines can form a useful batch within walking
+        // range. Their outer edges leave 26 m for a row every 42 m.
+        private bool WindLane(Vector3 pos)
+        {
+            float latitude=planet.realRadius*Mathf.Asin(Mathf.Clamp(pos.normalized.y,-1f,1f));
+            float offset=Mathf.Abs(latitude-42f*Mathf.Round(latitude/42f));
+            return Mathf.Abs(offset-6f)<=2f || Mathf.Abs(pos.normalized.y)>.96f;
+        }
         private bool Coast(Vector3 pos)
         {
             if(NaturalPower.Water(planet,pos)) return true;
@@ -355,6 +470,9 @@ namespace DspLayoutPlanner
         internal sealed class WindQuote
         {
             internal int Target;
+            // An ordinary field stops growing here. Zero means the usual ninety.
+            internal int Most;
+            internal bool FogSkipped;
             internal BuildPreview[] Parts;
             internal Vector3 Stand;
         }
@@ -370,6 +488,11 @@ namespace DspLayoutPlanner
             return false;
         }
         internal IEnumerable<int> WindSurvey(int network,BuildPreview[] reserved,Vector3 center,WindQuote quote)
+        {
+            return SurfaceSupply.SurveySites(WindSites(network,reserved,center,quote),()=>quote.Parts==null);
+        }
+
+        private IEnumerable<int> WindSites(int network,BuildPreview[] reserved,Vector3 center,WindQuote quote)
         {
             var item=equipment.FirstOrDefault(IsWind);
             if(item==null || WindCapacity(item.prefabDesc.genEnergyPerTick)<=0) yield break;
@@ -422,15 +545,20 @@ namespace DspLayoutPlanner
             var around=new Dictionary<Vector3,List<Vector3>>();
             var field=new List<BuildPreview>();
             var queue=new Queue<Vector3>();
+            bool privateField=quote.Target==0 && !PlayerStock.Grown(factory) && !PlayerStock.SharedHome(factory);
             for(int owner=0;owner<=(foreign.Count>0 ? 1 : 0);owner++)
-            for(int pass=offshore ? 0 : 1;pass<=3;pass++)
+            for(int stage=offshore ? 0 : 1;stage<=4;stage++)
             {
+                bool lane=stage==1;
+                if(lane && !privateField) continue;
+                int pass=stage==0 ? 0 : lane ? 1 : stage-1;
                 // A row needs the ground of four turbines in one piece. So
                 // the gaps between the rows come first, then the ground of
                 // the farthest rows, and any ground only when all that is
                 // used up.
-                if(RowRank==null && (pass==1 || pass==2) || pass==2 && RowRooms<=40) continue;
+                if(!lane && RowRank==null && (pass==1 || pass==2) || pass==2 && RowRooms<=40) continue;
                 int keep=RowRank==null || pass==3 ? 0 : pass==2 ? 40 : int.MaxValue;
+                if(privateField && pass==0 && RowRank!=null) keep=int.MaxValue;
                 if(pass>0 && !ashore)
                 {
                     ashore=true;
@@ -439,7 +567,7 @@ namespace DspLayoutPlanner
                 BuildPreview[] fallback=null;
                 int alternatives=0;
                 var seen=new HashSet<Vector3>();
-                int limit=quote.Target>0 ? quote.Target : 90;
+                int limit=quote.Target>0 ? quote.Target : quote.Most>0 ? Math.Min(90,Math.Max(30,quote.Most)) : 90;
                 foreach(var origin in points)
                 {
                     if(foreign.Count>0 && foreign.Contains(origin)!=(owner==1)) continue;
@@ -479,12 +607,14 @@ namespace DspLayoutPlanner
                             if(work>=WindSlice) { work=0; yield return 1; }
                             work++;
                             if((pos-origin).sqrMagnitude>span*span || !seen.Add(pos)) continue;
+                            if(AutomationActor.IsCompanion && EnemyGround.Skip(factory,pos,"wind"))
+                            { quote.FogSkipped=true; continue; }
                             bool close=false;
                             foreach(var t in field)
                                 if((t.lpos-pos).sqrMagnitude<WindStep*WindStep) { close=true; break; }
                             if(close) continue;
                             work+=pass==0 ? 8 : 2;
-                            if(pass==0 && !Coast(pos) || keep>0 && RowRank(pos)<keep) continue;
+                            if(lane && !WindLane(pos) || pass==0 && !Coast(pos) || keep>0 && RowRank(pos)<keep) continue;
                             bool fits;
                             if(!clear.TryGetValue(pos,out fits))
                             {
@@ -504,13 +634,14 @@ namespace DspLayoutPlanner
                     {
                         yield return 0;
                         var layout=field.ToArray();
-                        if(MuzzleClearance.Layout(factory,layout) && ConstructionClearance.Fits(factory,layout) &&
+                        if(SurfaceSupply.KeepsMiners(factory,layout) && MuzzleClearance.Layout(factory,layout) && LandingGround.Fits(factory,layout) &&
                             SurfaceGround.TryApproach(planet,AutomationActor.Current.position,field[0].lpos,5,out approach,out walked))
                         {
                             quote.Stand=approach;
                             fallback=layout;
-                            if(quote.Target>0 || field.Count>=80 || !StockedWind && field.Count>=(pass==0 ? 60 : 30))
+                            if(quote.Target>0 || field.Count>=Math.Min(80,limit) || !StockedWind && field.Count>=(pass==0 ? 60 : 30))
                             {
+                                if(privateField) UnityEngine.Debug.Log("DSP Layout Planner site search: wind ground stage="+stage+" count="+fallback.Length);
                                 quote.Parts=fallback;
                                 yield break;
                             }
@@ -523,6 +654,7 @@ namespace DspLayoutPlanner
                 // on the ground of the next factory rows.
                 if(fallback!=null)
                 {
+                    if(privateField) UnityEngine.Debug.Log("DSP Layout Planner site search: wind ground stage="+stage+" count="+fallback.Length);
                     quote.Parts=fallback;
                     yield break;
                 }
@@ -562,6 +694,12 @@ namespace DspLayoutPlanner
                     Math.Max(work,actual+actual/5) : actual+actual/5;
             }
             bool grown=PlayerStock.Grown(f);
+            work=OwnRating(f,c,work,grown);
+            if(!grown) return work;
+            return MatureConsumer(f,c,work);
+        }
+        private static long OwnRating(PlanetFactory f,PowerConsumerComponent c,long work,bool grown)
+        {
             if(!grown && AutoBuilder.CellPart(f,c.entityId)) return c.idleEnergyPerTick;
             var e=f.entityPool[c.entityId];
             int extra=e.assemblerId>0 ? f.factorySystem.assemblerPool[e.assemblerId].extraPowerRatio :
@@ -571,8 +709,10 @@ namespace DspLayoutPlanner
             if((e.assemblerId>0 || e.labId>0) && sprayPower.TryGetValue(f,out booked) &&
                 booked.TryGetValue(c.entityId,out stamp) && stamp==FactoryStock.Generation(f,c.entityId))
                 extra=Math.Max(extra,Cargo.powerTable[LDB.items.Select(1143).Ability]);
-            work+=work*extra/1000;
-            if(!grown) return work;
+            return work+work*extra/1000;
+        }
+        private static long MatureConsumer(PlanetFactory f,PowerConsumerComponent c,long work)
+        {
             var ps=f.powerSystem;
             SharedGrid s;
             OwnMeter m;
@@ -595,10 +735,94 @@ namespace DspLayoutPlanner
         internal static long Design(PlanetFactory f, PowerNetwork net)
         {
             if(PlayerStock.Grown(f)) return MatureDemand(f,net,Firm(f,net),0);
-            return net.consumers.Distinct().Sum(id=>{
-                var c=f.powerSystem.consumerPool[id];
-                return c.id==id ? ConsumerLoad(f,c) : 0L;
-            });
+            return OpeningDemand(f,net,0,false);
+        }
+
+        private const double OpeningReserve=1.25;
+        private const long NewMachineTicks=30*3600L;
+        private sealed class Service
+        {
+            internal int Entity;
+            internal long Serial,First,Last,Rated;
+            internal bool Worked;
+        }
+        // No reading is taken while the companion is in the air. A short flight must not
+        // throw away the readings of the last hour.
+        private const long OpeningGap=36000;
+        private sealed class OpeningGrid
+        {
+            internal readonly OwnMeter Draw=new OwnMeter();
+            internal readonly Dictionary<int,Service> Machines=new Dictionary<int,Service>();
+            internal long Rated,Young,Other,LowSince=-1,Checked,ClearSince=-1;
+            internal bool Pending,Awake;
+            // No new order before this tick: a short while after a refusal, longer after a started job.
+            internal long Rest;
+            internal bool Ready { get { return !Draw.Partial && Draw.Last-Draw.Ready>=20*3600L; } }
+            internal void Record(PlanetFactory f,PowerConsumerComponent c,long tick)
+            {
+                Service m;
+                long serial=FactoryStock.Generation(f,c.entityId);
+                if(!Machines.TryGetValue(c.id,out m) || m.Entity!=c.entityId || m.Serial!=serial ||
+                    m.Rated!=c.workEnergyPerTick || tick-m.Last>OpeningGap)
+                    Machines[c.id]=m=new Service{Entity=c.entityId,Serial=serial,First=tick,Rated=c.workEnergyPerTick};
+                m.Last=tick;
+                if(c.requiredEnergy>c.idleEnergyPerTick) m.Worked=true;
+                long work=OwnRating(f,c,Math.Max(c.workEnergyPerTick,c.idleEnergyPerTick),false);
+                if(f.entityPool[c.entityId].stationId>0) work=Math.Min(work,25000L);
+                Rated+=work;
+                if(serial<=0 || tick-m.First<NewMachineTicks) Young+=work;
+                else if(!m.Worked) Young+=work/4;
+            }
+            internal long Book(long rated,long young)
+            {
+                return Ready ? Math.Min(rated,(long)Math.Ceiling(Draw.Peak*OpeningReserve)+young) : rated;
+            }
+        }
+        private static long OpeningDemand(PlanetFactory f,PowerNetwork net,int exclude,bool full)
+        {
+            return OpeningLoad(f,net,exclude,full,0);
+        }
+        // flat: what one station counts instead of its rating. The rating is what a full recharge
+        // draws for half a minute, and the measured peak holds the real charging already.
+        private static long OpeningLoad(PlanetFactory f,PowerNetwork net,int exclude,bool full,long flat)
+        {
+            SharedGrid s=null;
+            long now=GameMain.gameTick;
+            var o=!full && sharedPower.TryGetValue(net,out s) && !s.Mature && now>=s.Sample &&
+                now-s.Sample<=OpeningGap ? s.Opening : null;
+            long rated=0,young=0,other=0;
+            var ps=f.powerSystem;
+            foreach(int id in net.consumers.Distinct())
+            {
+                if(id<=0 || id==exclude || id>=ps.consumerCursor || id>=ps.consumerPool.Length) continue;
+                var c=ps.consumerPool[id];
+                if(c.id!=id || c.networkId!=net.id) continue;
+                if(o==null || !o.Ready) { rated+=ConsumerLoad(f,c); continue; }
+                long serial=FactoryStock.Generation(f,c.entityId);
+                if(serial<=0 && FactoryStock.Foreign(f,c.entityId)) { other+=ConsumerLoad(f,c); continue; }
+                if(c.entityId<=0 || c.entityId>=f.entityCursor) { other+=ConsumerLoad(f,c); continue; }
+                long work=OwnRating(f,c,Math.Max(c.workEnergyPerTick,c.idleEnergyPerTick),false);
+                if(flat>0 && f.entityPool[c.entityId].stationId>0) work=Math.Min(work,flat);
+                rated+=work;
+                // Recheck the live list. A paid preview can become a consumer between samples.
+                Service m;
+                if(!o.Machines.TryGetValue(id,out m) || m.Last!=o.Draw.Last || m.Entity!=c.entityId ||
+                    m.Rated!=c.workEnergyPerTick || m.Serial<=0 || m.Serial!=serial ||
+                    now-m.First<NewMachineTicks) young+=work;
+                // It stood for half an hour without its material. A quarter stays booked.
+                else if(!m.Worked) young+=work/4;
+            }
+            if(o==null || !o.Ready) return rated;
+            long booked=o.Book(rated,young);
+            if(exclude==0 && (rated-booked)*10>rated+other && (s.BookLog<0 || now-s.BookLog>=36000))
+            {
+                s.BookLog=now;
+                UnityEngine.Debug.Log("DSP Layout Planner site search: load book tick="+now+" grid="+net.id+
+                    " ratedMW="+(rated+other)*.00006+" peakMW="+o.Draw.Peak*.00006+" youngMW="+young*.00006+
+                    " bookedMW="+(booked+other)*.00006+" capacityMW="+net.energyCapacity*.00006+
+                    " samples="+(1+(o.Draw.Last-o.Draw.Ready)/300));
+            }
+            return booked+other;
         }
         private static long MatureDemand(PlanetFactory f,PowerNetwork net,long capacity,int exclude)
         {
@@ -818,6 +1042,17 @@ namespace DspLayoutPlanner
             }
             return quote;
         }
+        internal bool CanRunTurn(BuildPreview miner,BuildPreview[] parts)
+        {
+            var nodes=parts.Where(p=>p.desc.isPowerNode).Select(p=>PowerNode(p.item,p.lpos)).ToArray();
+            var loads=Loads(new[]{miner},1,null);
+            var nearby=existing.Where(n=>nodes.Any(p=>WouldConnect(n,p)) ||
+                loads.Any(l=>n.Position.DistanceSquared(l.Position)<=n.Cover*n.Cover)).ToArray();
+            var spare=nearby.Select(n=>n.Network).Distinct().ToDictionary(id=>id,id=>firm[id]-demand[id]);
+            return loads.Length==1 && PowerSimulation.CanServe(nearby,spare,loads.Concat(disconnected.Where(l=>
+                nodes.Any(n=>n.Position.DistanceSquared(l.Position)<=n.Cover*n.Cover))).ToArray(),nodes);
+        }
+
         internal bool StartingFuel;
         internal bool MeetsMargin(FactoryPowerSite site, BuildPreview[] additions)
         {
@@ -918,6 +1153,8 @@ namespace DspLayoutPlanner
             internal int Consumers;
             internal readonly Meter Required=new Meter(),Capacity=new Meter();
             internal OwnMeter Whole;
+            internal OpeningGrid Opening;
+            internal long BookLog=-1;
             internal bool Mature;
             internal int Count,Fresh;
             internal long Design,Logged=-1,Reported,Quoted=-1,Load,Young;
@@ -939,6 +1176,16 @@ namespace DspLayoutPlanner
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<PowerNetwork,SharedGrid> sharedPower=
             new System.Runtime.CompilerServices.ConditionalWeakTable<PowerNetwork,SharedGrid>();
 
+        internal static object NetworkBook(PowerNetwork net)
+        {
+            return sharedPower.GetOrCreateValue(net);
+        }
+        internal static void ForgetNetwork(PowerNetwork net)
+        {
+            sharedPower.Remove(net);
+            studyLoads.Remove(net);
+        }
+
         private static long Measured(PowerSystem ps,int grid,int key,int entity,long current)
         {
             var meter=CurrentMeter(ps,grid,key,entity);
@@ -959,10 +1206,35 @@ namespace DspLayoutPlanner
         // Consumer ids survive network merges. Generators and young-home readings stay on the grid.
         private sealed class SharedHome
         {
-            internal long Seen=-1,Sample=-1;
+            internal long Seen=-1,Sample=-1,Pruned=-1;
+            internal long ServiceTick=-1;
+            internal int Seconds,Below97,Below90;
             internal readonly Dictionary<int,Meter> Meters=new Dictionary<int,Meter>();
             internal readonly Dictionary<int,OwnMeter> Own=new Dictionary<int,OwnMeter>();
             internal readonly List<OwnMeter> Young=new List<OwnMeter>();
+        }
+        internal static long LastBlockPlan=-1;
+        private static bool LiveConsumer(PowerSystem ps,int id,int entity)
+        {
+            return id>0 && id<ps.consumerCursor && id<ps.consumerPool.Length &&
+                ps.consumerPool[id].id==id && ps.consumerPool[id].entityId==entity;
+        }
+        internal static void PruneMeters(PlanetFactory f,long tick)
+        {
+            SharedHome home;
+            if(f==null || tick==LastBlockPlan || !sharedHomes.TryGetValue(f,out home) ||
+                home.Pruned>=0 && tick-home.Pruned<36000) return;
+            var ps=f.powerSystem;
+            if(ps==null || ps.consumerPool==null) return;
+            home.Pruned=tick;
+            var stale=new List<int>();
+            foreach(var p in home.Own)
+                if(!LiveConsumer(ps,p.Key,p.Value.Entity)) stale.Add(p.Key);
+            foreach(int id in stale) home.Own.Remove(id);
+            stale.Clear();
+            foreach(var p in home.Meters)
+                if(!LiveConsumer(ps,p.Key,p.Value.Entity)) stale.Add(p.Key);
+            foreach(int id in stale) home.Meters.Remove(id);
         }
         internal static bool RanDry(PlanetFactory f,int entity)
         {
@@ -1034,6 +1306,16 @@ namespace DspLayoutPlanner
             bool tracked=s.Mature && s.Sample>=0 && tick>s.Sample && tick-s.Sample<=648000;
             bool kept=tracked && tick-s.Sample<=216000;
             s.Mature=PlayerStock.Grown(f);
+            var owner=RemoteIndustry.Current;
+            if(s.Mature || owner==null || owner.Campaign==null || owner.Campaign.Factory!=f) s.Opening=null;
+            else if(s.Opening==null || tick<s.Sample || tick-s.Sample>OpeningGap || s.Opening.Draw.Entity!=net.id)
+            {
+                if(tick<s.Sample) s.BookLog=-1;
+                s.Opening=new OpeningGrid();
+            }
+            var opening=s.Opening;
+            long previous=opening==null ? 0 : opening.Book(opening.Rated,opening.Young);
+            if(opening!=null) opening.Rated=opening.Young=opening.Other=0;
             if(tick<s.Sample || tick-s.Sample>300)
             {
                 if(!tracked || !s.Mature) s.Meters.Clear();
@@ -1061,7 +1343,11 @@ namespace DspLayoutPlanner
                 if(s.Mature) s.Design+=Math.Max(c.workEnergyPerTick,c.idleEnergyPerTick);
                 if(!FactoryStock.Foreign(f,c.entityId))
                 {
-                    if(!s.Mature) continue;
+                    if(!s.Mature)
+                    {
+                        if(opening!=null) opening.Record(f,c,tick);
+                        continue;
+                    }
                     OwnMeter own;
                     long serial=FactoryStock.Generation(f,c.entityId);
                     bool known=s.Home.Own.TryGetValue(i,out own) && own.Entity==c.entityId && own.Serial==serial &&
@@ -1103,7 +1389,15 @@ namespace DspLayoutPlanner
                         young+=Math.Max(0L,Math.Max(c.workEnergyPerTick,c.idleEnergyPerTick)-Math.Max(0L,c.requiredEnergy));
                     }
                 }
-                else s.Record(i,c.entityId,c.requiredEnergy,tick);
+                else
+                {
+                    s.Record(i,c.entityId,c.requiredEnergy,tick);
+                    if(opening!=null)
+                    {
+                        long average=s.Meters[i].Average;
+                        opening.Other+=average+average/5;
+                    }
+                }
                 load+=Math.Max(0L,c.requiredEnergy);
             }
             if(s.Mature)
@@ -1120,6 +1414,15 @@ namespace DspLayoutPlanner
                         " observed="+(restart ? 0 : tick-s.Whole.Ready)+" fresh="+s.Fresh+" rerated="+rerated);
                 s.Consumers=net.consumers.Count;
                 s.Whole.AddReading(net.id,net.energyRequired,0,tick,restart);
+            }
+            if(opening!=null)
+            {
+                var meter=opening.Draw;
+                long peak=opening.Ready ? meter.Peak : -1;
+                meter.AddReading(net.id,Math.Max(0L,net.energyRequired-load),0,tick,meter.Entity==0);
+                long booked=opening.Book(opening.Rated,opening.Young);
+                if(booked+opening.Other<=Math.Min(net.energyCapacity,Firm(f,net))) opening.Awake=false;
+                else if(peak>=0 && meter.Peak>peak && booked>previous) opening.Awake=true;
             }
             s.Young=young;
             if(shared) sharedHomes.GetOrCreateValue(f).Seen=tick;
@@ -1220,10 +1523,81 @@ namespace DspLayoutPlanner
             return gap+gap/5;
         }
 
+        // Without its charging stations the grid would have more than enough. They are patient.
+        private static bool OnlyCharging(PlanetFactory f,PowerNetwork net)
+        {
+            long station=0;
+            var ps=f.powerSystem;
+            foreach(int id in net.consumers)
+            {
+                if(id<=0 || id>=ps.consumerCursor || id>=ps.consumerPool.Length) continue;
+                var c=ps.consumerPool[id];
+                if(c.id==id && c.networkId==net.id && c.entityId>0 && c.entityId<f.entityCursor &&
+                    f.entityPool[c.entityId].stationId>0) station+=Math.Max(0L,c.requiredEnergy);
+            }
+            return station>0 && (net.energyRequired-station)*2<=net.energyCapacity;
+        }
+
+        private static void CheckService(PlanetFactory f,PowerNetwork net,long tick,ref double worst)
+        {
+            SharedGrid s;
+            if(!sharedPower.TryGetValue(net,out s) || s.Opening==null || tick-s.Sample>300) return;
+            var o=s.Opening;
+            if(o.Rated>0 && net.energyRequired>0) worst=Math.Min(worst,net.consumerRatio);
+            if(o.Rated==0 || net.energyRequired<=0 || net.consumerRatio>=.97 ||
+                tick-o.Checked>60 || tick<o.Checked) o.LowSince=-1;
+            o.Checked=tick;
+            if(o.Rated>0 && net.energyRequired>0 && net.consumerRatio<.97 && o.LowSince<0) o.LowSince=tick;
+            if(!o.Awake && o.LowSince<0)
+            {
+                o.Pending=false;
+                if(o.ClearSince<0) o.ClearSince=tick;
+                if(tick-o.ClearSince>=3600) o.Rest=0;
+                return;
+            }
+            o.ClearSince=-1;
+            if(tick<o.Rest || o.Pending || o.Rated<=0 || !o.Awake && tick-o.LowSince<=3600) return;
+            if(!o.Awake && OnlyCharging(f,net))
+            {
+                o.Rest=tick+3600;
+                if(tick-o.LowSince<=7200) UnityEngine.Debug.Log("DSP Layout Planner site search: load patient tick="+tick+" grid="+net.id+
+                    " ratio="+net.consumerRatio+" capacityMW="+net.energyCapacity*.00006);
+                return;
+            }
+            o.Pending=true;
+            UnityEngine.Debug.Log("DSP Layout Planner site search: load short tick="+tick+" grid="+net.id+
+                " awake="+o.Awake+" lowSec="+(o.LowSince<0 ? 0 : (tick-o.LowSince)/60)+
+                " ratio="+net.consumerRatio+" bookedMW="+(o.Book(o.Rated,o.Young)+o.Other)*.00006+
+                " capacityMW="+net.energyCapacity*.00006);
+        }
+        internal static void LoadOrdered(PlanetFactory f,int grid)
+        {
+            SharedGrid s;
+            var ps=f.powerSystem;
+            if(grid>0 && grid<ps.netCursor && ps.netPool[grid]!=null && sharedPower.TryGetValue(ps.netPool[grid],out s) &&
+                s.Opening!=null) s.Opening.Rest=GameMain.gameTick+36000;
+        }
+        internal static int LoadAlert(PlanetFactory f)
+        {
+            var ps=f==null ? null : f.powerSystem;
+            if(ps==null || ps.netPool==null || PlayerStock.Grown(f)) return 0;
+            for(int id=1;id<ps.netCursor;id++)
+            {
+                var net=ps.netPool[id];
+                SharedGrid s;
+                if(net!=null && net.id==id && sharedPower.TryGetValue(net,out s) && s.Opening!=null &&
+                    s.Opening.Pending && s.Opening.Rated>0 && GameMain.gameTick>=s.Opening.Checked &&
+                    GameMain.gameTick-s.Opening.Checked<=60) return id;
+            }
+            return 0;
+        }
+
         private sealed class StudyLoad
         {
             internal readonly long[] Recent = new long[30];
             internal long LastSecond = -1;
+            internal long LastQuote;
+            internal int Below,Run,Longest,Readings;
             internal readonly long[] Available = new long[30];
             internal int Count;
         }
@@ -1238,20 +1612,50 @@ namespace DspLayoutPlanner
                 factory.powerSystem.consumerPool == null) return;
             var system = factory.powerSystem;
             long second = tick / 60;
+            double worst=1;
             for (int i = 1; i < system.netCursor; i++)
             {
                 var net = system.netPool[i];
                 if (net == null || net.id != i || net.consumers == null) continue;
                 if(tick%300==0) SampleShared(factory,net,tick);
+                CheckService(factory,net,tick,ref worst);
                 if(net.energyRequired<=0) continue;
                 var sample = studyLoads.GetOrCreateValue(net);
                 if (sample.LastSecond == second) continue;
                 if (sample.LastSecond != second - 1) sample.Count = 0;
+                if(sample.LastSecond!=second-1) sample.Run=0;
                 sample.LastSecond = second;
+                if(net.consumers.Count>=500 && !PlayerStock.SharedHome(factory))
+                {
+                    sample.Readings++;
+                    if(net.consumerRatio<.97)
+                    {
+                        sample.Below++;
+                        sample.Longest=Math.Max(sample.Longest,++sample.Run);
+                    }
+                    else sample.Run=0;
+                    if(sample.Readings>=1800 || sample.Run==5)
+                    {
+                        UnityEngine.Debug.Log("DSP Layout Planner site search: district service tick="+tick+" grid="+i+
+                            " below97="+sample.Below+"/"+sample.Readings+" longestSec="+sample.Longest+
+                            " ratio="+net.consumerRatio+" MW="+net.energyRequired*.00006+"/"+net.energyCapacity*.00006);
+                        sample.Below=sample.Longest=sample.Readings=0;
+                    }
+                }
                 sample.Recent[second % sample.Recent.Length] = ResearchDraw(factory, net);
                 sample.Available[second % sample.Recent.Length] = net.energyCapacity;
                 sample.Count = Math.Min(sample.Count + 1, sample.Recent.Length);
             }
+            var owner=RemoteIndustry.Current;
+            if(owner==null || owner.Campaign==null || owner.Campaign.Factory!=factory || PlayerStock.Grown(factory)) return;
+            var home=sharedHomes.GetOrCreateValue(factory);
+            if(home.ServiceTick==tick) return;
+            home.ServiceTick=tick;
+            home.Seconds++;
+            if(worst<.97) home.Below97++;
+            if(worst<.90) home.Below90++;
+            if(tick%36000==0) UnityEngine.Debug.Log("DSP Layout Planner site search: load service tick="+tick+
+                " seconds="+home.Seconds+" below97="+home.Below97+" below90="+home.Below90);
         }
 
         internal static bool StableWindow(PowerNetwork grid,long tick,out long peak,out long low)
@@ -1337,6 +1741,12 @@ namespace DspLayoutPlanner
             if(generator.gamma && generator.productId>0) return 0L;
             if(!generator.photovoltaic && FactoryStock.Foreign(factory,generator.entityId))
                 return Measured(system,generator.networkId,-id,generator.entityId,generator.capacityCurrentTick);
+            if (entity.protoId==2204 && (generator.fuelEnergy>0 && generator.curFuelId==1114 ||
+                generator.fuelCount>0 && generator.fuelId==1114) && FactoryStock.Generation(factory,entity.id)>0)
+            {
+                long oil=FactoryStock.OilPower(factory,generator);
+                if (oil>=0) return oil;
+            }
             if(entity.protoId==2204 && PlayerStock.Grown(factory) && generator.fuelEnergy>0 &&
                 (generator.curFuelId==1120 || generator.curFuelId==1114) && generator.fuelId==generator.curFuelId &&
                 generator.fuelCount>0) return Math.Min(generator.genEnergyPerTick,generator.capacityCurrentTick);
@@ -1371,7 +1781,10 @@ namespace DspLayoutPlanner
                 if (id <= 0 || id >= factory.powerSystem.consumerCursor || id >= factory.powerSystem.consumerPool.Length) continue;
                 var con = factory.powerSystem.consumerPool[id];
                 if (con.id != id || con.entityId <= 0 || con.entityId >= factory.entityCursor || con.entityId >= factory.entityPool.Length) continue;
-                int lab = factory.entityPool[con.entityId].labId;
+                var entity=factory.entityPool[con.entityId];
+                if((entity.ejectorId>0 || entity.siloId>0) && !FactoryStock.Foreign(factory,con.entityId))
+                    draw+=Math.Max(0,con.workEnergyPerTick-con.requiredEnergy);
+                int lab = entity.labId;
                 if (lab > 0 && !FactoryStock.Foreign(factory,con.entityId) && factory.factorySystem.labPool != null && lab < factory.factorySystem.labCursor &&
                     factory.factorySystem.labPool[lab].id == lab && factory.factorySystem.labPool[lab].researchMode)
                     draw += Math.Max(0, con.workEnergyPerTick - con.requiredEnergy);
@@ -1433,11 +1846,7 @@ namespace DspLayoutPlanner
                     continue;
                 }
                 firm[index] = network.generators.Sum(id=>FirmCapacity(factory,id))+NaturalPower.SolarCapacity(factory,network,true);
-                demand[index] = network.consumers.Distinct().Sum(id =>
-                {
-                    PowerConsumerComponent consumer = system.consumerPool[id];
-                    return consumer.id == id && id != reassessConsumer ? ConsumerLoad(factory,consumer) : 0L;
-                });
+                demand[index]=OpeningDemand(factory,network,reassessConsumer,false);
                 StudyLoad recent;
                 if (stockedStudy && studyLoads.TryGetValue(network, out recent) && recent.Count >= 10 &&
                     GameMain.gameTick / 60 - recent.LastSecond <= 1)
@@ -1459,6 +1868,8 @@ namespace DspLayoutPlanner
                 ItemProto item = LDB.items.Select(entity.protoId);
                 if (entity.id != node.entityId || item == null || item.prefabDesc == null)
                     continue;
+                // Temporary cells cannot anchor a row after collection.
+                if(entity.powerAccId>0 && FactoryStock.ReservedCell(factory,node.entityId)) continue;
                 existing.Add(new PowerSimulation.Node
                 {
                     Position = Position(entity.pos), Network = node.networkId, Connect = node.connectDistance,
@@ -1640,7 +2051,16 @@ namespace DspLayoutPlanner
         internal BuildPreview[] Plan(BuildPreview[] layout, Vector3 center, Vector3 approach, float reach,
             out long work, out int cost, double minimumPower, bool isolated, BuildPreview passiveStation)
         {
-            return PlanForLoads(layout, center, approach, reach, Loads(layout, minimumPower, passiveStation), isolated, out work, out cost, passiveStation);
+            if(SurfaceSupply.SurveyingExits!=null || !AutomationActor.IsCompanion)
+                return PlanForLoads(layout,center,approach,reach,Loads(layout,minimumPower,passiveStation),isolated,out work,out cost,passiveStation);
+            long draw=0; int price=0;
+            BuildPreview[] parts=null;
+            bool ok=SurfaceSupply.TrySites(()=>{
+                parts=PlanForLoads(layout,center,approach,reach,Loads(layout,minimumPower,passiveStation),isolated,out draw,out price,passiveStation);
+                return parts!=null && SurfaceSupply.KeepsMiners(factory,parts);
+            });
+            work=draw; cost=price;
+            return ok ? parts : null;
         }
 
         // Keep the ground of a planned row free of the new poles and turbines.
@@ -1662,10 +2082,13 @@ namespace DspLayoutPlanner
                 }).Where(load => load.Work > 0).ToArray();
         }
 
+        // Ground in front of the new line's product chest. Poles and plants stay off it.
+        internal BuildPreview[] ExitWay;
         internal BuildPreview[] PlanFactory(BuildPreview[] layout, Vector3 center, Vector3 stand, float reach,
             out long work, out int cost, out double extraWalk, out double droneMinutes)
         {
-            var best = Plan(layout, center, stand, reach, out work, out cost);
+            var ground = ExitWay == null || ExitWay.Length == 0 ? layout : layout.Concat(ExitWay).ToArray();
+            var best = Plan(ground, center, stand, reach, out work, out cost);
             var player = AutomationActor.Current;
             extraWalk = 0;
             droneMinutes = best == null ? 0 : ConstructionWorksite.PowerDispatchMinutes(player, stand, best);
@@ -1707,7 +2130,7 @@ namespace DspLayoutPlanner
                 var options = new List<PowerSimulation.Node>();
                 var plants = new List<BuildPreview>();
                 var arms = new Dictionary<int, BuildPreview>();
-                AddThermalSites(layout, origin, reach, nodes, options, plants, arms, source);
+                AddThermalSites(ground, origin, reach, nodes, options, plants, arms, source);
                 for (int i = 0; i < options.Count; i++)
                 {
                     var generator = options[i];
@@ -1727,7 +2150,7 @@ namespace DspLayoutPlanner
                     double travel = 2 * path.Length / speed;
                     if (windCount==0 && travel + FundedMinutes(layout, pair) >= bestTime) continue;
                     long localDraw; int localCost;
-                    var local = PlanForLoads(layout.Concat(pair).ToArray(), center, stand, reach, loads, false, out localDraw,
+                    var local = PlanForLoads(ground.Concat(pair).ToArray(), center, stand, reach, loads, false, out localDraw,
                         out localCost, suppliedNetwork: networks[0], extraGeneration: gain);
                     if (local == null) continue;
                     var proposal = local.Concat(pair).ToArray();
@@ -1940,7 +2363,7 @@ namespace DspLayoutPlanner
         {
             internal LaunchFeedPort Point;
             internal int Slot;
-            internal bool? Clear;
+            internal bool? Clear, Open;
         }
 
         private Dictionary<FuelLine,FuelPort[][]> surveyedPorts;
@@ -2024,6 +2447,7 @@ namespace DspLayoutPlanner
             foreach (var source in sources ?? fuelLines)
             {
                 var desc = source.Plant.prefabDesc;
+                if(HelpStock!=null && !sorters.Any(s=>HelpCount(s.ID)>0)) continue;
                 if (desc.slotPoses == null || desc.slotPoses.Length == 0) continue;
                 if ((source.Position - stand).sqrMagnitude > reach * reach || layout.Any(p => p.inputObjId == source.SourceEntity || p.inputObjId == source.Pickup)) continue;
                 var starterGrids = connected.Where(n => firm[n.Network] > 0 &&
@@ -2041,13 +2465,14 @@ namespace DspLayoutPlanner
                             continue;
                         if (!location.Clear.HasValue)
                             location.Clear = SurfaceGround.FacilityFits(planet, desc, port.Center, port.Rotation);
-                        if (!location.Clear.Value ||
+                        if (!location.Clear.Value || !SurfaceSupply.ClearMiner(factory,desc,port.Center) ||
                             layout.Any(p => p.desc.isEjector && !MuzzleClearance.Apart(factory,p.lpos,desc,port.Center,port.Rotation) ||
                                 Vector3.Distance(p.lpos, port.Center) < Clearance(p.desc) + Clearance(desc) ||
                                 p.desc.isInserter && ConstructionClearance.SorterDistanceSquared(p,port.Center) <
                                     (Clearance(desc) + 0.45f) * (Clearance(desc) + 0.45f))) continue;
                         int span = port.Span;
-                        ItemProto arm = sorters.OrderByDescending(s => source.NetCapacity(s, span)).First();
+                        ItemProto arm = (HelpStock==null ? sorters : sorters.Where(s=>HelpCount(s.ID)>0))
+                            .OrderByDescending(s => source.NetCapacity(s, span)).First();
                         long net = source.NetCapacity(arm, span);
                         // The native inserter stops below 10% power. Do not rely on the
                         // generator's own future output to deliver its first fuel.
@@ -2076,6 +2501,12 @@ namespace DspLayoutPlanner
                             Generation = net, Cost = EquipmentCost(source.Plant) + EquipmentCost(arm) };
                         if (connected.Any(n => PowerSimulation.Conflicts(n, node))) continue;
                         if (proven && !Payable(machine, sorter)) { refusedPads++; continue; }
+                        // Every quote meets this test at its end. A dead socket must not come back each time.
+                        if (!proven && AutomationActor.IsCompanion)
+                        {
+                            if (!location.Open.HasValue) location.Open=LandingGround.Fits(factory,new[] { machine, sorter });
+                            if (!location.Open.Value) continue;
+                        }
                         arms.Add(candidates.Count, sorter);
                         candidates.Add(node);
                         previews.Add(machine);
@@ -2091,7 +2522,7 @@ namespace DspLayoutPlanner
         private int refusedPads;
         private bool Payable(BuildPreview plant, BuildPreview arm)
         {
-            try { ConstructionClearance.RequireUnpaid(factory, new[] { plant, arm }); return true; }
+            try { LandingGround.RequireUnpaid(factory, new[] { plant, arm }); return true; }
             catch (ProductionSiteUnavailable) { return false; }
         }
 
@@ -2142,9 +2573,19 @@ namespace DspLayoutPlanner
                     }
                 return total;
             }
+            internal string HelpFailure()
+            {
+                if(source.HelpCount(2204)+source.HelpCount(2211)==0) return "plant";
+                if(!new[]{2011,2012,2013,2014}.Any(id=>source.HelpCount(id)>0)) return "sorter";
+                if(!source.fuelLines.Any(l=>source.HelpCount(l.Plant.ID)>0 &&
+                    PlayerStock.CanConnect(source.factory,l.Pickup,l.Fuel.ID))) return "feed";
+                return "site";
+            }
+
             // False while neighbourhoods remain.
             internal bool Advance()
             {
+                if(MuzzleClearance.WaitForGround(source.factory)) return false;
                 long allowance=SearchBudget.Ticks(4);
                 if(allowance<=0) return false;
                 long stop = System.Diagnostics.Stopwatch.GetTimestamp() + allowance;
@@ -2158,8 +2599,104 @@ namespace DspLayoutPlanner
             }
         }
 
+        // A request uses the live gap without publishing it to automatic support.
+        internal long HelpGap;
+        internal Dictionary<int,int> HelpStock;
+        internal static int RequestWind(long gap,long unit,int available,bool bench)
+        {
+            if(unit<=0 || gap<=0 || gap>unit*PlanetPowerSites.MaxAdditions) return 0;
+            int count=(int)(1+(gap-1)/unit);
+            return bench ? count : Math.Min(count,available+3);
+        }
+        private int HelpCount(int item)
+        {
+            int held;
+            return HelpStock.TryGetValue(item,out held) ? held : 0;
+        }
+        private IEnumerable<BuildPreview[]> RequestSites(int grid,Vector3 stand,float reach)
+        {
+            if(grid<=0 || !firm.ContainsKey(grid)) yield break;
+            var wind=equipment.FirstOrDefault(IsWind);
+            long unit=wind==null ? 0 : WindCapacity(wind.prefabDesc.genEnergyPerTick);
+            int count=Math.Min(WindRetirement.Allowance(factory,grid),
+                RequestWind(HelpGap,unit,HelpCount(2203),AutoBuilder.HelpBench(factory)));
+            var here=AutomationActor.Current.position;
+            var map=SurfaceGround.Map(planet,here);
+            // Small gaps favour wind. A fuel plant must have its own sustainable
+            // feed and connect to this grid alone.
+            for(int pass=0;pass<2;pass++)
+            {
+                if((pass==0)==(count>0 && HelpGap<=4*unit))
+                {
+                    if(count==0) continue;
+                    var quote=new WindQuote { Target=count };
+                    // Keep the proximity ordering without a station's 32 m exclusion yard.
+                    int slices=0;
+                    foreach(int step in WindSurvey(grid,new BuildPreview[0],stand-stand.normalized*35,quote))
+                    {
+                        if(++slices>72) break;
+                        yield return null;
+                    }
+                    var field=new List<BuildPreview>();
+                    if(quote.Parts!=null && quote.Parts.All(p=>AddGeneration(grid,field,p)) &&
+                        AutoBuilder.WorksitesReachable(map,quote.Parts,here,reach))
+                    { yield return quote.Parts; yield break; }
+                    continue;
+                }
+                if(sorters.Length==0 || !sorters.Any(s=>HelpCount(s.ID)>0) ||
+                    factory.powerSystem.netPool[grid].consumerRatio<.1) continue;
+                var nodes=existing.ToArray();
+                var parts=new List<BuildPreview>();
+                var used=new HashSet<int>();
+                long supplied=0;
+                int probes=0;
+                foreach(var line in fuelLines.Where(l=>(l.Plant.ID==2211 || l.Plant.ID==2204) && HelpCount(l.Plant.ID)>0)
+                    .OrderByDescending(l=>l.Plant.ID==(HelpGap>50000 ? 2211 : 2204))
+                    .ThenBy(l=>(l.Position-stand).sqrMagnitude))
+                {
+                    if(++probes>64) break;
+                    if(used.Contains(line.SourceEntity) || HelpCount(line.Plant.ID)==0 ||
+                        !PlayerStock.CanConnect(factory,line.Pickup,line.Fuel.ID) ||
+                        line.Outlet!=null && (!line.Outlet.HasCargo(factory) || line.Outlet.PerMinute<
+                            ThermalFuelBudget.FullLoad(line.Plant.prefabDesc.useFuelPerTick,line.Fuel.HeatValue))) continue;
+                    var options=new List<PowerSimulation.Node>();
+                    var plants=new List<BuildPreview>();
+                    var arms=new Dictionary<int,BuildPreview>();
+                    yield return null;
+                    AddThermalSites(parts.ToArray(),line.Position,reach,nodes,options,plants,arms,new[]{line},true);
+                    for(int i=0;i<options.Count;i++)
+                    {
+                        var site=options[i];
+                        var grids=nodes.Where(n=>WouldConnect(n,site)).Select(n=>n.Network).Distinct().Take(2).ToArray();
+                        if(grids.Length!=1 || grids[0]!=grid) continue;
+                        var arm=arms[i];
+                        var pair=new[]{plants[i],arm};
+                        if(!LandingGround.Fits(factory,parts.Concat(pair).ToArray()) ||
+                            !AutoBuilder.WorksitesReachable(map,pair,here,reach)) continue;
+                        HelpStock[line.Plant.ID]--;
+                        HelpStock[arm.item.ID]--;
+                        parts.AddRange(pair);
+                        used.Add(line.SourceEntity);
+                        supplied+=site.Generation;
+                        UnityEngine.Debug.Log("DSP Layout Planner site search: help power pad grid="+grid+
+                            " plant="+line.Plant.ID+" fuel="+line.Fuel.ID+" pickup="+line.Pickup+" net="+site.Generation);
+                        break;
+                    }
+                    if(supplied>=HelpGap || used.Count>=4 || !sorters.Any(s=>HelpCount(s.ID)>0)) break;
+                }
+                if(parts.Count>0) { yield return parts.ToArray(); yield break; }
+            }
+        }
+
         private IEnumerable<BuildPreview[]> RepairSteps(int entityId, Vector3 stand, float reach, double minimumPower)
         {
+            if(HelpStock!=null)
+            {
+                var e=factory.entityPool[entityId];
+                foreach(var group in RequestSites(factory.powerSystem.consumerPool[e.powerConId].networkId,stand,reach))
+                    yield return group;
+                yield break;
+            }
             if (factory.entityPool == null || factory.powerSystem == null || factory.powerSystem.nodePool == null ||
                 factory.powerSystem.consumerPool == null) yield break;
             EntityData entity = factory.entityPool[entityId];
@@ -2238,7 +2775,7 @@ namespace DspLayoutPlanner
                 {
                     var site=new FactoryPowerSite { Production=layout, Center=anchor, Stand=anchor, Reach=reach };
                     supplement=measured.PlanGridLoad(site,minimumPower);
-                    yield return reachable(supplement) && ConstructionClearance.Fits(factory,supplement) ? supplement : null;
+                    yield return reachable(supplement) && LandingGround.Fits(factory,supplement) ? supplement : null;
                 }
         }
 
@@ -2338,6 +2875,7 @@ namespace DspLayoutPlanner
                     return false;
             }
 
+            if (!SurfaceSupply.ClearMiner(factory,desc,position)) return false;
             if (siteSurvey == null) return FitsWorld(desc, position);
             // KeyValuePair<int,Vector3> uses the runtime's ValueType equality
             // and can hash a whole planet's worth of positions by item alone.
@@ -2364,7 +2902,7 @@ namespace DspLayoutPlanner
                 !SurfaceGround.TryDry(planet, position, out ground)) return false;
             Quaternion rotation = Maths.SphericalRotation(position, 0);
             if (!MuzzleClearance.Fits(factory,desc,position,rotation)) return false;
-            if (!ConstructionClearance.FacilityFits(factory, desc, position, rotation)) return false;
+            if (!LandingGround.FacilityFits(factory, desc, position, rotation)) return false;
             if (!SurfaceGround.SupportsFacility(planet, desc, position, rotation)) return false;
             int obstacles = (1 << (int)Layer.BuildingCollider) | (1 << (int)Layer.BuildPreview) |
                 (1 << (int)Layer.Vein) | SurfaceGround.Plants;

@@ -50,6 +50,14 @@ namespace DspLayoutPlanner
         private readonly Dictionary<int, Retry> retries = new Dictionary<int, Retry>();
         private bool researchWork;
         private bool researchComponent;
+        internal bool HoldingSite(int product,Dictionary<int,long> ids)
+        {
+            return Job!=null && item==product || Chain!=null && Chain.NeedsEquipment(product,ids) ||
+                Box!=null && Box.UsesEquipment(product,ids) || heldRows.Any(h=>h!=null &&
+                    (h.Product==product || h.Chain!=null && h.Chain.NeedsEquipment(product,ids) ||
+                    h.Kit!=null && h.Kit.UsesEquipment(product,ids)));
+        }
+
         internal int StudyComponent { get { return researchComponent && Chain != null ? item : 0; } }
         internal int WorkItem { get { return Job==null ? 0 : item; } }
         private int researchGoal;
@@ -289,6 +297,7 @@ namespace DspLayoutPlanner
                     { OwnBox=true, IndependentRed=product==6002, ResizeCampaignLine=true };
             }
             catch (ProductionSiteUnavailable) { return false; }
+            Phase.OpeningQuote=Chain;
             item=researchGoal=product; rate=bid; sizedItem=0;
             researchComponent=false; researchWork=forecastProject=true;
             studyInputs.Clear();
@@ -374,12 +383,42 @@ namespace DspLayoutPlanner
                     GameMain.history.TechUnlocked(1111) && AutomationActor.Current.factory.factoryStorage.tankCursor>1;
             }
         }
+        private bool oilPlanning;
         internal bool ExtendRefinery(Player worker,SurfaceOutlet[] known)
+        {
+            return ReviewRefinery(worker,known,null);
+        }
+
+        private IEnumerable<AutoBuilder> SurplusOil(Player worker,SurfaceOutlet[] known,ProductionChain concurrent,
+            FactorySurvey.OilBank[] banks)
+        {
+            var power=new SurfacePower(worker.planetData,GameMain.history,0,false,
+                new SurfacePower.FuelLine { Plant=LDB.items.Select(2204),Fuel=LDB.items.Select(1114) }) { Phase=Phase };
+            foreach (var bank in banks)
+            foreach (var offer in SurfaceSupply.ForLink(worker.planetData,bank.End,false).OilLane(power,Phase,bank,known,null))
+            {
+                if (offer==null) { yield return null; continue; }
+                var job=offer.Start();
+                if (concurrent==null || concurrent.LeavesRoomFor(job)) { yield return job; yield break; }
+                job.Dispose();
+            }
+        }
+
+        internal bool ReviewRefinery(Player worker,SurfaceOutlet[] known,ProductionChain concurrent)
         {
             long now=GameMain.gameTick;
             if (Job!=null || !Scoped || now<nextTankReview || !GameMain.history.TechUnlocked(1111) ||
                 worker.factory.factoryStorage.tankCursor<=1 || !AutoBuilder.CanStartSurfaceOrder(worker)) return false;
             nextTankReview=now+1800;
+            var banks=FactoryStock.OilOrders(worker.factory,null);
+            if (banks.Length>0)
+            {
+                pendingPlan=new MallStock.Search(SurplusOil(worker,known,concurrent,banks),8);
+                oilPlanning=true;
+                item=2204;
+                forecastProject=researchComponent=researchWork=false;
+                return true;
+            }
             if(!tankReview.Due(worker.factory,known,true)) return false;
             var survey=new FactorySurvey(worker.factory);
             survey.Read(GameMain.history.miningSpeedScale);
@@ -1760,6 +1799,7 @@ namespace DspLayoutPlanner
             {
                 pendingPlan.Dispose(); pendingPlan=null;
                 commissionConnection=false;
+                if (oilPlanning) { oilPlanning=false; return; }
                 if(districtPlan!=null || fuelConnection)
                 {
                     districtPlan=null; districtStock=null; fuelConnection=false;
@@ -1774,6 +1814,12 @@ namespace DspLayoutPlanner
             {
                 due=Phase.Stuck(cause,item);
                 if (!due) { failure=cause.Message; return; }
+            }
+            if (Chain!=null && Phase!=null && Phase.OpeningQuote==Chain)
+            {
+                Phase.OpeningQuote=null;
+                Debug.Log("DSP Layout Planner site search: opening unpaid item="+item+
+                    " tick="+GameMain.gameTick+" reason="+cause.Message);
             }
             if (primingRods)
             {
@@ -1852,10 +1898,17 @@ namespace DspLayoutPlanner
 
         internal void Finish(List<SurfaceOutlet> outputs)
         {
+            if (Chain!=null && Phase!=null && Phase.OpeningQuote==Chain) Phase.OpeningQuote=null;
             if(pendingPlan!=null)
             {
                 var order=pendingPlan.Take();
                 pendingPlan.Dispose(); pendingPlan=null;
+                if (oilPlanning)
+                {
+                    oilPlanning=false;
+                    if (order!=null) { Box=order; district=true; tankReview.Reset(); }
+                    return;
+                }
                 if(districtPlan!=null) { FinishDistrict(order); return; }
                 Box=order;
                 if(commissionConnection || fuelConnection) Box.CommissioningPower=true;
@@ -2066,6 +2119,97 @@ namespace DspLayoutPlanner
             limits.Remove(itemId); retries.Remove(itemId); deferred.Remove(itemId);
             completedThisStage.Remove(itemId); triedFreight.Remove(itemId);
             return true;
+        }
+    }
+
+    internal sealed partial class ProductionChain
+    {
+        internal bool NeedsEquipment(int item,Dictionary<int,long> ids)
+        {
+            return !Complete && (item>0 && (product==item || target!=null && target.Items.Contains(item) ||
+                plan!=null && plan.Skip(stage).Any(p=>p.Product==item)) ||
+                destination!=null && ids.ContainsKey(destination.Entity) ||
+                studyInlets.Concat(studyTransfers).Any(r=>ids.ContainsKey(r.EntityId)) ||
+                paidOutput!=null && paidOutput.Owners!=null && paidOutput.Owners.Any(ids.ContainsKey) ||
+                outlets.Values.Any(group=>group!=null && group.Any(o=>o!=null && ids.ContainsKey(o.EntityId))) ||
+                new[]{builder,refill,depot,framePickup}.Any(b=>b!=null && b.UsesEquipment(item,ids)));
+        }
+
+        private List<Vector3> openingRefused;
+
+        internal bool OpeningPlaced()
+        {
+            return CurrentWork!=null || depot!=null && depot.ConstructionWork!=null ||
+                refill!=null && refill.ConstructionWork!=null ||
+                powerExpansion!=null && powerExpansion.Job!=null && powerExpansion.Job.ConstructionWork!=null;
+        }
+
+        internal bool ExcludedOpeningSite(AutoBuilder job,Vector3 center)
+        {
+            if (openingRefused!=null && builder==job)
+                foreach (var at in openingRefused)
+                    if ((center-at).sqrMagnitude<=12f*12f) return true;
+            return false;
+        }
+
+        // Keep the chain, its inputs and the ordinary time-sliced survey.
+        // The builder may already have restarted for a changed footprint,
+        // or AdvanceChain may have detached a refused mine or box route.
+        internal void TickOpening()
+        {
+            var job=builder;
+            int changes=job==null ? 0 : job.OpeningChanges;
+            try { Tick(); }
+            catch (ProductionSiteUnavailable error)
+            {
+                if (job==null || job!=builder || !job.OpeningPlacement || HasCommittedConstruction ||
+                    error.PaidWork!=null || error.WaitExpired || error.PowerShortage || error.Diagnostic!=null ||
+                    error.CargoFull || error.NoBench || error is OreSourceUnavailable ||
+                    error is SurfaceRouteUnavailable || error is MissingFactoryFeed ||
+                    !RefuseOpeningSite(job,error.Message)) throw;
+                job.RetryOpeningSite();
+                return;
+            }
+            if (job!=null && (job.OpeningChanges!=changes || job!=builder && !job.Complete && job.OpeningPlacement) &&
+                !HasCommittedConstruction && !RefuseOpeningSite(job,"changed"))
+                throw new ProductionSiteUnavailable("착공 예정지 세 곳의 배치 조건 변경");
+        }
+
+        private bool RefuseOpeningSite(AutoBuilder job,string reason)
+        {
+            if (openingRefused==null) openingRefused=new List<Vector3>(3);
+            openingRefused.Add(job.OpeningCenter);
+            bool retry=openingRefused.Count<3;
+            Debug.Log("DSP Layout Planner site search: opening site refused item="+product+" at="+job.OpeningCenter+
+                " next="+(retry ? (openingRefused.Count+1).ToString() : "fallback")+" tick="+GameMain.gameTick+
+                " reason="+reason);
+            return retry;
+        }
+    }
+
+    internal sealed partial class AutoBuilder
+    {
+        internal bool UsesEquipment(int item,Dictionary<int,long> ids)
+        {
+            return Complete ? false : item>0 && (productId==item || stockItem==item || recipe!=null && recipe.Items.Contains(item)) ||
+                destination!=null && ids.ContainsKey(destination.Entity) ||
+                pickupSources!=null && pickupSources.Any(o=>o!=null && ids.ContainsKey(o.EntityId)) ||
+                steps!=null && steps.Any(row=>row.Any(p=>ids.ContainsKey(p.inputObjId) || ids.ContainsKey(p.outputObjId)));
+        }
+
+        internal int OpeningChanges { get { return changedSiteRetries; } }
+        internal Vector3 OpeningCenter { get { return quotedCenter; } }
+        internal bool OpeningPlacement
+        {
+            get { return quotedCenter.sqrMagnitude>0 && construction!=null && steps!=null && steps.Length>0 &&
+                nextStep==0 && !HasCommittedConstruction && (pendingClearance!=null ||
+                    suppliesReady && routedGroup==steps[0] && walk==null && fabrication==null && mineBuilder==null &&
+                    pickupDepot==null && supplyExpansion==null && refill==null); }
+        }
+        internal void RetryOpeningSite()
+        {
+            Phase.Unbind(this,productId);
+            RequoteSite();
         }
     }
 }

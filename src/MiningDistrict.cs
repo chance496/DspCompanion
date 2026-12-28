@@ -107,6 +107,7 @@ namespace DspLayoutPlanner
             if(area.Pads==null || tick<area.Checked || area.Miners!=miners ||
                (factory.entityCursor!=area.Entities && tick-area.Checked>=600) || tick-area.Checked>=7200)
             {
+                if(MuzzleClearance.WaitForGround(factory)) return area.Pads ?? new MinerSite[0];
                 area.Pads=ReservePads(factory.planet,desc,factory.veinPool.Take(factory.veinCursor).ToArray(),area.Group,true);
                 area.Checked=tick; area.Miners=miners; area.Entities=factory.entityCursor;
             }

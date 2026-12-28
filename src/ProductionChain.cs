@@ -34,7 +34,7 @@ namespace DspLayoutPlanner
         internal int FailedRecipe;
         internal int[] UnroutedInputs;
         internal int SurveyInputs, SurveyMachines, SurveyConnections;
-        internal bool NoPoweredDepot,PowerShortage,CargoFull,PaidRowDark,WaitExpired,NoBench;
+        internal bool NoPoweredDepot,PowerShortage,CargoFull,PaidRowDark,WaitExpired,NoBench,BenchFull;
         // Receipts of the row that was refused. Its wait counts against its own parts.
         internal SavedWork PaidWork;
         internal long GridDraw;
@@ -101,6 +101,7 @@ namespace DspLayoutPlanner
         private readonly int relayRecipe, relayInput;
         private readonly bool groupDepots;
         private readonly MallStock.Box destination;
+        private readonly long beforeOrder;
         internal bool IndependentRed;
         internal bool OwnBox;
         // The last stage found no site with an arm into the shared box.
@@ -236,8 +237,22 @@ namespace DspLayoutPlanner
         internal bool HasCommittedConstruction
         {
             get { return !Complete && (builder!=null && builder.HasCommittedConstruction ||
-                depot!=null && depot.HasCommittedConstruction || refill!=null && refill.HasCommittedConstruction ||
+                depot!=null && depot.HasCommittedConstruction || refill!=null && (refill.HasCommittedConstruction ||
+                reconnecting && recoveryMine!=null && recoveryMine.ExistingMiner==0) ||
                 powerExpansion!=null && powerExpansion.Job!=null && powerExpansion.Job.HasCommittedConstruction); }
+        }
+
+        // The study is only the name a cube line was ordered under. Refineries
+        // that stand already, or a chosen site, serve the next study as well.
+        internal bool OutlivesStudy
+        {
+            get { return continuous && !localStudyLot && AutomationActor.IsCompanion && !Complete &&
+                product>=6001 && product<=6003 && (stage>0 || builder!=null && builder.SiteChosen); }
+        }
+        internal bool Carried;
+        internal string LineProgress
+        {
+            get { return "stage="+stage+"/"+(plan==null ? 0 : plan.Length)+" rate="+PlannedRate.ToString("0.##"); }
         }
 
         // Keep the paid upstream orders and the exact remaining shipment bill.
@@ -338,7 +353,7 @@ namespace DspLayoutPlanner
 
         internal bool CanPauseForDelivery
         {
-            get { return framePickup==null && depotSurvey == null && (builder == null || builder.CanPauseForDelivery) && (refill == null || refill.CanPauseForDelivery) &&
+            get { return outletJob==null && framePickup==null && depotSurvey == null && (builder == null || builder.CanPauseForDelivery) && (refill == null || refill.CanPauseForDelivery) &&
                 (depot == null || depot.CanPauseForDelivery) &&
                 (powerExpansion == null || powerExpansion.Job == null || powerExpansion.Job.CanPauseForDelivery); }
         }
@@ -357,6 +372,9 @@ namespace DspLayoutPlanner
         private readonly HashSet<int> replacementDepots = new HashSet<int>();
         private int inputDepotItem;
 
+        private WorkCaption stageCaption;
+        private string stageTitle,stageItem;
+        private int titleIndex,titleCount;
         public string Status { get; private set; }
         public bool Complete { get; private set; }
         internal SavedWork TerminalWork { get; private set; }
@@ -421,6 +439,8 @@ namespace DspLayoutPlanner
             this.relayInput=relayInput;
             this.groupDepots=groupDepots;
             this.destination = destination;
+            if(CompanionNews.Listening && AutomationActor.IsCompanion && !GameMain.history.TechUnlocked(1605))
+                beforeOrder=FactoryStock.PaidThrough(factory);
             this.reserveRate = reserveRate;
             this.fabricationPath = fabricationPath ?? ActiveSuppliers;
             this.inventorySources = inventorySources ?? new SurfaceOutlet[0];
@@ -644,6 +664,64 @@ namespace DspLayoutPlanner
         {
             get { return continuous && (product>=6003 && product<=6005 || parallelStudy && (product==6001 || product==6002)) && Scoped &&
                 RemoteIndustry.Current!=null && RemoteIndustry.Current.Scaling; }
+        }
+
+        // The wells decide how much hydrogen a red row can get. Look for that
+        // site before coal and smelters are paid that would have to wait for it.
+        private SupplyChainPlan.Order[] OilFirst(SupplyChainPlan.Order[] rows)
+        {
+            if (!AutomationActor.IsCompanion || !continuous || GravityOrder || plantFuel || LaunchWorkshop || ProcessBlock ||
+                rows.Length<3) return rows;
+            var last=rows[rows.Length-1];
+            return rows.OrderByDescending(q=>q!=last && q.Recipe.Id==16 && q.Sources.Length==0).ToArray();
+        }
+
+        // One well has to feed the whole row, and the best free one may lie on the
+        // far side of the planet. Build what the crude within reach can carry.
+        private bool ShrinkOil(SupplyChainPlan.Order order,ProductionSiteUnavailable error)
+        {
+            if (!AutomationActor.IsCompanion || !continuous || GravityOrder || plantFuel || LaunchWorkshop || ProcessBlock ||
+                RecurringMatrix && GameMain.history.TechUnlocked(1312) || order.Recipe.Id!=16 || error.PowerShortage ||
+                error.UnroutedInputs==null || !error.UnroutedInputs.Contains(1007) || builder==null || builder.HasCommittedConstruction ||
+                committedGrid!=null || powerExpansion!=null) return false;
+            int made=Array.IndexOf(order.Recipe.Outputs,order.Product);
+            if (made<0) return false;
+            double need=RecoveryFeed(order.PerMinute,order.Recipe.InputCounts[0],order.Recipe.OutputCounts[made]);
+            if (!(need>0)) return false;
+            var map=new SurfaceSupply(factory.planet,GameMain.history,
+                CurrentSources().Where(o=>IsOpen(o) && !excludedOutlets.Contains(o.EntityId)).ToArray(),excludedBoxes:excludedBoxes);
+            double spare=map.OutletCapacity(1007);
+            double can=spare>=30 && spare<need-.01 ? spare : need*.7;
+            if (can<30) return false;
+            double before=PlannedRate,factor=can/need;
+            builder.Dispose();
+            builder=null;
+            for (int i=stage;i<plan.Length;i++)
+                if (!metalRows.Contains(plan[i])) plan[i].PerMinute*=factor;
+            rate=PlannedRate;
+            BlockedStudyInput=null;
+            UnityEngine.Debug.Log("DSP Layout Planner site search: oil row resized product="+product+" rate="+before.ToString("0.##")+
+                ">"+rate.ToString("0.##")+" crude="+need.ToString("0.#")+">"+can.ToString("0.#")+" free="+spare.ToString("0.#")+
+                " stage="+stage+"/"+plan.Length+" tick="+GameMain.gameTick);
+            return true;
+        }
+
+        // Hydrogen that flows already and that nobody draws comes before another
+        // oil row. The solver only takes an outlet that covers the whole order,
+        // so a red row is cut to the outlet. One lab burns 20 a minute.
+        private void FitRefined(SurfaceSupply map)
+        {
+            if (product!=6002 || !continuous || localStudyLot || !AutomationActor.IsCompanion || GravityOrder ||
+                plantFuel || LaunchWorkshop || ProcessBlock || GameMain.history.TechUnlocked(1312)) return;
+            int input=Array.IndexOf(target.Items,1120), output=Array.IndexOf(target.Results,product);
+            if (input<0 || output<0) return;
+            double need=RecoveryFeed(rate,target.ItemCounts[input],target.ResultCounts[output]);
+            double open=map.InstalledFeeds(1120).Select(f=>f.PerMinute).DefaultIfEmpty(0).Max();
+            if (open<20 || need<=open+.0001) return;
+            double before=rate;
+            rate*=open/need;
+            UnityEngine.Debug.Log("DSP Layout Planner site search: red row fits outlet tick="+GameMain.gameTick+
+                " rate="+before.ToString("0.##")+">"+rate.ToString("0.##")+" hydrogen="+open.ToString("0.#")+"/"+need.ToString("0.#"));
         }
 
         private IEnumerable<SurfaceOutlet> CurrentSources()
@@ -1340,6 +1418,7 @@ namespace DspLayoutPlanner
                 resources.IncludeShared(sharedDepots);
             bool block=ProcessBlock;
             resources.ProcessRouting=block;
+            FitRefined(resources);
             var choices=ReadRecipes(target, history, unlockedOnly);
             if (RecurringMatrix && product==6005)
             {
@@ -1526,7 +1605,7 @@ namespace DspLayoutPlanner
                     QuoteCoal(row,resources);
                 proposed=proposed.OrderByDescending(r=>r.Recipe.Id==17 && r.Sources.Length==0).ToArray();
             }
-            plan=RecurringMatrix ? ScienceOrder(proposed) : proposed;
+            plan=RecurringMatrix ? ScienceOrder(proposed) : OilFirst(proposed);
             if (GravityOrder && DysonResearch.StressShift(GameMain.gameTick,history.currentTech) &&
                 RemoteIndustry.Current.GreenReceipt>0)
                 ReserveMetals(recipes,resources);
@@ -1610,6 +1689,7 @@ namespace DspLayoutPlanner
             if (AutomationActor.Planet == null || AutomationActor.Planet.factory != factory)
                 throw new InvalidOperationException("생산망을 건설하던 행성이 바뀌었습니다.");
 
+            if((outletJob!=null || reconnecting) && AdvanceOutlet()) return;
             if (waitingForOutlet)
             {
                 PlanRemaining();
@@ -1638,7 +1718,13 @@ namespace DspLayoutPlanner
                 }
             }
             SupplyChainPlan.Order order = plan[stage];
-            string header = string.Format("생산망 {0}/{1} · {2}", stage + 1, plan.Length, LayoutPlanner.ItemName(order.Product));
+            string label=LayoutPlanner.ItemName(order.Product);
+            if(stageTitle==null || titleIndex!=stage || titleCount!=plan.Length || stageItem!=label)
+            {
+                titleIndex=stage; titleCount=plan.Length; stageItem=label;
+                stageTitle=string.Format("생산망 {0}/{1} · {2}",stage+1,titleCount,label);
+            }
+            string header=stageTitle;
             if (localStudyLot) header = LayoutPlanner.ItemName(product) + " 첫 " + LotSize + "개 보유 재고로 생산 · " + header;
             if(powerExpansion!=null)
             {
@@ -1751,8 +1837,22 @@ namespace DspLayoutPlanner
             if (refill != null)
             {
                 try { refill.Tick(); }
+                catch (SupplyShortage error)
+                {
+                    if(!reconnecting) throw;
+                    LeaveOutlet(error.Message.Replace('\n',' '));
+                    return;
+                }
                 catch (ProductionSiteUnavailable error)
                 {
+                    if (reconnecting)
+                    {
+                        // The old miner is only the better source. The line looks for ore as before.
+                        Debug.Log("DSP Layout Planner site search: own miner left ore="+recoveryOre+" reason="+
+                            error.Message.Replace('\n',' ')+" tick="+GameMain.gameTick);
+                        LeaveOutlet(error.Message.Replace('\n',' '));
+                        return;
+                    }
                     if (recoveryMine!=null) throw;
                     if (betweenStages)
                     {
@@ -1772,16 +1872,35 @@ namespace DspLayoutPlanner
                 {
                     if (recoveryMine!=null)
                     {
+                        if(reconnecting && sharedOutlet && SurfaceSupply.SharedCut(factory,outletMiner))
+                        { LeaveOutlet("shared head removed"); return; }
                         var tail=recoveryMine.Tail;
                         int entity=refill.GetBuiltEntity(tail);
+                        if(entity<=0 && reconnecting) { LeaveOutlet("missing belt"); return; }
                         if (entity<=0) throw new ProductionSiteUnavailable("채굴기 출력 벨트 설치 확인 실패");
+                        if(reconnecting && sharedOutlet)
+                        {
+                            var lane=recoveryMine.Parts.Select(refill.GetBuiltEntity).ToArray();
+                            if(!SurfaceSupply.SharedLane(factory,outletMiner,lane))
+                            { LeaveOutlet("shared lane changed"); return; }
+                            SurfaceSupply.ShareMine(factory,outletMiner,recoveryOre,lane);
+                            OutletLog("player connected miner="+outletMiner+" ore="+recoveryOre+" tail="+entity);
+                        }
+                        if(reconnecting && recoveryMine.ExistingMiner==0)
+                        {
+                            OutletLog("turned miner="+outletMiner+" new="+refill.GetBuiltEntity(recoveryMine.Parts.First(p=>p.desc.veinMiner)));
+                            WindRetirement.CollectPrivate(AutomationActor.Current,recoveryMine.PrivateGrid,OutletLog);
+                        }
                         if ((ProcessBlock || GravityOrder) && recoveryOre==1006 ||
                             ProcessBlock && RecurringFuel && (recoveryOre==1002 || recoveryOre==1001))
                             order.InstalledInputs[recoveryOre]=entity;
                         FactoryStock.Add(factory,new[]{new SurfaceOutlet(entity,recoveryOre,tail.item.ID,
                             tail.lpos,recoveryMine.PerMinute,new int[0],surveyedProduction:true)});
                         FactoryStock.Changed(factory);
+                        if(reconnecting && outletMiner>0 && recoveryMine.ExistingMiner==outletMiner && recoveryOre>0)
+                            CompanionNews.Tell("reuse.mine",recoveryOre);
                         recoveryMine=null;
+                        reconnecting=false;
                         UnityEngine.Debug.Log("DSP Layout Planner site search: gravity mine tick="+GameMain.gameTick+
                             " ore="+recoveryOre+" outlet="+entity);
                     }
@@ -1851,6 +1970,8 @@ namespace DspLayoutPlanner
                     StartMine(order,1006,mine);
                     return;
                 }
+                if (AutomationActor.IsCompanion && continuous && !ProcessBlock && !GravityOrder && !GasConversion && !plantFuel &&
+                    !LaunchWorkshop && attemptedMine!=order && preparedSite==null && committedGrid==null && ReuseMiner(order)) return;
                 if (metalRows.Contains(order) && attemptedMine!=order && preparedSite==null && committedGrid==null)
                 {
                     int ore=order.Recipe.Inputs[0];
@@ -1860,6 +1981,7 @@ namespace DspLayoutPlanner
                     {
                         // A combined smelter survey cannot see an isolated
                         // miner without a belt. Buy its discharge first.
+                        if(outletOrder==order) map.SkipOutlets=true;
                         var mine=map.PlanRatedMine(ore,(int)Math.Ceiling(10*need),
                             AutomationActor.Current.position,need);
                         if (mine!=null && mine.Tail!=null && mine.PerMinute+.0001>=need &&
@@ -2032,6 +2154,7 @@ namespace DspLayoutPlanner
                     stage == plan.Length - 1 ? destination : null, stage == plan.Length - 1 ? reserveRate : 0,
                     continuous ? DownstreamSupplies(order, sources) : null, wantDepot);
                 builder.Phase = Phase;
+                builder.ReuseThrough=beforeOrder;
                 builder.Magazine = final && wantDepot;
                 builder.RodPower=plantFuel && stage==plan.Length-1;
                 builder.ProcessFeed=continuous && (plantFuel || LaunchWorkshop);
@@ -2127,7 +2250,8 @@ namespace DspLayoutPlanner
                 try { builder.Tick(); }
                 catch (DistrictRowRequired district)
                 {
-                    if (!Scoped || builder.HasCommittedConstruction || !builder.IndustrialGrid ||
+                    if (!Scoped || builder.HasCommittedConstruction ||
+                        !builder.IndustrialGrid && !district.Row.Parts.Any(a=>a.filterId==1114 && a.output!=null && a.output.item.ID==2204) ||
                         !SurfacePower.JoinsOnly(factory,district.Row.Parts,district.Site.Grid)) throw;
                     builder.Dispose();
                     builder=null;
@@ -2192,6 +2316,11 @@ namespace DspLayoutPlanner
                     BlockedStudyInput=error;
                     var outlet = error.Outlets.First();
                     var stranded = error.Outlets.Where(o => o.ItemId == outlet.ItemId).ToArray();
+                    if (ShrinkOil(order,error))
+                    {
+                        Status = header + "\n원유 공급량에 맞춰 생산 라인 크기를 다시 계산 중";
+                        return;
+                    }
                     if (ProcessBlock && !builder.HasCommittedConstruction && committedGrid==null &&
                         SurfaceSupply.CheckDischarge(outlet.ItemId))
                     {
@@ -2244,6 +2373,11 @@ namespace DspLayoutPlanner
                 }
                 catch (ProductionSiteUnavailable error)
                 {
+                    if (ShrinkOil(order,error))
+                    {
+                        Status = header + "\n원유 공급량에 맞춰 생산 라인 크기를 다시 계산 중";
+                        return;
+                    }
                     if (!error.PowerShortage)
                 {
                     if (ProcessBlock && !builder.HasCommittedConstruction && committedGrid==null &&
@@ -2305,10 +2439,11 @@ namespace DspLayoutPlanner
                     TerminalWork = builder.ConstructionWork;
                     if (plantFuel) FactoryStock.PowerPath(factory,TerminalWork);
                 }
-                Status = header + "\n" + builder.Status;
+                Status = stageCaption.Join(header,"\n",builder.Status);
                 if (!builder.Complete)
                     return;
                 rowAttempts=0;
+                if(beforeOrder>0 && CompanionNews.Listening) builder.ReportReuse(order,plan);
                 if (continuous && (plantFuel || LaunchWorkshop))
                 FactoryStock.RecordProcess(factory,builder.ConstructionWork);
             if (sharedDepots.Count>0)
@@ -2462,6 +2597,230 @@ namespace DspLayoutPlanner
             Complete = true;
         }
 
+        // The first miners were set out to be emptied by hand. They stand on good veins beside
+        // the landing site: give them their belt before another field is opened.
+        private bool reconnecting;
+        private IEnumerator<int> outletJob;
+        private SupplyChainPlan.Order outletOrder;
+        private long outletDeadline;
+        private int outletMiner;
+        private bool sharedOutlet;
+
+        private bool ReuseMiner(SupplyChainPlan.Order order)
+        {
+            if(!SurfaceSupply.MineWork(factory) || outletOrder==order &&
+                (sharedOutlet || GameMain.gameTick>=outletDeadline)) return false;
+            var recipe=order.Recipe;
+            int made=Array.IndexOf(recipe.Outputs,order.Product);
+            SurfaceSupply repair=null;
+            for(int pass=outletOrder==order ? 1 : 0;pass<2;pass++)
+            {
+                bool shared=pass==1;
+                if(shared && !SurfaceSupply.IdlePlayerMine(factory)) break;
+                for(int i=0;made>=0 && i<recipe.Inputs.Length;i++)
+                {
+                    int ore=recipe.Inputs[i];
+                    if(order.InstalledInputs.ContainsKey(ore) || order.PackedInputs!=null && order.PackedInputs.Contains(ore)) continue;
+                    double need=RecoveryFeed(order.PerMinute,recipe.InputCounts[i],recipe.OutputCounts[made]);
+                    var map=new SurfaceSupply(factory.planet,GameMain.history,CurrentSources().ToArray())
+                        {OwnMiners=!shared,SharedMiners=shared,LeastRate=need};
+                    if(!map.HasOre(ore)) continue;
+                    var spur=map.PlanMiningOutput(ore,(int)Math.Ceiling(60*need),AutomationActor.Current.position);
+                    if(repair==null && map.Blocked!=null) repair=map;
+                    if(spur==null || Phase!=null && !Phase.CanBuild(spur.Parts)) continue;
+                    BeginOutlet(order,spur.ExistingMiner,ore,shared);
+                    try { UseOutlet(order,ore,spur,need); }
+                    catch(ProductionSiteUnavailable ex) { LeaveOutlet(ex.Message.Replace('\n',' ')); }
+                    return true;
+                }
+                if(repair!=null)
+                {
+                    var job=repair.Blocked;
+                    BeginOutlet(order,job.Exit.Id,job.Ore,false);
+                    outletJob=ClearOutlet(order,repair).GetEnumerator();
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void BeginOutlet(SupplyChainPlan.Order order,int id,int ore,bool shared)
+        {
+            if(outletOrder!=order) outletDeadline=GameMain.gameTick+3600;
+            outletOrder=order;
+            outletMiner=id;
+            recoveryOre=ore;
+            sharedOutlet=shared;
+            SurfaceSupply.MarkAttempt(factory,id,shared);
+        }
+
+        private void UseOutlet(SupplyChainPlan.Order order,int ore,SurfaceSupply.MinePlan spur,double need)
+        {
+            Debug.Log("DSP Layout Planner site search: "+(sharedOutlet ? "player" : "own")+" miner reused product="+
+                order.Product+" ore="+ore+" miner="+outletMiner+" rate="+spur.PerMinute.ToString("0.#")+
+                " need="+need.ToString("0.#")+" tick="+GameMain.gameTick);
+            outletDeadline=GameMain.gameTick+3600;
+            StartMine(order,ore,spur);
+            reconnecting=true;
+        }
+
+        private void LeaveOutlet(string reason)
+        {
+            Debug.Log("DSP Layout Planner site search: outlet given up miner="+outletMiner+" reason="+reason+
+                " tick="+GameMain.gameTick);
+            if(outletJob!=null) { outletJob.Dispose(); outletJob=null; }
+            if(refill!=null) { refill.Dispose(); refill=null; }
+            recoveryMine=null;
+            reconnecting=betweenStages=false;
+            if(attemptedMine==outletOrder) attemptedMine=null;
+            SurfaceSupply.RestOutlet(factory,outletMiner);
+        }
+
+        private bool AdvanceOutlet()
+        {
+            // After a refund the replacement is part of the paid job too.
+            // Native construction has its own progress/deadline checks.
+            bool committed=refill!=null && (refill.HasCommittedConstruction || refill.Complete ||
+                reconnecting && recoveryMine!=null && recoveryMine.ExistingMiner==0);
+            if(!committed && (GameMain.gameTick>=outletDeadline || !SurfaceSupply.MineWork(factory) ||
+                sharedOutlet && PlayerStock.FromPlayer==PlayerStock.Policy.None))
+            { LeaveOutlet("deadline or interrupted"); return true; }
+            if(outletJob==null) return false;
+            try
+            {
+                if(outletJob.MoveNext()) return true;
+                outletJob.Dispose();
+                outletJob=null;
+                if(!reconnecting) LeaveOutlet("no safe recovery");
+            }
+            catch(InvalidOperationException ex)
+            {
+                if(ex is ForeignOrder || ex.Message.StartsWith("Missing dismantle refund") ||
+                    ex.Message.StartsWith("Dismantle bag delta")) throw;
+                LeaveOutlet(ex.Message.Replace('\n',' '));
+            }
+            return true;
+        }
+
+        private static void OutletLog(string text)
+        {
+            Debug.Log("DSP Layout Planner site search: outlet "+text+" tick="+GameMain.gameTick);
+        }
+
+        private IEnumerable<int> ClearOutlet(SupplyChainPlan.Order order,SurfaceSupply map)
+        {
+            var job=map.Blocked;
+            var actor=AutomationActor.Current;
+            Status="채굴기 출구와 전력망 확인 중";
+            foreach(int step in map.RepairRoutes()) yield return step;
+            OutletLog("blocked miner="+outletMiner+" by="+(job.Remove.Count>0 && !job.Remove.ContainsKey(outletMiner) ?
+                string.Join(",",job.Remove.Keys) : job.Result!=null && job.Result.ExistingMiner>0 ? "detour" : "fixed obstacle"));
+            if(job.Result==null || !job.Current(factory)) yield break;
+            if(job.Result.ExistingMiner>0 && Phase!=null && !Phase.CanBuild(job.Result.Parts)) yield break;
+            outletDeadline=GameMain.gameTick+3600;
+            foreach(var move in job.Remove.ToArray())
+            {
+                int id=move.Key;
+                if(id==outletMiner) break;
+                if(!job.Current(factory) || move.Value<=0 || FactoryStock.Generation(factory,id)!=move.Value) yield break;
+                int replacement=0;
+                if(!WindRetirement.OutletRedundant(factory,id,0,Phase))
+                {
+                    BuildPreview part=null;
+                    foreach(var proposal in WindRetirement.OutletSubstitute(factory,id,job))
+                    {
+                        if(proposal!=null) { part=proposal; break; }
+                        yield return 0;
+                    }
+                    if(part==null || Phase!=null && !Phase.CanBuild(new[]{part}))
+                    {
+                        job.Result=null;
+                        foreach(int step in map.TurnSites()) yield return step;
+                        if(job.Result==null) yield break;
+                        break;
+                    }
+                    if(!SafeToRecover(job,id)) yield break;
+                    outletDeadline=GameMain.gameTick+3600;
+                    refill=new AutoBuilder(new[]{part},job.Stand,"채굴기 출구 우회 전력망",inventorySources,.1)
+                        {Phase=Phase,CommissioningPower=true};
+                    while(!refill.Complete)
+                    {
+                        refill.Tick();
+                        Status=refill.Status;
+                        yield return 0;
+                    }
+                    replacement=refill.GetBuiltEntity(part);
+                    refill.Dispose(); refill=null;
+                    if(replacement<=0 || FactoryStock.Generation(factory,replacement)<=0 ||
+                        WindRetirement.OutletGrid(factory,replacement)!=WindRetirement.OutletGrid(factory,id)) yield break;
+                }
+                outletDeadline=GameMain.gameTick+3600;
+                foreach(int step in ApproachOutlet(actor,id)) yield return step;
+                if(!SafeToRecover(job,id) || !WindRetirement.OutletRedundant(factory,id,replacement,Phase) ||
+                    !LegacyCleanup.Refund(actor,id,move.Value,OutletLog)) yield break;
+                if(RemoteIndustry.Current!=null) RemoteIndustry.Current.Wind.Forget(factory,id);
+                OutletLog("moved miner="+outletMiner+" part="+id+" to="+replacement);
+                job.Remove.Remove(id);
+                yield return 0;
+            }
+            if(!job.Current(factory)) yield break;
+            if(job.Result.ExistingMiner==0)
+            {
+                var kit=job.Result.Parts.Where(p=>!p.desc.veinMiner).GroupBy(p=>p.item.ID)
+                    .ToDictionary(g=>g.Key,g=>g.Count());
+                if(kit.Any(p=>RemoteIndustry.Spendable(actor,p.Key)<p.Value))
+                {
+                    outletDeadline=GameMain.gameTick+3600;
+                    refill=new AutoBuilder(kit,"채굴기 이전 자재",inventorySources) {Phase=Phase};
+                    while(!refill.Complete)
+                    {
+                        refill.Tick();
+                        Status=refill.Status;
+                        yield return 0;
+                    }
+                    refill.Dispose(); refill=null;
+                }
+                outletDeadline=GameMain.gameTick+3600;
+                foreach(int step in ApproachOutlet(actor,outletMiner)) yield return step;
+                if(kit.Any(p=>RemoteIndustry.Spendable(actor,p.Key)<p.Value) ||
+                    GameMain.gameTick+600>=outletDeadline || !SafeToRecover(job,outletMiner) ||
+                    EnemyGround.Active && CompanionConstruction.Unsafe(factory,job.Result.Parts)) yield break;
+                var e=factory.entityPool[outletMiner];
+                var m=factory.factorySystem.minerPool[e.minerId];
+                var machine=job.Result.Parts.First(p=>p.desc.veinMiner);
+                if(!map.CurrentTargets(machine.parameters,new HashSet<int>(m.veins.Take(m.veinCount))) ||
+                    !map.TurnReady(machine,job.Result,m.pcId) ||
+                    (actor.position-e.pos).sqrMagnitude>64 || !AutoBuilder.CanStartSurfaceOrder(actor)) yield break;
+                job.Result.PrivateGrid=WindRetirement.PrivateSupply(factory,m.pcId);
+                if(m.productCount>0 && (m.productId!=job.Ore || ReactorFuel.Room(actor.package,LDB.items.Select(job.Ore))<m.productCount ||
+                    AutoBuilder.TakeMinedProduct(actor,factory,e.minerId,job.Ore,m.productCount)!=m.productCount)) yield break;
+                if(factory.factorySystem.minerPool[e.minerId].productCount!=0 ||
+                    !LegacyCleanup.Refund(actor,outletMiner,job.Generation,OutletLog)) yield break;
+            }
+            else if(!map.RecheckOutlet(job.Result)) yield break;
+            UseOutlet(order,job.Ore,job.Result,map.LeastRate);
+        }
+
+        private bool SafeToRecover(SurfaceSupply.OutletRepair job,int id)
+        {
+            var ids=new HashSet<int>(job.Remove.Keys);
+            return job.Current(factory) && ids.All(i=>job.Remove[i]>0 && FactoryStock.Generation(factory,i)==job.Remove[i]) &&
+                !LegacyCleanup.PendingNear(factory,id,true) && !AutoBuilder.MotorReserved(factory,id) &&
+                !FactoryStock.ReservedCell(factory,id) && MuzzleClearance.Layout(factory,job.Clearance,ids) &&
+                SurfaceSupply.KeepsMiners(factory,job.Clearance,outletMiner) &&
+                LandingGround.FitsAfterRecovery(factory,job.Clearance,ids,true);
+        }
+
+        private IEnumerable<int> ApproachOutlet(Player actor,int id)
+        {
+            if(!GroundNews.Live(factory,id)) yield break;
+            var p=factory.entityPool[id].pos;
+            if((actor.position-p).sqrMagnitude<=64) yield break;
+            Status="채굴기 출구로 이동 중";
+            using(var walk=SurfaceWalk.BeginApproach(actor,p,5,8))
+                while(walk.Advance(GameMain.gameTick)) yield return 0;
+        }
+
         private void StartMine(SupplyChainPlan.Order order,int ore,SurfaceSupply.MinePlan mine)
         {
             recoveryOre=ore;
@@ -2475,6 +2834,7 @@ namespace DspLayoutPlanner
 
         private void AdvanceDepotSurvey()
         {
+            if(MuzzleClearance.WaitForGround(factory)) return;
             var quote = depotSurvey;
             bool done;
             try { done=quote.Advance(out depot); }
@@ -2766,6 +3126,14 @@ namespace DspLayoutPlanner
             studyTransfers.RemoveAll(r => {
                 int count;
                 if (r.Remaining <= 0 || !r.TryCount(factory,out count)) return true;
+                // By now a belt brings the same goods to this chest.
+                if (AutomationActor.IsCompanion && r.Upstream!=null &&
+                    MatrixBuffers.FedBox(factory,r.EntityId,r.Item))
+                {
+                    Debug.Log("DSP Layout Planner site search: trips replaced tick="+tick+" item="+r.Item+" box="+r.EntityId+" left="+r.Remaining);
+                    r.Remaining=0;
+                    return true;
+                }
                 // A full inlet that is still draining is healthy. Do not
                 // abandon a slow line before its low-water point is reached.
                 if (r.LastObservedStock > count)
@@ -2983,6 +3351,8 @@ namespace DspLayoutPlanner
         public void Dispose()
         {
             EndPause();
+            if((outletJob!=null || reconnecting) && factory!=null) SurfaceSupply.RestOutlet(factory,outletMiner);
+            if(outletJob!=null) outletJob.Dispose();
             if (framePickup!=null) framePickup.Dispose();
             if (sharedDepots!=null) foreach (var bank in sharedDepots.Values) bank.ReleaseFeed();
             if (Phase!=null && InstallationUnits>0) Phase.Release(product);

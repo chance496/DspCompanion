@@ -416,6 +416,7 @@ namespace DspLayoutPlanner
                 if ((++work & 15)==0) yield return 0;
                 Lane lane = lanes[tail];
                 double rate = FactoryThroughput.Resolve(lane);
+                if (order[tail]>0 && lane.Item==1114) OilEnd(lane,tail);
                 int fluid;
                 if (!lane.Unknown && order[tail]>0 && needsTank.TryGetValue(lane,out fluid) &&
                     (lane.Item==0 || lane.Item==fluid))
@@ -763,6 +764,102 @@ namespace DspLayoutPlanner
         {
             return minutes>0 ? Math.Max(0,draw)+Math.Max(0,free)/minutes : 0;
         }
+        // Track the physical bank even when it can still discharge at full rate.
+        internal sealed class OilBank
+        {
+            internal SurfaceOutlet End;
+            internal int Tank, Grid, Stock, Capacity, Initial;
+            internal bool Blocked, Ready, Running=true;
+            internal long Since, Sample, Retry;
+            internal double Load, Burn, Incoming, Rise, Nominal, Ratio, Output, Draw, Size;
+            internal int Pairs=2;
+            internal readonly List<int> Plants=new List<int>();
+
+            internal void Measure(OilBank prior,long tick)
+            {
+                Since=Sample=tick; Initial=Stock;
+                if (prior==null || prior.Grid!=Grid || tick<prior.Sample) return;
+                Retry=prior.Retry;
+                if (prior.Capacity!=Capacity || !Plants.SequenceEqual(prior.Plants) || !Running || !prior.Running) return;
+                Since=prior.Since; Initial=prior.Initial;
+                double weight=(tick-prior.Sample)/(double)Math.Max(1L,tick-Since);
+                Ratio=prior.Ratio+(Ratio-prior.Ratio)*weight;
+                Output=prior.Output+(Output-prior.Output)*weight;
+                Rise=prior.Rise; Incoming=prior.Incoming; Ready=prior.Ready; Load=prior.Load; Draw=prior.Draw;
+                if (tick-Since<3600) return;
+                Load=Ratio;
+                Draw=Output;
+                Rise=(Stock-Initial)*3600d/(tick-Since);
+                Incoming=Math.Max(0,Rise+(Draw>0 ? Draw : Plants.Count*Burn*Load));
+                Ready=true; Since=tick; Initial=Stock;
+            }
+
+            // The plants of a grid share its load. Oil per minute that each plant of the next
+            // pair would add, with `count` oil plants standing and `ahead` pairs before it.
+            internal double Gain(int count,int ahead)
+            {
+                double size=Size+2*ahead;
+                return size<=0 ? 0 : Burn*Load*Size*Math.Max(0,Size-count)/(size*(size+2));
+            }
+
+            internal bool Due(bool shortage)
+            {
+                if (!Ready || !Running || Stock<=0 || Load<=0 || GameMain.gameTick<Retry ||
+                    !shortage && Stock<=Capacity/2) return false;
+                // At the ceiling the missing rise sits in stopped output buffers.
+                double surplus=Blocked && Stock>=Capacity*.98 ? Math.Max(Nominal,Incoming) : Incoming;
+                return (Rise>.5 || Blocked && Stock>=Capacity*.98) && Plants.Count*Burn*Load+.5<surplus;
+            }
+        }
+        internal readonly List<OilBank> OilBanks=new List<OilBank>();
+        internal readonly HashSet<Lane> RedRows=new HashSet<Lane>();
+        private readonly Dictionary<Lane,OilBank> oilEnds=new Dictionary<Lane,OilBank>();
+
+        private void OilEnd(Lane lane,int tail)
+        {
+            OilBank bank;
+            if (!oilEnds.TryGetValue(lane,out bank) || bank.Grid<=0 || lane.Unknown || lane.Item!=1114) return;
+            var ps=factory.powerSystem;
+            var net=ps!=null && ps.netPool!=null && bank.Grid<ps.netCursor && bank.Grid<ps.netPool.Length ?
+                ps.netPool[bank.Grid] : null;
+            var end=factory.entityPool[belts[tail].entityId];
+            var tanks=UpstreamTanks(lane);
+            if (net==null || net.id!=bank.Grid || tanks.Length==0 || FactoryStock.Generation(factory,end.id)<=0) return;
+            foreach (int entity in tanks)
+            {
+                int id=factory.entityPool[entity].tankId;
+                if (id<=0 || id>=factory.factoryStorage.tankCursor || FactoryStock.Generation(factory,entity)<=0) return;
+                var t=factory.factoryStorage.tankPool[id];
+                if (t.id!=id || t.entityId!=entity || !t.outputSwitch || t.fluidCount>0 && t.fluidId!=1114) return;
+                bank.Stock+=t.fluidCount; bank.Capacity+=t.fluidCapacity;
+            }
+            bank.Tank=tanks[0];
+            bank.Ratio=net.energyCapacity>0 ? Math.Min(1,(double)net.energyRequired/net.energyCapacity) : 0;
+            var plant=LDB.items.Select(2204);
+            if (plant==null || plant.prefabDesc==null) return;
+            bank.Burn=ThermalFuelBudget.FullLoad(plant.prefabDesc.useFuelPerTick,LDB.items.Select(1114).HeatValue);
+            bank.Size=plant.prefabDesc.genEnergyPerTick>0 ? net.energyCapacity/(double)plant.prefabDesc.genEnergyPerTick : 0;
+            foreach (var p in lane.Ports.Where(p=>p.Fuel && p.Filter==1114))
+            {
+                if (!Entity(p.Picker) || FactoryStock.Generation(factory,p.Picker)<=0) return;
+                int arm=factory.entityPool[p.Picker].inserterId;
+                if (arm<=0 || arm>=system.inserterCursor) return;
+                var a=system.inserterPool[arm];
+                if (!Entity(a.insertTarget) || FactoryStock.Generation(factory,a.insertTarget)<=0 ||
+                    FactoryStock.Generation(factory,a.pickTarget)<=0) return;
+                int id=factory.entityPool[a.insertTarget].powerGenId;
+                if (id<=0 || id>=ps.genCursor || bank.Plants.Contains(id)) return;
+                var g=ps.genPool[id];
+                if (g.id!=id || g.entityId!=a.insertTarget || g.networkId!=bank.Grid) return;
+                bank.Plants.Add(id);
+                if (g.genEnergyPerTick>0 && g.curFuelId==1114)
+                    bank.Output+=bank.Burn*g.generateCurrentTick/g.genEnergyPerTick;
+                bank.Running &= g.curFuelId==1114 && g.fuelEnergy>0 || g.fuelId==1114 && g.fuelCount>0;
+            }
+            bank.End=new SurfaceOutlet(end.id,1114,end.protoId,end.pos,Math.Max(.01,lane.Remainder),tanks);
+            OilBanks.Add(bank);
+        }
+
         private readonly Dictionary<Lane,int> needsTank=new Dictionary<Lane,int>();
         internal readonly List<SurfaceOutlet> TankTails=new List<SurfaceOutlet>();
         private readonly HashSet<Machine> consuming=new HashSet<Machine>();
@@ -841,6 +938,18 @@ namespace DspLayoutPlanner
                     if (tail!=null && capacity+.0001<nominal && assemblerId>0 &&
                         system.assemblerPool[assemblerId].recipeId==16 && FactoryStock.Generation(factory,entry.Key)>0)
                         needsTank[tail]=stream.Product;
+                    if (tail!=null && stream.Product==1114 && assemblerId>0 && system.assemblerPool[assemblerId].recipeId==16 &&
+                        FactoryStock.Generation(factory,entry.Key)>0)
+                    {
+                        var unit=system.assemblerPool[assemblerId];
+                        OilBank bank;
+                        if (!oilEnds.TryGetValue(tail,out bank)) oilEnds[tail]=bank=new OilBank();
+                        int grid=unit.pcId>0 && unit.pcId<factory.powerSystem.consumerCursor ?
+                            factory.powerSystem.consumerPool[unit.pcId].networkId : -1;
+                        bank.Grid=bank.Grid==0 || bank.Grid==grid ? grid : -1;
+                        bank.Nominal+=stream.Cycles*stream.Yield;
+                        bank.Blocked |= unit.produced[i]>19*stream.Yield;
+                    }
                     double arms = lane.Ports.Where(p => !p.Take && p.Machine == stream).Sum(p => p.Rate);
                     if (nominal > 0) drain[i] = Math.Min(arms, stream.Cycles * stream.Yield) / stream.Yield * Math.Min(1, capacity / nominal);
                 }
@@ -884,6 +993,7 @@ namespace DspLayoutPlanner
                     if (boxesByEntity.TryGetValue(entity, out box) && box.StockpileRoom(factory, LDB.items.Select(item).StackSize, out held, out room))
                         free+=Math.Min(arm.Value.Rate*BufferMinutes,Math.Max(0,room-held));
                 }
+                if (item==1114) draw+=lane.Ports.Where(p=>p.Fuel && p.Filter==1114).Sum(p=>Math.Min(p.Rate,p.MaxDraw));
                 TankLink link;
                 if (!tankInlets.TryGetValue(lane, out link)) break;
                 var tank = factory.factoryStorage.tankPool[link.Id];
@@ -966,7 +1076,7 @@ namespace DspLayoutPlanner
                     count++;
                 }
             }
-            double duty=MiningDuty(RecurringMining && m.productId==item,m.productCount,m.speedDamper);
+            double duty=MiningDuty((RecurringMining || AutomationActor.IsCompanion) && m.productId==item,m.productCount,m.speedDamper);
             double speed = Power(m.pcId, m.entityId) * miningSpeed * m.speed * duty;
             double rate = m.period > 0 && count > 0 ? 3600.0 * Math.Floor(speed * count) / m.period : 0;
             if (m.type == EMinerType.Oil && count > 0)
@@ -1089,6 +1199,14 @@ namespace DspLayoutPlanner
                     {
                         var port = FactoryThroughput.FuelPickup(lanes[pick], order[pick], fuel.ID, rate,
                             Math.Min(maxDraw, ThermalFuelBudget.FullLoad(gen.useFuelPerTick, fuel.HeatValue)));
+                        if (fuel.ID==1114 && arm.filter==1114)
+                        {
+                            port.Picker=arm.entityId;
+                            var net=gen.networkId>0 && gen.networkId<factory.powerSystem.netCursor ?
+                                factory.powerSystem.netPool[gen.networkId] : null;
+                            if (net!=null && net.energyCapacity>0)
+                                port.MaxDraw*=Math.Min(1,(double)net.energyRequired/net.energyCapacity);
+                        }
                         FuelBelts.Add(arm.pickTarget);
                         fuelArms.Add(new KeyValuePair<int, FactoryThroughput.Port>(gen.id, port));
                     }
@@ -1099,7 +1217,12 @@ namespace DspLayoutPlanner
             if (source != null && Entity(arm.insertTarget) && (arm.filter == 0 || arm.filter == source.Product))
             {
                 if (put == 0) source.Diverted = true;
-                else FactoryThroughput.Deposit(lanes[put], order[put], source.Product, rate, source);
+                else
+                {
+                    FactoryThroughput.Deposit(lanes[put], order[put], source.Product, rate, source);
+                    if (source.Product==6002 && factory.entityPool[arm.pickTarget].labId>0 &&
+                        FactoryStock.Generation(factory,arm.pickTarget)>0) RedRows.Add(lanes[put]);
+                }
             }
             else if (put > 0 && source == null && arm.pickTarget != 0) lanes[put].Unknown = true;
         }

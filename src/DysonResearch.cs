@@ -53,6 +53,7 @@ namespace DspLayoutPlanner
         private readonly bool physicalLayerOnly;
         internal readonly PlanetFactory Factory;
         internal readonly List<int> Early=new List<int>();
+        internal ProductionChain OpeningQuote;
         internal readonly Dictionary<int,int[]> MaterialGates=new Dictionary<int,int[]>();
         internal readonly HashSet<int> Unavailable=new HashSet<int>();
         internal string Blocker;
@@ -141,7 +142,7 @@ namespace DspLayoutPlanner
         private sealed class Epoch
         {
             internal readonly P.Watch Clock = new P.Watch();
-            internal long Generation, Progress, High, Last;
+            internal long Generation, Progress, High, Last, DischargeAt=-1;
             internal P.Stage Stage;
             internal readonly HashSet<string> Attempts = new HashSet<string>();
             internal ProductionSiteUnavailable Failure;
@@ -172,7 +173,13 @@ namespace DspLayoutPlanner
             int topic=history.currentTech, level=topic==0 ? 0 : history.TechState(topic).curLevel;
             if (Topic != topic || Level != level)
             {
-                clocks.Clear(); ResetTrace(); Topic=topic; Level=level;
+                // A production chain can outlive the study using it. Its clock keeps the deadline,
+                // but hash counts are local to a topic and level.
+                foreach(var key in clocks.Where(p=>p.Value.DischargeAt<0).Select(p=>p.Key).ToArray()) clocks.Remove(key);
+                foreach(var watch in clocks.Values) watch.High=0;
+                if(clocks.Count>0) UnityEngine.Debug.Log("DSP Layout Planner site search: clock hash reset tick="+tick+
+                    " topic="+Topic+"/"+Level+" next="+topic+"/"+level+" clocks="+clocks.Count);
+                ResetTrace(); Topic=topic; Level=level;
             }
             Hashes = topic==0 ? 0 : history.TechState(topic).hashUploaded;
             foreach (var watch in clocks.Values)
@@ -294,7 +301,15 @@ namespace DspLayoutPlanner
         {
             string key="discharge/"+product+"/"+recipe+"/"+outlet;
             var watch=Watch(key,0,eta);
-            return watch.Stage!=P.Stage.Replan;
+            long now=GameMain.gameTick;
+            if(watch.DischargeAt<0) watch.DischargeAt=now;
+            // Hashes keep the ordinary grace period, but cannot prove this outlet delivered.
+            if(watch.DischargeAt==long.MaxValue) return false;
+            if(now-watch.DischargeAt<108000) return watch.Stage!=P.Stage.Replan;
+            UnityEngine.Debug.Log("DSP Layout Planner site search: wait ended item="+product+
+                " for=discharge ticks="+(now-watch.DischargeAt)+" cause=empty-outlet entity="+outlet);
+            watch.DischargeAt=long.MaxValue;
+            return false;
         }
         internal void Discharged(int product,int recipe)
         {
@@ -450,6 +465,7 @@ namespace DspLayoutPlanner
         private long nextLauncherSurvey;
         internal string MatrixStatus { get; private set; }
 
+        private WorkCaption workCaption;
         public string Status { get; private set; }
         internal string ScheduleStatus
         {
@@ -587,6 +603,8 @@ namespace DspLayoutPlanner
             foreach (var kit in forecast.LaunchKits) expansion.LauncherOrders[kit.Key]=kit.Value;
             remainingStructure = forecast.StructureRemaining;
             remainingCells = forecast.CellsRemaining;
+            if(physicalLayerOnly && RemoteIndustry.Current!=null)
+                RemoteIndustry.Current.Stars.Target(home,remainingStructure,remainingCells);
             missionFirst = forecast.MissionFirst;
             forecastPowered = missionFirst && HasDysonPower();
             targetLatitude = forecast.TargetLatitude;
@@ -622,6 +640,66 @@ namespace DspLayoutPlanner
             if(id<=0 || history.TechInQueue(id) ||
                 done && id==priorTopic || history.TechUnlocked(id)) return;
             deferredStudy[id]=now+36000;
+        }
+
+        // A native pop advanced exactly our two entries. Reconcile the
+        // completed job before binding the new head, preserving any walk.
+        private void ResumeStationStudy()
+        {
+            var topic=LDB.techs.Select(history.currentTech);
+            if(topic==null || !topic.IsLabTech || ResearchDone(topic)) return;
+            automaticStudy=topic.ID;
+            ConstructionRecovery.StudyQueue(game,automaticStudy,0);
+            if(active==null && research==null && localFreight!=null && localFreight.Blocks!=null)
+            {
+                active=lastSelected=topic;
+                selectedLevel=history.TechState(topic.ID).curLevel;
+            }
+            UnityEngine.Debug.Log("DSP Layout Planner site search: study queue resumed tick="+GameMain.gameTick+
+                " topic="+automaticStudy);
+        }
+
+        // Native history permits a queued parent. Append only to our own
+        // nearly completed head, never to a request or a temporary bridge.
+        private void AppendStationStudy(long now)
+        {
+            if(now<nextAppend || !physicalLayerOnly || queueEdited || temporaryStudy!=0 ||
+                history.techQueueLength!=1 || history.currentTech==0 || history.currentTech!=automaticStudy ||
+                automaticStudy!=1605 && !history.TechUnlocked(1605) || history.TechUnlocked(3504) ||
+                home==null || player.factory!=home.factory || home.factory==null || home.factory.factorySystem==null ||
+                active==null || active.ID!=automaticStudy || !active.IsLabTech || !queuedHere.Contains(automaticStudy)) return;
+            nextAppend=now+60;
+            var blocks=localFreight==null ? null : localFreight.Blocks;
+            bool station=blocks!=null && blocks.HasReader;
+            long left=DysonForecast.HashesRemaining(active,history.TechState(active.ID));
+            if(left>(station ? 1800L : 900L)*Math.Max(1,history.techSpeed) || left<=0 ||
+                blocks!=null && (blocks.Revoked || blocks.RequestedStudy(active.ID))) return;
+            // While the courier still serves these labs, a second queue
+            // entry can disable a delivery. First ensure the head can finish
+            // entirely on paid sets on the same floors, including T1605.
+            if(!station)
+            {
+                var account=PaidWindow(active,1800);
+                long paid=account.Powered.Sum(row=>ResearchSupply.FundedHashes(account.Costs,i=>row[i]));
+                if(paid<left) return;
+            }
+            nextAppend=now+300;
+            foreach(int id in BlockStudies())
+            {
+                long until;
+                if(id==active.ID || id==DysonForecast.StressTech || !history.CanEnqueueTech(id) ||
+                    deferredStudy.TryGetValue(id,out until) && now<until || blocks!=null && blocks.RequestedStudy(id)) continue;
+                var next=LDB.techs.Select(id);
+                if(next==null || !next.IsLabTech || ResearchDone(next) || next.Items==null ||
+                    !StudyParents(next).All(p=>p==active.ID || history.TechUnlocked(p))) continue;
+                if(station ? !next.Items.All(blocks.StudySource) && !CubesReady(next,blocks) :
+                    !FundedInBackground(next) && !next.Items.All(item=>MissingItems(next,item)<=ResearchStock(item))) continue;
+                history.EnqueueTech(id);
+                if(history.TechInQueue(id))
+                    UnityEngine.Debug.Log("DSP Layout Planner site search: study tick="+now+" ahead="+id+
+                        " head="+active.ID+" left="+left+" station="+station);
+                return;
+            }
         }
 
         private void AppendStudy(long now)
@@ -709,6 +787,7 @@ namespace DspLayoutPlanner
                     expansion.NextResearchPart(next,known,id=>Math.Max(0,MissingItems(next,id)-Collectable(id)));
                 if(!working) working=expansion.NextSupplier(known);
                 if(working && !first) Status=expansion.Status;
+                if(!working) OfferSpareTurn(nextTick);
             }
             catch(InvalidOperationException error)
             {
@@ -752,6 +831,14 @@ namespace DspLayoutPlanner
             for(int i=0;i<history.techQueueLength;i++) beforeWork.Add(history.techQueue[i]);
             if(priorTick<0 && automaticStudy>0 && beforeWork.Contains(automaticStudy)) queuedHere.Add(automaticStudy);
             if(waitingTopic!=history.currentTech || priorTick<0) waitingTopic=waitingInput=0;
+            // An explicit request is a player queue entry even if we previously
+            // selected the same topic automatically, including after a reload.
+            var rows=localFreight==null ? null : localFreight.Blocks;
+            if(rows!=null && rows.RequestedStudy(history.currentTech))
+            {
+                queuedHere.Remove(history.currentTech);
+                queueEdited=true;
+            }
             if(queueEdited && history.techQueueLength==1 && history.currentTech>0 &&
                 queuedHere.Contains(history.currentTech) && temporaryStudy==0)
             {
@@ -770,6 +857,20 @@ namespace DspLayoutPlanner
 
         public void Tick()
         {
+            // The home goes on working while the companion flies or stands at its bench. Its meter must not
+            // stop: after a gap every machine counts with its full rating again.
+            if(!GameMain.isPaused && player!=null && home!=null && home.factory!=null && AutomationActor.IsCompanion &&
+                player==AutomationActor.Current && GameMain.gameTick%60==0)
+                SurfacePower.ObserveStudyPower(home.factory,GameMain.gameTick);
+            if(history!=null && (history.currentTech!=0 || studySeen==0 || expedition!=null)) studySeen=GameMain.gameTick;
+            if(!GameMain.isPaused && player!=null && AutomationActor.IsCompanion &&
+                FlightReturn.ForPilot(player).PayReturn(player,GameMain.gameTick)) return;
+            // The drone pass can change the plan pool after TickWork's warm-up.
+            // Keep the one-shot lab, power and supplier bids on their current turn.
+            if(!GameMain.isPaused && player!=null && home!=null && player.factory==home.factory &&
+                MuzzleClearance.WaitForGround(home.factory)) return;
+            if(PlanCost.Enabled) PlanCost.Report();
+            long campaignAt=PlanCost.Start();
             bool previous=RouteOptions.Active;
             bool keepPaid=history!=null && history.autoManageLabItems && AutomationActor.IsCompanion &&
                 player==AutomationActor.Current && physicalLayerOnly && SharedShift;
@@ -777,8 +878,11 @@ namespace DspLayoutPlanner
             try
             {
                 TickScoped();
+                if(studyReceipt!=null && !GameMain.isPaused && (player==null || !studyReceipt.Waiting(player.factory,GameMain.gameTick)))
+                    studyReceipt=null;
+                if(tidying!=null) Status=tidying.Status;
                 if (Scaling && !GameMain.isPaused && player.isAlive && !Complete)
-                    AutoBuilder.SurveyOnTheMove(player,GameMain.gameTick);
+                    { long costAt=PlanCost.Start(); AutoBuilder.SurveyOnTheMove(player,GameMain.gameTick); PlanCost.End("movingSurvey",costAt); }
                 if (launchOrder!=null && launchOrder.Parked && Status!=launchOrder.Conflict &&
                     (Status==null || !Status.StartsWith(launchOrder.Conflict)))
                     Status=launchOrder.Conflict+"\n"+Status;
@@ -799,6 +903,7 @@ namespace DspLayoutPlanner
                         " planar="+RouteOptions.BeltPops+" prunes="+RouteOptions.Prunes+" pairs="+RouteOptions.Pairs+
                         " patches="+RouteOptions.Patches+" rectangular="+RouteOptions.Uniform);
                 RouteOptions.Active=previous;
+                PlanCost.End("campaign",campaignAt);
             }
         }
 
@@ -819,14 +924,146 @@ namespace DspLayoutPlanner
             return true;
         }
 
+        private LegacyCleanup.Reuse tidying;
+        private long tidyUntil;
+        private int tidyTopic;
+        private bool shellTidying;
+        private long shellDeadline;
+
+        internal void StopTidying()
+        {
+            if(tidying==null) return;
+            tidying.Dispose(); tidying=null;
+        }
+
+        // walking: the clean-up is on its own way to the site. That order is its own, not another job.
+        private bool SpareTurn(bool walking=false)
+        {
+            var rows=localFreight==null ? null : localFreight.Blocks;
+            return player.factory==home.factory && player.isAlive && !player.sailing && (!Complete || shellTidying) && HelpBoundary() &&
+                RemoteIndustry.Current!=null && !RemoteIndustry.Current.PendingRemote &&
+                (RemoteIndustry.Current.CollectionInterrupted==null || !RemoteIndustry.Current.CollectionInterrupted()) &&
+                studyRoutes==null && terrainOrder==null && (walking ? player.inhandItemId==0 && !player.controller.actionBuild.active :
+                    AutoBuilder.CanStartSurfaceOrder(player)) &&
+                labRecovery==null && expansion.Job==null && (launch==null || shellTidying && launch.Complete) && (preparation==null || !preparation.Preparing) &&
+                chain==null && heldTier==null && heldStation==null && receiverBuilder==null && bufferTrip==null && matrixPickup==null && matrixRun==null &&
+                feedRun==null && exitWalk==null && temporaryStudy==0 && (bench==null || !bench.Busy) &&
+                (research==null || !research.PreparingResearchFactory && !research.CarryingLabCargo) &&
+                (localFreight==null || !localFreight.Busy) && (rows==null || !rows.Running && !rows.Walking &&
+                    !rows.Repairing && !rows.HasWish && (shellTidying || !rows.LaunchWaiting)) &&
+                player.mecha.forge.tasks.Count==0 && !CompanionConstruction.AttackRunning(home.factory,GameMain.gameTick);
+        }
+
+        internal bool NeedsSite(int product,Dictionary<int,long> ids,bool idle)
+        {
+            if(player!=AutomationActor.Current || home==null || player.factory!=home.factory || Complete && !shellTidying ||
+                idle && !SpareTurn() || bench!=null && bench.Busy || expansion.HoldingSite(product,ids) ||
+                chain!=null && chain.NeedsEquipment(product,ids) || heldTier!=null && heldTier.NeedsEquipment(product,ids) ||
+                matrixRun!=null || feedRun!=null || matrixBox!=null && ids.ContainsKey(matrixBox.Entity) ||
+                lab!=null && (ids.ContainsKey(lab.Entity) || ids.ContainsKey(lab.StorageEntity)) ||
+                new[]{research,labBuilder,receiverBuilder,bufferTrip}.Any(b=>b!=null && b.UsesEquipment(product,ids))) return true;
+            if(product>0 && (active!=null && active.Items!=null && active.Items.Contains(product) &&
+                (research==null || !research.ResearchRunsIndependently) ||
+                waitingInput==product || currentBatch!=null || fetchingResearchStock)) return true;
+            return KnownSources().Any(o=>ids.ContainsKey(o.EntityId) || o.Relays.Any(r=>ids.ContainsKey(r.EntityId)) ||
+                o.Producers!=null && o.Producers.Any(m=>ids.ContainsKey(m.Maker) || ids.ContainsKey(m.Arm)));
+        }
+
+        internal bool OfferSpareTurn(long until)
+        {
+            // These are survey wake-ups, not deadlines for paid work. A
+            // change of topic, order or available input still preempts us.
+            long window=until-GameMain.gameTick;
+            if(window>=300) window=Math.Max(window,1800);
+            window=Math.Min(3600,window);
+            if(window<3 || !AutomationActor.IsCompanion || !Scaling || tidying!=null || home==null || home.factory==null ||
+                player==null || player!=AutomationActor.Current || !SpareTurn()) return false;
+            tidying=LegacyCleanup.IdleUnit(player,window);
+            if(tidying==null) return false;
+            tidyUntil=GameMain.gameTick+window;
+            tidyTopic=history.currentTech;
+            Status=tidying.Status;
+            return true;
+        }
+
+        internal string CleanupWait()
+        {
+            if(expansion.Job!=null || chain!=null || labBuilder!=null) return "production";
+            if(waitingInput>0 || studyStalled) return "study";
+            if(launch!=null || preparation!=null && preparation.Preparing) return "launch";
+            if(bench!=null && bench.Busy) return "bench";
+            if(player.mecha.forge.tasks.Count>0) return "forge";
+            if(research!=null && !research.ResearchRunsIndependently) return "reader";
+            return !HelpBoundary() ? "delivery" : "boundary";
+        }
+
+        private bool BoundaryCleanup(long now)
+        {
+            if(!AutomationActor.IsCompanion || !Scaling || player.factory!=home.factory ||
+                !LegacyCleanup.BoundaryReady(player,shellTidying) || !SpareTurn() ||
+                !shellTidying && (waitingInput>0 || studyStalled || expansion.PowerRecoveryDue ||
+                    history.currentTech>0 && active!=null && active.IsLabTech &&
+                    (research==null || !research.ResearchRunsIndependently))) return false;
+            tidying=LegacyCleanup.BoundaryUnit(player,shellTidying);
+            if(tidying==null) return false;
+            tidyUntil=now+3600;
+            tidyTopic=history.currentTech;
+            Status=tidying.Status;
+            return true;
+        }
+
+        private bool TidyTurn(long now)
+        {
+            if(tidying==null) return false;
+            if(now>=tidyUntil || !SpareTurn(tidying.Walking) || history.currentTech!=tidyTopic || !QueueUnchanged(0) ||
+                !shellTidying && waitingInput>0 && (active==null || MissingItems(active,waitingInput)<=Collectable(waitingInput)))
+            { StopTidying(); return false; }
+            tidying.Tick();
+            Status=tidying.Status;
+            if(tidying.Complete) StopTidying();
+            return true;
+        }
+
         private void TickScoped()
         {
             if (GameMain.isPaused || !player.isAlive) return;
             if (!Scaling && !AutomationActor.IsCompanion) { TickController(); return; }
             if(home==null || home.factory==null || home.factory.factoryStorage==null || history.techQueue==null) return;
             long now=GameMain.gameTick;
-            ReadQueue(now);
-            try { TickController(); }
+            if(AutomationActor.IsCompanion && player==AutomationActor.Current)
+            {
+                EnergyLedger.Record(player.mecha,now,bench!=null && bench.Busy);
+                if(now%30==0) ReactorFuel.BurnFirst(player.mecha.reactorStorage);
+            }
+            { long costAt=PlanCost.Start(); ReadQueue(now); PlanCost.End("queue",costAt); }
+            if(AutomationActor.IsCompanion && player.factory==home.factory)
+            {
+                { long costAt=PlanCost.Start(); SurfaceSupply.ObserveMiners(home.factory,now); PlanCost.End("miners",costAt); }
+                if(Scaling) { long costAt=PlanCost.Start(); LegacyCleanup.ObserveSites(home.factory,this); PlanCost.End("census",costAt); }
+            }
+            try
+            {
+                bool wasTidying=tidying!=null;
+                if(TidyTurn(now)) return;
+                if(shellTidying)
+                {
+                    if(now<shellDeadline && BoundaryCleanup(now)) return;
+                    Complete=true;
+                    Status=launch.Status;
+                    return;
+                }
+                if(!wasTidying && AutomationActor.IsCompanion && Scaling && history.currentTech>0 &&
+                    history.currentTech==priorTopic && QueueUnchanged(0) && BoundaryCleanup(now)) return;
+                TickController();
+                // The owner disposes a completed campaign on this same tick.
+                // Drain the ready list first, without reopening launch work.
+                if(Complete && launch!=null && launch.Complete && Scaling && AutomationActor.IsCompanion)
+                {
+                    shellTidying=true;
+                    shellDeadline=now+36000;
+                    if(BoundaryCleanup(now)) Complete=false;
+                }
+            }
             catch(ForeignOrder) { throw; }
             catch(InvalidOperationException error)
             {
@@ -1852,6 +2089,7 @@ namespace DspLayoutPlanner
                 history.currentTech==0 && history.CanEnqueueTech(t.ID)) QueueAutomaticStudy(t.ID);
         }
 
+        private int settledStudy, settledLevel;
         // A shared unlock may happen in the middle of a walk or an unpaid
         // matrix layout. Only an issued construction receipt survives the topic.
         private void ReconcileStudy()
@@ -1875,22 +2113,45 @@ namespace DspLayoutPlanner
                 automaticStudy=0;
                 ConstructionRecovery.StudyQueue(game,0,0);
             }
-            CancelFeedRun();
-            if (matrixRun!=null) { matrixRun.Dispose(); matrixRun=null; }
-            if (bufferTrip!=null) { bufferTrip.Dispose(); bufferTrip=null; }
-            if (exitWalk!=null) { exitWalk.Dispose(); exitWalk=null; }
+            // A line named after this or an earlier finished study stays, once
+            // it stands in part or has its site. It serves the studies to come.
+            bool own=chain!=null && chain.StudyTech==id;
+            bool kept=done && !queueEdited && chain!=null && chain.StudyTech!=0 && chain.OutlivesStudy &&
+                (own || chain.Carried || ResearchDone(LDB.techs.Select(chain.StudyTech)));
+            bool settled=kept && chain.Carried && settledStudy==id && settledLevel==selectedLevel;
+            if (!settled)
+            {
+                CancelFeedRun();
+                if (matrixRun!=null) { matrixRun.Dispose(); matrixRun=null; }
+                if (bufferTrip!=null) { bufferTrip.Dispose(); bufferTrip=null; }
+                if (exitWalk!=null) { exitWalk.Dispose(); exitWalk=null; }
+            }
             if (research!=null && !research.HasCommittedConstruction)
             { research.Dispose(); research=null; }
-            if (chain!=null && chain.StudyTech==id && !chain.HasCommittedConstruction)
+            if (kept && !chain.Carried)
+            {
+                chain.Carried=true;
+                UnityEngine.Debug.Log("DSP Layout Planner site search: cube line carried tick="+GameMain.gameTick+
+                    " item="+lineItem+" study="+id+" "+chain.LineProgress);
+            }
+            if (chain!=null && !kept && (own || chain.Carried) && !chain.HasCommittedConstruction)
             { chain.Dispose(); chain=null; optionalMatrix=0; }
-            currentBatch=null;
-            fetchingResearchStock=false;
-            retryResearchRoute=nextTick=nextBufferCheck=nextFeedSurvey=matrixScanAt=0;
-            siteReview.Clear();
-            backgroundNote=MatrixStatus=null;
+            // The finished topic is cleared once. After that the trips and
+            // clocks belong to the line that goes on building.
+            if (!settled)
+            {
+                currentBatch=null;
+                fetchingResearchStock=false;
+                retryResearchRoute=nextTick=nextBufferCheck=nextFeedSurvey=matrixScanAt=0;
+                siteReview.Clear();
+                backgroundNote=MatrixStatus=null;
+                settledStudy=kept && chain.Carried ? id : 0;
+                settledLevel=selectedLevel;
+            }
             if (chain!=null || research!=null || done && (expansion.Job!=null || labBuilder!=null)) return;
             Status=active.name+(done ? " 연구 완료 · 다음 연구 확인 중" : " 연구 변경 · 대기열 확인 중");
             active=null;
+            settledStudy=0;
             ResetStudyPlanning();
         }
 
@@ -1968,13 +2229,19 @@ namespace DspLayoutPlanner
         // The yellow cubes of the first hour lie idle until Purple runs.
         // Spent on the collectors they bring the hydrogen two hours sooner.
         private static readonly int[] BlockStudyOrder={1103,1104,1131,1132,1133,1302,1202,1312,1711,1502,1503,1521,1511,1512,1606,
-            1142,1125,1126,1143,1703,1141,1303,1704,1705,1151,1152,1153,1134,1416,1522,1523,3601,3501,3602,3502,3503,3401,3504,3603,3402,3403,3604,3505};
+            1142,1134,1416,1125,1126,1143,1703,1141,1303,1704,1705,1151,1152,1153,1522,1523,3601,3501,3602,3502,3503,3401,3504,3603,3402,3403,3604,3505};
         // Larger loads and faster carriers. Green sets the pace of the last
         // topic while thousands of the other cubes lie idle.
         // Every miner, well and collector gives a tenth more per topic.
         private static bool Freight(int topic)
         {
             return topic>=3401 && topic<=3403 || topic>=3501 && topic<=3505 || topic==3603 || topic==3604;
+        }
+        private static readonly int[] LargerLoads={3501,3502,3401,3503,3504};
+        private bool LoadsFirst()
+        {
+            var blocks=localFreight==null ? null : localFreight.Blocks;
+            return blocks!=null && blocks.LoadsFirst;
         }
         private long blockReaderAt;
         // Cubes keep coming while the labs work, so two fifths of a topic's
@@ -1990,19 +2257,41 @@ namespace DspLayoutPlanner
         private IEnumerable<int> BlockStudies()
         {
             bool early=!history.TechUnlocked(1606) || !history.TechUnlocked(1705);
+            var stars=RemoteIndustry.Current==null ? null : RemoteIndustry.Current.Stars;
+            if(stars!=null && history.TechUnlocked(1705) && (!history.TechUnlocked(3404) || !history.TechUnlocked(4103)))
+            {
+                if(stars.Urgent)
+                    return WithParents(new[]{3601,3602,3603,3604,4103,3404}.Concat(BlockStudyOrder.Where(i=>
+                        (i<1151 || i>1153 || HasCoater()) && (history.TechUnlocked(1522) || !Freight(i)))));
+                if(stars.Prepare && history.TechUnlocked(3505) && history.TechUnlocked(1522) && history.TechUnlocked(3403) &&
+                    (OreBalance.Shortages.Length==0 || history.TechUnlocked(3604)))
+                    return WithParents(BlockStudyOrder.Where(i=>i<1151 || i>1153 || HasCoater()).Concat(new[]{4103,3404}));
+            }
+            bool fusion=history.TechUnlocked(1705) || history.TechUnlocked(1606) && history.TechUnlocked(1142) &&
+                home!=null && home.factory!=null && !PlayerStock.SharedHome(home.factory);
+            // Spend the first sustained yellow supply on production and
+            // silos, then cargo. Mining and latitude resume below afterwards.
+            if(history.TechUnlocked(1605) && !history.TechUnlocked(3504))
+            {
+                bool freight=history.TechUnlocked(1522) || history.currentTech==1522;
+                return WithParents(BlockStudyOrder.Where(i=>i!=1523 && i!=3602 &&
+                    (!Freight(i) || freight && i>=3501 && i<=3504) &&
+                    (i<1151 || i>1153) && (i!=1416 || fusion)));
+            }
             if(OreBalance.Shortages.Length>0)
             {
                 var mining=early ? new[]{3601,3602} : new[]{3601,3602,3603,3604};
                 bool coater=!early && HasCoater();
                 return WithParents(mining.Where(i=>history.CanEnqueueTech(i)).Concat(BlockStudyOrder.Where(i=>early ?
-                    i!=3602 && (i<1151 || i>1153) && !Freight(i) && (i!=1416 || history.TechUnlocked(1705)) :
+                    i!=3602 && (i<1151 || i>1153) && !Freight(i) && (i!=1416 || fusion) :
                     (coater || i<1151 || i>1153) && (history.TechUnlocked(1522) || !Freight(i)))));
             }
-            // Rods burn from the first rocket on, not before.
-            if(early) return WithParents(BlockStudyOrder.Where(i=>i!=3602 && (i<1151 || i>1153) && !Freight(i) && (i!=1416 || history.TechUnlocked(1705))));
+            // The first reactor can burn rods while Green is still in the labs.
+            if(early) return WithParents(BlockStudyOrder.Where(i=>i!=3602 && (i<1151 || i>1153) && !Freight(i) && (i!=1416 || fusion)));
             // Proliferators are of use to those with a spray coater only.
             bool coat=HasCoater();
-            return WithParents(BlockStudyOrder.Where(i=>(coat || i<1151 || i>1153) && (history.TechUnlocked(1522) || !Freight(i))));
+            return WithParents((LoadsFirst() ? LargerLoads.Concat(BlockStudyOrder) : BlockStudyOrder).Where(i=>
+                (coat || i<1151 || i>1153) && (history.TechUnlocked(1522) || !Freight(i))));
         }
         // The surface controller hands over with different topics behind it.
         // A topic whose own prerequisite is not on the list would stay closed
@@ -2035,11 +2324,18 @@ namespace DspLayoutPlanner
                 currentBatch!=null || fetchingResearchStock || research!=null && (!research.CanPauseForDelivery ||
                     research.CarryingLabCargo || research.HasCommittedConstruction || research.PreparingResearchFactory)) return;
             int empty=active.Items.FirstOrDefault(i=>ResearchStock(i)+blocks.Stored(i)<Math.Min(20,MissingItems(active,i)));
-            if(empty==0) return;
             int waiting=active.ID;
-            var choice=BlockStudies().OrderByDescending(i=>i==1606).Select(i=>LDB.techs.Select(i)).FirstOrDefault(t=>t!=null && t.ID!=waiting &&
+            // The stress study takes every yellow cube for hours. Its paid part is not lost.
+            var choice=waiting!=DysonForecast.StressTech || !blocks.LoadsFirst ? null :
+                LargerLoads.Select(i=>LDB.techs.Select(i)).FirstOrDefault(t=>t!=null && !ResearchDone(t) &&
+                    history.CanEnqueueTech(t.ID) && StudyParents(t).All(history.TechUnlocked));
+            if(choice==null)
+            {
+            if(empty==0) return;
+            choice=BlockStudies().OrderByDescending(i=>i==1606).Select(i=>LDB.techs.Select(i)).FirstOrDefault(t=>t!=null && t.ID!=waiting &&
                 !t.Items.Contains(empty) && !ResearchDone(t) && history.CanEnqueueTech(t.ID) &&
                 StudyParents(t).All(history.TechUnlocked) && CubesReady(t,blocks));
+            }
             if(choice==null) return;
             history.RemoveTechInQueue(0);
             QueueAutomaticStudy(choice.ID);
@@ -2057,6 +2353,19 @@ namespace DspLayoutPlanner
             active=lastSelected=choice;
             selectedLevel=history.TechState(choice.ID).curLevel;
         }
+        // BlockTurn keeps the partial layer until the last cell, so the
+        // separate launch controller cannot offer these studies in time.
+        private TechProto ShellStudy(PlanetaryFreight.BlockWorks blocks)
+        {
+            if(!blocks.HasReader || !blocks.LaunchWaiting || growingLayer==null ||
+                history.dysonNodeLatitude<FullSpherePlan.RequiredLatitude || history.dysonNodeAbsorbInterval<=120) return null;
+            int id=history.TechUnlocked(4201) ? 4202 : 4201;
+            var tech=LDB.techs.Select(id);
+            if(tech==null || !tech.IsLabTech || tech.Items==null || tech.Items.Length==0 ||
+                tech.Items.Any(i=>i<6001 || i>6005) || history.TechUnlocked(id) ||
+                !history.CanEnqueueTech(id) || !StudyParents(tech).All(history.TechUnlocked)) return null;
+            return tech;
+        }
         private void QueueBlockStudy(PlanetaryFreight.BlockWorks blocks)
         {
             YieldStudy(blocks);
@@ -2064,13 +2373,18 @@ namespace DspLayoutPlanner
                 queueEdited || temporaryStudy!=0) return;
             var open=BlockStudies().Select(i=>LDB.techs.Select(i)).Where(t=>t!=null &&
                 !ResearchDone(t) && history.CanEnqueueTech(t.ID) && StudyParents(t).All(history.TechUnlocked)).ToList();
-            var choice=open.FirstOrDefault(t=>CubesReady(t,blocks)) ?? open.FirstOrDefault();
+            var shell=ShellStudy(blocks);
+            var latitude=blocks.LatitudeTight ? open.FirstOrDefault(t=>t.ID==DysonForecast.StressTech) : null;
+            var choice=shell ?? latitude ?? open.FirstOrDefault(t=>CubesReady(t,blocks)) ?? open.FirstOrDefault();
             if(choice==null) return;
-            if(choice!=open[0])
+            if(shell==null && latitude==null && choice!=open[0])
                 UnityEngine.Debug.Log("DSP Layout Planner site search: study tick="+GameMain.gameTick+" filler="+choice.ID+
                     " waiting="+open[0].ID);
             QueueAutomaticStudy(choice.ID);
             if(history.currentTech!=choice.ID) return;
+            if(shell!=null || latitude!=null)
+                UnityEngine.Debug.Log("DSP Layout Planner site search: shell study tick="+GameMain.gameTick+
+                    " tech="+choice.ID+" latitude="+history.dysonNodeLatitude+" interval="+history.dysonNodeAbsorbInterval);
             active=lastSelected=choice;
             selectedLevel=history.TechState(choice.ID).curLevel;
         }
@@ -2121,12 +2435,32 @@ namespace DspLayoutPlanner
                     selectedLevel=history.TechState(head.ID).curLevel;
                 }
             }
+            if(HomeYellow(blocks,tick)) return true;
             if(!blocks.Running && KeepLinesFed(tick)) return true;
+            if(!blocks.Running && studyRoutes!=null && labBuilder==null)
+            {
+                if(tick-studyRoutesAt<600) return false;
+                studyRoutes.Dispose();
+                studyRoutes=null;
+                studySweep=false;
+                nextStudyRow=tick+1800;
+                UnityEngine.Debug.Log("DSP Layout Planner site search: study routes given up tick="+tick+" after="+(tick-studyRoutesAt));
+            }
             if(Support!=null && Support.Enabled && Phase!=null && Phase.Local(player.factory) &&
                 SurfacePower.SharedHomeGrid(player.factory,tick) && !blocks.Running && !blocks.Walking && currentBatch==null &&
                 !fetchingResearchStock && (research==null || research.CanPauseForDelivery && !research.CarryingLabCargo) &&
                 AutoBuilder.CanStartSurfaceOrder(player) && Support.Advance(player,tick,true))
             { Status=Support.Status; return true; }
+            if(blocks.RequestedStudy(history.currentTech) && blocks.HasReader && !fetchingResearchStock && currentBatch==null &&
+                (research==null || research.CanPauseForDelivery && !research.CarryingLabCargo) &&
+                !FuelBudget.Critical(ReactorFuel.StoredEnergy(player.mecha),ReactorFuel.WorkTarget(player.mecha)) &&
+                AutoBuilder.CanStartSurfaceOrder(player))
+            {
+                string wait=studyStalled ? blocks.WishStudyWait(history.currentTech) : null;
+                if(!blocks.Turn() && blocks.Purple && !blocks.Pending && TryCampaignGas(tick)) return true;
+                Status=blocks.Running ? blocks.Status : wait ?? "연구소에서 요청 기술 연구 중";
+                return true;
+            }
             if(research==null && (active==null && history.techQueueLength==0 && (blocks.Pending || blocks.LaunchWaiting) ||
                 queueEdited && (active==null || !active.IsLabTech) && currentBatch==null && !fetchingResearchStock) &&
                 AutoBuilder.CanStartSurfaceOrder(player) && !FuelBudget.Critical(ReactorFuel.StoredEnergy(player.mecha),ReactorFuel.WorkTarget(player.mecha)))
@@ -2197,7 +2531,8 @@ namespace DspLayoutPlanner
         private bool checkLandings=true;
         private IAutomaticConstruction watchedTrip;
         private string watchedStep;
-        private long tripSince,tripSample;
+        private long tripSince,tripSample,tripWorkAt,tripWork,tripStudy;
+        private int tripStock,tripForge;
         private int watchedKit,watchedItem;
         private UnityEngine.Vector3 tripPoint;
         // A positive deadline allows one retry. A negative one ends the
@@ -2246,21 +2581,42 @@ namespace DspLayoutPlanner
             if(watchedTrip!=job && TripHeld(item)) return true;
             var run=job as IInterplanetaryRun;
             var builder=job as AutoBuilder;
-            string step=remote!=null ? remote.TripStep : builder!=null ? builder.TripStep : job.Status ?? "";
+            var station=job as StationSupply;
+            var shipment=remote!=null ? remote.Shipment : station!=null ? station.Shipment : null;
+            string step=shipment!=null ? "shipment/"+shipment.ShipmentMark :
+                remote!=null ? remote.TripStep : builder!=null ? builder.TripStep : job.Status ?? "";
             var bag=player.package;
-            int kit=0;
+            int kit=0,craft=0;
             for(int i=0;i<bag.size;i++) kit=unchecked(31*kit+bag.grids[i].itemId*397+bag.grids[i].count);
             var forge=player.mecha.forge;
             if(forge!=null && forge.tasks!=null && forge.tasks.Count>0)
             {
                 var head=forge.tasks[0];
-                kit=unchecked(31*kit+head.recipeId*397+head.tick+head.count);
+                craft=unchecked((head.recipeId*397+head.count)*397+head.tick);
+                kit=unchecked(31*kit+craft);
             }
+            bool study=history.techQueueLength>0 && (step.Contains("기존 연구 유지") || step.Contains("연구 중 "));
             bool moving=run!=null && run.Travelling || remote!=null && remote.RealWait ||
-                builder!=null && builder.TripBusy ||
-                history.techQueueLength>0 && (step.Contains("기존 연구 유지") || step.Contains("연구 중 ")) ||
-                owner!=null && (remote!=null && remote.WaitingForShip || job is StationSupply) &&
-                    owner.ShipUnderWay(item,step);
+                builder!=null && builder.TripBusy || study || shipment!=null && shipment.Ordered;
+            // Walking, status changes and reshuffling the bag can keep the short
+            // clock alive. Give the actual kit, build or flight its own clock.
+            var worker=remote!=null ? remote.TripBuilder : station!=null ? station.TripBuilder : builder;
+            long work=shipment!=null ? shipment.ShipmentMark : remote!=null ? remote.TripWork :
+                station!=null ? station.TripWork : 0;
+            if(worker!=null) work=unchecked(work*397+worker.PaidBlockParts);
+            long hashes=(study || worker!=null && worker.NeedsOwnStudy) && history.currentTech>0 ?
+                history.TechState(history.currentTech).hashUploaded : 0;
+            int stock=remote!=null ? remote.TripKit() : item>0 ? bag.GetItemCount(item) : 0;
+            if(watchedTrip!=job || now<tripWorkAt || work!=tripWork || hashes!=tripStudy ||
+                stock>tripStock || run!=null && run.Travelling || shipment!=null && shipment.Ordered ||
+                worker!=null && !worker.NeedsOwnStudy && worker.TripBusy || craft!=0 && craft!=tripForge)
+            {
+                tripWorkAt=now;
+                if(watchedTrip!=job || work!=tripWork) tripStock=0;
+                tripStock=Math.Max(tripStock,stock);
+                tripWork=work; tripStudy=hashes;
+            }
+            tripForge=craft;
             if(moving || watchedTrip!=job || now<tripSince || step!=watchedStep || kit!=watchedKit ||
                 (tripPoint-player.position).sqrMagnitude>1)
             {
@@ -2268,7 +2624,11 @@ namespace DspLayoutPlanner
                 watchedKit=kit; tripSince=now;
             }
             tripSample=now+600;
-            if(now-tripSince<72000) return false;
+            bool idle=now-tripWorkAt>=108000 && (remote!=null || station!=null || builder!=null);
+            if(!idle && now-tripSince<72000) return false;
+            if(shipment!=null) shipment.ShipmentEnded("trip-watch");
+            else UnityEngine.Debug.Log("DSP Layout Planner site search: wait ended item="+item+
+                " for=trip ticks="+(now-(idle ? tripWorkAt : tripSince))+" cause=no-trip-progress");
             long last;
             bool repeat=tripRetry.TryGetValue(item,out last) && last>0;
             tripRetry[item]=repeat ? -(now+216000) : now+600;
@@ -2295,6 +2655,17 @@ namespace DspLayoutPlanner
             if(bufferTrip!=null) { bufferTrip.Dispose(); bufferTrip=null; bufferProduct=0; }
             matrixFreight=false;
             freightTopic=freightLevel=0;
+        }
+
+        private long nextGivenUp;
+        private void NoteGivenUp(Exception why)
+        {
+            if(expedition==null || GameMain.gameTick<nextGivenUp) return;
+            nextGivenUp=GameMain.gameTick+600;
+            var remote=expedition as RemoteProject;
+            UnityEngine.Debug.Log("DSP Layout Planner site search: trip given up tick="+GameMain.gameTick+
+                " kind="+expedition.GetType().Name+" item="+(remote==null ? 0 : remote.OreItem)+
+                " free="+StudyCargo.FreeSlots(player.package)+" reason="+why.GetType().Name+": "+why.Message.Replace('\n',' '));
         }
 
         private bool DeferTrip()
@@ -2336,8 +2707,14 @@ namespace DspLayoutPlanner
             {
                 // Finish a shared unlock before selecting another job on this tick.
                 bool finished = !Scaling && active!=null && research!=null && research.StudyFinished;
-                ReconcileStudy();
-                if(Scaling) AppendStudy(GameMain.gameTick);
+                bool rollover=Scaling && physicalLayerOnly && !queueEdited && temporaryStudy==0 &&
+                    priorQueue.Length==2 && priorTopic>0 && priorTopic==automaticStudy && QueueUnchanged(1) &&
+                    history.TechUnlocked(1605) && history.TechUnlocked(priorTopic) &&
+                    history.currentTech==priorQueue[1] && queuedHere.Contains(history.currentTech);
+                { long costAt=PlanCost.Start(); ReconcileStudy(); PlanCost.End("reconcile",costAt); }
+                if(rollover) ResumeStationStudy();
+                if(Scaling && !queueEdited) AppendStationStudy(GameMain.gameTick);
+                { long costAt=PlanCost.Start(); if(Scaling) AppendStudy(GameMain.gameTick); PlanCost.End("append",costAt); }
                 if (finished && active==null && expedition==null && expansion.Freight==null &&
                     player.movementState==EMovementState.Walk) return;
                 BindBackgroundReader();
@@ -2410,6 +2787,7 @@ namespace DspLayoutPlanner
                 if (launch!=null) { launch.Dispose(); launch=null; }
                 growingLayer=null;
             }
+            if (bench!=null && bench.Waiting && !GameMain.isPaused) bench.CheckKit(GameMain.gameTick);
             if (bench!=null && bench.Waiting && history.TechUnlocked(1605) && !GameMain.isPaused &&
                 player.factory==home.factory && expedition==null && WorkshopStudy() && !bench.Busy)
                 bench.FinishKit();
@@ -2467,6 +2845,7 @@ namespace DspLayoutPlanner
                 var remote=expedition as RemoteProject;
                 if (remote!=null && remote.Needless)
                 {
+                    if(remote.ReturnUnused()) { Status=remote.Status; return; }
                     // An older version, or a moment without a stock count,
                     // ordered this flight. The goods are at home already.
                     UnityEngine.Debug.Log("DSP Layout Planner site search: trip not needed tick="+GameMain.gameTick+" item="+remote.OreItem);
@@ -2508,9 +2887,10 @@ namespace DspLayoutPlanner
                     (fetchingResearchStock || (research==null || research.CanPauseForDelivery &&
                      !research.HasCommittedConstruction) && AutoBuilder.CanStartSurfaceOrder(player)) &&
                     expedition!=commissioning && ServiceStationStudy()) return;
-                try { expedition.Tick(); }
+                try { long costAt=PlanCost.Start(); expedition.Tick(); PlanCost.End("expedition",costAt); }
                 catch (OreSourceUnavailable blocked)
                 {
+                    NoteGivenUp(blocked);
                     if (Phase!=null) Phase.ParkOre(blocked.Item);
                     if (!DeferTrip()) RetireChangedReceiver(blocked);
                     Status=Phase==null ? blocked.Message : Phase.Blocker;
@@ -2519,6 +2899,7 @@ namespace DspLayoutPlanner
                 }
                 catch(LocalSupplyNeeded error)
                 {
+                    NoteGivenUp(error);
                     if(!DeferTrip())
                     {
                         if(!AutomationActor.IsCompanion || player.factory!=home.factory || player.sailing) throw;
@@ -2529,6 +2910,7 @@ namespace DspLayoutPlanner
                 }
                 catch(SupplyShortage shortage)
                 {
+                    NoteGivenUp(shortage);
                     if(!DeferTrip())
                     {
                         if(!AutomationActor.IsCompanion || player.factory!=home.factory || player.sailing) throw;
@@ -2539,6 +2921,7 @@ namespace DspLayoutPlanner
                 }
                 catch (ProductionSiteUnavailable error)
                 {
+                    NoteGivenUp(error);
                     if (remote!=null && remote.CollectorOrder)
                         nextGasReview=GameMain.gameTick+72000;
                     if(DeferTrip())
@@ -2677,7 +3060,7 @@ namespace DspLayoutPlanner
                 }
                 return;
             }
-            try { TickOnSurface(); }
+            try { long costAt=PlanCost.Start(); TickOnSurface(); PlanCost.End("surface",costAt); }
             catch (SupplyShortage shortage)
             {
                 long phaseDemand;
@@ -2757,11 +3140,18 @@ namespace DspLayoutPlanner
             }
         }
 
+        internal RemoteProject OreCourier;
         internal void SaveBench(BlockRecord root)
         {
+            if(OreCourier!=null) OreCourier.SaveOreTrip(root);
+            var returning=expedition as RemoteProject;
+            if(returning!=null && (bench==null || returning!=commissioning) && root.Get("carried")==null)
+                returning.SavePendingCargo(root);
             if(bench!=null) bench.SaveBench(root.Add("bench"));
             AutoBuilder.SaveCell(home.factory,root);
             BootstrapPolicy.SaveOpening(home.factory,root);
+            if (openingPace.Any(p=>p.Attempts!=0 || p.Empty!=0))
+                root.Add("openingRows",openingPace.SelectMany(p=>new[]{p.Attempts,p.Empty}).ToArray());
             if(active!=null && active.ID==history.currentTech && active.IsLabTech && player.factory==home.factory)
             {
                 int id=lab!=null && lab.Working() ? lab.Entity : 0;
@@ -2786,9 +3176,22 @@ namespace DspLayoutPlanner
         }
         internal void LoadBench(BlockRecord root,PlanetaryFreight.BlockWorks blocks)
         {
+            OreCourier=RemoteProject.LoadOreTrip(root);
+            if(OreCourier!=null) expedition=OreCourier;
+            var carried=root.Get("carried");
+            if(carried!=null && carried.Get("commission")!=null && OreCourier==null)
+                try { expedition=RemoteProject.LoadCommission(carried.Get("commission")); }
+                catch(Exception ex) { BlockRecord.Drop("return cargo "+ex.Message); }
             pendingReader=root.Get("reader");
             AutoBuilder.LoadCell(home.factory,root);
             BootstrapPolicy.LoadOpening(home.factory,root);
+            var rows=root.Get("openingRows");
+            if (rows!=null && rows.I!=null && rows.I.Length>=2*openingPace.Length)
+                for (int k=0;k<openingPace.Length;k++)
+                {
+                    openingPace[k].Attempts=Math.Max(0,Math.Min(2,rows.I[2*k]));
+                    openingPace[k].Empty=Math.Max(0,Math.Min(2,rows.I[2*k+1]));
+                }
             if(root.Get("bench")==null) return;
             var study=root.Get("study");
             commissionOre=study.I[0]; blockReaderAt=study.T[0];
@@ -2796,7 +3199,7 @@ namespace DspLayoutPlanner
             bench=new AutoBuilder.LogisticsBench();
             try { bench.RestoreBench(root.Get("bench"),blocks); }
             catch(Exception ex) { bench.Dispose(); bench=null; BlockRecord.Drop("bench "+ex.Message); }
-            if(study.I[1]!=0 && root.Get("commission")!=null)
+            if(OreCourier==null && study.I[1]!=0 && root.Get("commission")!=null)
                 try { expedition=commissioning=RemoteProject.LoadCommission(root.Get("commission")); }
                 catch(Exception ex) { BlockRecord.Drop("commission "+ex.Message); }
         }
@@ -2856,8 +3259,8 @@ namespace DspLayoutPlanner
         {
             if (bench==null && history.TechUnlocked(1605) && StationSupply.HasOwnedHub(home))
             {
-                bench=new AutoBuilder.LogisticsBench();
-                bench.Skip();
+                bench=AutoBuilder.LogisticsBench.OpeningBench(home.factory,player);
+                if(bench!=null && !bench.Waiting) bench.Skip();
             }
             return bench!=null && bench.Service(owner,feeds,request,name);
         }
@@ -2882,13 +3285,134 @@ namespace DspLayoutPlanner
             return true;
         }
 
+        // T1414 unlocks the alloy smelter. Leave enough ore for the remaining
+        // T1605 cubes even if the bench reaches the returning cargo first.
+        internal int BenchTitaniumFloor()
+        {
+            if(history.TechUnlocked(1605)) return 0;
+            long cubes=NextYellowDemand()-ResearchStock(6003);
+            // Ore in the box of the yellow line already belongs to the study. Beyond that the line keeps
+            // the work of a few minutes: the kit takes longer than the study, and it opens the station.
+            return (int)Math.Max(0,Math.Min(300,6*cubes)-MatrixBuffers.LineOre(player)-
+                MatrixBuffers.ReceiverStock(player.factory,1004));
+        }
+
+        // What a common load of titanium holds beyond the need of the studies belongs to the kit.
+        private int oreShare;
+        internal int BenchOreShare()
+        {
+            if(bench==null || !bench.Waiting) { oreShare=0; return 0; }
+            int due=bench.TitaniumDue();
+            if(due<=0) { oreShare=0; return 0; }
+            long keep=0;
+            if(history.TechUnlocked(1414))
+            {
+                keep=BenchTitaniumFloor();
+                // The last cube can be split over several laboratories. By the count none is missing, yet the study
+                // rests, and while it rests the bench has no turn either. The ore must go to the empty line then.
+                if(studyStalled && !history.TechUnlocked(1605) && MatrixBuffers.DryTitanium(player))
+                    keep=Math.Max(keep,Math.Min(300,Math.Max(120,6*ReceiverBatch())));
+            }
+            else
+            {
+                long cubes=MissingItems(LDB.techs.Select(1414),6003)+NextYellowDemand()-ResearchStock(6003);
+                keep=Math.Max(0,6*cubes-MatrixBuffers.LineOre(player)-MatrixBuffers.ReceiverStock(player.factory,1004));
+            }
+            int held=player.package.GetItemCount(1004);
+            int share=(int)Math.Min(due,Math.Max(0,held-keep));
+            // Ore in the machines of the line and cubes on their way are in none of these counts, so the need
+            // of the study looks too large while the line runs. What the kit was given stays with the kit then.
+            // An empty line shows the true need.
+            if(share<oreShare && !MatrixBuffers.DryTitanium(player)) share=Math.Min(oreShare,Math.Min(due,held));
+            oreShare=share;
+            return share;
+        }
+
+        // The first station outweighs every stock line. From its order until it stands no long job for one of
+        // them begins. After three hours without a station the others get their turn again.
+        private long stationSince;
+        internal bool StationFirst()
+        {
+            if(bench==null || bench.Mall || !bench.Waiting && !bench.KitDelivered || StationSupply.HasOwnedHub(home))
+            { stationSince=0; return false; }
+            if(stationSince==0) stationSince=GameMain.gameTick;
+            return GameMain.gameTick-stationSince<648000;
+        }
+
+        // A silicon flight before the alloy study ends: only while the laboratories are paid for its length,
+        // or while they rest anyway, and only when the yellow line has ore for that time.
+        internal bool BenchTravelTime()
+        {
+            if(history.TechUnlocked(1414)) return true;
+            if(history.currentTech==0) return MatrixBuffers.LineOre(player)>=240;
+            if(active==null || PaidLaunchTicks(active)<36000) return false;
+            return !MatrixBuffers.HasMatrixLab(player,6003) || MatrixBuffers.LineOre(player)>=240;
+        }
+
+        internal bool BenchLacks(int item)
+        {
+            return bench!=null && bench.Lacks(item);
+        }
+
+        // Nothing can be studied until the first yellow cubes are there. The laboratories rest then, and
+        // the order for the first station costs no study time.
+        private long studySeen;
+        private bool IdleStudy()
+        {
+            return history.currentTech==0 && studySeen>0 && GameMain.gameTick>=studySeen+1800 &&
+                history.TechUnlocked(1703) && !history.TechUnlocked(1605);
+        }
+
+        internal bool BenchTripHeld(int item)
+        {
+            return TripHeld(item);
+        }
+
+        private long nextBenchNote;
+        private string BenchBlock()
+        {
+            if(!history.RecipeUnlocked(31) || !history.ItemUnlocked(2012)) return "recipes";
+            if(player.factory!=home.factory) return "away";
+            if(!WorkshopStudy()) return "study";
+            if(studyStalled && !history.TechUnlocked(1605)) return "stalled";
+            if(history.currentTech==0) return "no topic";
+            var x=expansion.Chain;
+            if(expansion.Job!=null && !expansion.CanYieldToStudy && !(x!=null && expansion.CanPauseForDelivery &&
+                !x.HasCommittedConstruction && !x.IsFundedStudyLot && !x.SupplyingStudy))
+                return "expansion item="+expansion.WorkItem+" chain="+(x!=null)+" pause="+expansion.CanPauseForDelivery+
+                    (x==null ? "" : " committed="+x.HasCommittedConstruction+" lot="+x.IsFundedStudyLot+" study="+x.SupplyingStudy);
+            if(labBuilder!=null) return "labs";
+            if(chain!=null) return "chain item="+lineItem;
+            if(fetchingResearchStock) return "fetching";
+            if(currentBatch!=null) return "batch";
+            if(Support!=null && !Support.CanPrioritizeDelivery) return "support";
+            if(research!=null && (!research.CanPauseForDelivery || research.CarryingLabCargo || research.HasCommittedConstruction))
+                return "research pause="+research.CanPauseForDelivery+" cargo="+research.CarryingLabCargo+" committed="+research.HasCommittedConstruction;
+            if(!AutoBuilder.CanStartSurfaceOrder(player)) return "surface";
+            if(player.mecha.forge.tasks.Count!=0) return "forge";
+            if(active==null) return "no active study";
+            var s=history.TechState(active.ID);
+            if(s.hashUploaded<Math.Min(36000L,Math.Max(1L,s.hashNeeded/4))) return "hash "+s.hashUploaded+"/"+s.hashNeeded;
+            if(PaidLaunchTicks(active)<1800) return "cubes "+PaidLaunchTicks(active);
+            return "none";
+        }
+
         private bool WorkBench()
         {
+            if(bench==null && GameMain.gameTick>=nextBenchNote && Scaling && physicalLayerOnly && AutomationActor.IsCompanion &&
+                history.TechUnlocked(1604) && !StationSupply.HasOwnedHub(home))
+            {
+                nextBenchNote=GameMain.gameTick+1800;
+                UnityEngine.Debug.Log("DSP Layout Planner site search: bench order waits tick="+GameMain.gameTick+
+                    " topic="+history.currentTech+" t1703="+history.TechUnlocked(1703)+" t1414="+history.TechUnlocked(1414)+
+                    " yellow="+ResearchStock(6003)+" for="+BenchBlock());
+            }
             if (!Scaling || !physicalLayerOnly || !AutomationActor.IsCompanion || player.factory!=home.factory ||
-                !history.TechUnlocked(1702) || !history.TechUnlocked(1414) ||
+                !history.TechUnlocked(1702) || !history.TechUnlocked(1414) &&
+                    (!history.TechUnlocked(1703) || !history.RecipeUnlocked(31) || !history.ItemUnlocked(2012)) ||
                 bench==null && history.TechUnlocked(1605) && !BenchDue() || !WorkshopStudy() ||
                 studyStalled && !history.TechUnlocked(1605) ||
-                history.currentTech==0 || expansion.Job!=null && !expansion.CanYieldToStudy && !(expansion.Chain!=null && expansion.CanPauseForDelivery &&
+                history.currentTech==0 && !IdleStudy() || expansion.Job!=null && !expansion.CanYieldToStudy && !(expansion.Chain!=null && expansion.CanPauseForDelivery &&
                     !expansion.Chain.HasCommittedConstruction && !expansion.Chain.IsFundedStudyLot && !expansion.Chain.SupplyingStudy) &&
                     !(bench!=null && expansion.CanPauseForDelivery && bench.ReadyToCollect) || labBuilder!=null || chain!=null || fetchingResearchStock ||
                 currentBatch!=null || (Support!=null && !Support.CanPrioritizeDelivery) ||
@@ -2898,13 +3422,15 @@ namespace DspLayoutPlanner
             {
                 // Require a running, funded reader before the first build. Once
                 // stations are possible nothing is worth more than this kit.
-                if(!history.TechUnlocked(1605) && (active==null || history.TechState(active.ID).hashUploaded<
+                if(!history.TechUnlocked(1605) && !IdleStudy() && (active==null || history.TechState(active.ID).hashUploaded<
                     Math.Min(36000L,Math.Max(1L,history.TechState(active.ID).hashNeeded/4)) ||
                     PaidLaunchTicks(active)<1800)) return false;
                 // Let the Yellow depot gain a working reserve before we
                 // occupy the worker during the first long Blue/Red row.
                 if(!history.TechUnlocked(1605) && !history.TechUnlocked(1703) && ResearchStock(6003)<20) return false;
-                bench=new AutoBuilder.LogisticsBench();
+                bench=AutoBuilder.LogisticsBench.OpeningBench(home.factory,player);
+                if(bench==null) return false;
+                if(bench.Waiting) AutoBuilder.LogisticsBench.Note("resume opening order");
             }
             if(bench.Finished || bench.Mall || !bench.Step()) return false;
             var trip=bench.Trip();
@@ -2955,6 +3481,7 @@ namespace DspLayoutPlanner
                     return;
                 }
             }
+            if(localFreight!=null && localFreight.Blocks!=null) SampleYellow(localFreight.Blocks,GameMain.gameTick);
             if(localFreight!=null && localFreight.Blocks!=null && (localFreight.Blocks.Running || localFreight.Blocks.Walking))
             {
                 if(localFreight.Blocks.Safe()) QueueBlockStudy(localFreight.Blocks);
@@ -2962,7 +3489,7 @@ namespace DspLayoutPlanner
             }
             if (localFreight!=null && localFreight.Busy)
             {
-                localFreight.Tick();
+                { long costAt=PlanCost.Start(); localFreight.Tick(); PlanCost.End("freight",costAt); }
                 if (localFreight.Busy) Status=localFreight.Status;
                 return;
             }
@@ -3039,6 +3566,15 @@ namespace DspLayoutPlanner
             if (bufferTrip!=null && AdvanceBufferTrip()) return;
             if (matrixRun!=null && AdvanceMatrixRun(GameMain.gameTick)) return;
             if (feedRun != null && AdvanceFeedRun(GameMain.gameTick)) return;
+            if(Scaling && expansion.Job==null && chain==null && labBuilder==null &&
+                labRecovery==null && launch==null && currentBatch==null && (Support==null || Support.CanPrioritizeDelivery) &&
+                (research==null || research.CanPauseForDelivery && !research.HasCommittedConstruction &&
+                    !research.CarryingLabCargo && !research.PreparingResearchFactory))
+            {
+                int alert=SurfacePower.LoadAlert(player.factory);
+                if(alert>0 && expansion.TryLoadRecovery(player,KnownSources(),alert,FitsFeedRepair))
+                { Status=expansion.Status; return; }
+            }
             // First settle a dry bill at a safe pause. Otherwise a reserve
             // relay may immediately claim every gap between two walks.
             if (studyStalled && MixedCampaignStudy() && (chain!=null || expansion.Job!=null) &&
@@ -3137,9 +3673,9 @@ namespace DspLayoutPlanner
                 active!=null && expansion.Job==null && labBuilder==null && !fetchingResearchStock && labRecovery==null &&
                 launch==null && (chain==null || chain.CanPauseForDelivery && !chain.HasCommittedConstruction) &&
                 (research==null || research.CanPauseForDelivery && !research.HasCommittedConstruction && !research.CarryingLabCargo) &&
-                AutoBuilder.CanStartSurfaceOrder(player) && expansion.RefineryDue && expansion.ExtendRefinery(player,KnownSources()))
+                AutoBuilder.CanStartSurfaceOrder(player) && expansion.RefineryDue && expansion.ReviewRefinery(player,KnownSources(),chain))
             {
-                if (chain==null || chain.LeavesRoomFor(expansion.Box)) { Status=expansion.Status; return; }
+                if (expansion.Box==null || chain==null || chain.LeavesRoomFor(expansion.Box)) { Status=expansion.Status; return; }
                 expansion.Box.Dispose();
                 expansion.Box=null;
             }
@@ -3171,12 +3707,25 @@ namespace DspLayoutPlanner
                     bufferTrip=MatrixBuffers.RefillRedHydrogen(player,debt,GameMain.gameTick);
                     if (bufferTrip!=null) { bufferProduct=6002; AdvanceBufferTrip(); return; }
                 }
-                if (expansion.RefineryDue && expansion.ExtendRefinery(player,KnownSources()))
+                if (expansion.RefineryDue && expansion.ReviewRefinery(player,KnownSources(),chain))
                 {
-                    if (chain==null || chain.LeavesRoomFor(expansion.Box)) { Status=expansion.Status; return; }
+                    if (expansion.Box==null || chain==null || chain.LeavesRoomFor(expansion.Box)) { Status=expansion.Status; return; }
                     expansion.Box.Dispose();
                     expansion.Box=null;
                 }
+            }
+            // Survey the first paid box before starting another delivery.
+            if (Scaling && !history.TechUnlocked(1605) && history.TechUnlocked(1111) && studyRoutes==null &&
+                GameMain.gameTick>=nextStudyRow && active!=null && active.IsLabTech && history.currentTech==active.ID &&
+                labBuilder==null && labRecovery==null && chain==null && expansion.Job==null && !fetchingResearchStock &&
+                launch==null && player.factory==home.factory && (Support==null || Support.CanPrioritizeDelivery) &&
+                (research==null || research.CanPauseForDelivery && !research.CarryingLabCargo &&
+                    !research.HasCommittedConstruction && !research.PreparingResearchFactory) &&
+                AutoBuilder.CanStartSurfaceOrder(player))
+            {
+                plannedLab=null;
+                labBuilder=StudyRow(KnownSources());
+                if (labBuilder!=null) return;
             }
             if(Support!=null && (Phase == null || Support.Enabled) && AutomationActor.IsCompanion && home==AutomationActor.Planet &&
                     (Support.CanSupplyStudy || studyStalled && Support.CanPrioritizeDelivery) &&
@@ -3207,6 +3756,7 @@ namespace DspLayoutPlanner
                     (research == null || research.CanPauseForDelivery) && AutoBuilder.CanStartSurfaceOrder(player),
                     currentBatch == null ? 0 : currentBatch.Item))
             {
+                if (active==null && Support.Expanding) ContinueFundedResearch();
                 Status = Support.Status;
                 return;
             }
@@ -3303,6 +3853,29 @@ namespace DspLayoutPlanner
             if (ReviewStudyShipment(GameMain.gameTick)) return;
             if (WorkBench()) return;
             if (FeedBench(GameMain.gameTick)) return;
+            if (studyRoutes!=null && labBuilder==null && player.factory==home.factory &&
+                AutoBuilder.CanStartSurfaceOrder(player))
+            {
+                // One step takes some twenty microseconds. The search holds up all other work, so it
+                // gets half a millisecond of every tick.
+                long began=System.Diagnostics.Stopwatch.GetTimestamp();
+                bool more;
+                do more=studyRoutes.MoveNext();
+                while (more && studyRoutes.Current==null &&
+                    System.Diagnostics.Stopwatch.GetTimestamp()-began<System.Diagnostics.Stopwatch.Frequency/2000);
+                if (more)
+                {
+                    var link=studyRoutes.Current;
+                    if (link==null) return;
+                    plannedLab=null;
+                    labBuilder=link;
+                }
+                studyRoutes.Dispose();
+                studyRoutes=null;
+                studySweep=false;
+                nextStudyRow=GameMain.gameTick+60;
+                return;
+            }
             if (HoldForSweep()) return;
             if ((expansion.Job!=null || chain!=null && optionalMatrix>0) && AdvanceUrgentStudy()) return;
             // A matrix or workshop chain can span multiple technologies. Keep paid jobs
@@ -3311,6 +3884,19 @@ namespace DspLayoutPlanner
             if (pendingChain!=null && pendingChain.SupplyingStudy && pendingChain.CanPauseForDelivery &&
                 expansion.CanPauseForDelivery && pendingChain.StudyTech==history.currentTech)
                 PlanFirstBatchLab();
+            if (Scaling && physicalLayerOnly && AutomationActor.IsCompanion && labBuilder==null && pendingChain!=null &&
+                !history.TechUnlocked(1605) && history.TechUnlocked(1111) &&
+                GameMain.gameTick>=nextStudyRow && (expansion.Job==null || expansion.Chain!=null) && !fetchingResearchStock &&
+                expansion.CanPauseForDelivery && pendingChain.CanPauseForDelivery && (chain==null || chain.CanPauseForDelivery) &&
+                (research==null || research.CanPauseForDelivery && !research.CarryingLabCargo) &&
+                player.factory==home.factory && AutoBuilder.CanStartSurfaceOrder(player))
+            {
+                plannedLab=null;
+                labBuilder=StudyRow(KnownSources());
+                if (studySweep) return;
+                if (labBuilder!=null && (!pendingChain.LeavesRoomFor(labBuilder) || chain!=null && chain!=pendingChain && !chain.LeavesRoomFor(labBuilder)))
+                { labBuilder.Dispose(); labBuilder=null; }
+            }
             if (labBuilder == null && pendingChain != null && (expansion.Job == null || expansion.Chain != null) &&
                 expansion.CanPauseForDelivery && pendingChain.CanPauseForDelivery &&
                 GameMain.gameTick >= nextParallelLabSurvey && active != null && active.IsLabTech && history.currentTech == active.ID &&
@@ -3335,7 +3921,7 @@ namespace DspLayoutPlanner
                         throw new ProductionSiteUnavailable("물류 기지 작업을 잠시 미뤘어");
                     if (Scaling && trip!=null) ReviewAway(trip,null);
                     else ContinueFundedResearch();
-                    try { expansion.Job.Tick(); }
+                    try { long costAt=PlanCost.Start(); TickExpansionJob(); PlanCost.End("expansion",costAt); }
                     catch(ForeignOrder) { throw; }
                     catch(ProductionSiteUnavailable) { throw; }
                     catch(SupplyShortage) { throw; }
@@ -3349,7 +3935,7 @@ namespace DspLayoutPlanner
                         JobWatch.Sample.Note(expansion.Job,expansion.Job.GetType().Name,expansion.Job.Status ?? "factory",
                             expansion.WorkItem,0,RecheckWork);
                     if (research != null && history.currentTech > 0)
-                        Status = LDB.techs.Select(history.currentTech).name + " 연구 병행\n" + Status;
+                        Status = workCaption.Join(LDB.techs.Select(history.currentTech).name," 연구 병행\n",Status);
                     if (expansion.Job.Complete)
                     {
                         if(trip!=null && watchedTrip==trip) { tripRetry.Remove(watchedItem); watchedTrip=null; }
@@ -3360,7 +3946,9 @@ namespace DspLayoutPlanner
                         bool green=expansion.Chain!=null && expansion.Chain.GreenTerminal;
                         double delivered=green ? expansion.Chain.PlannedRate : 0;
                         if (expansion.BandOrder) nextBandProject=GameMain.gameTick;
+                        int completedItem=expansion.WorkItem;
                     expansion.Finish(supplies);
+                        if (trip==null && completedItem>0) WakeStudyInlets(completedItem);
                         if (green && Scaling && WorkingStudy(history.currentTech) &&
                             history.TechUnlocked(1705))
                             RecordMatrixReceipt(6005,delivered);
@@ -3398,9 +3986,12 @@ namespace DspLayoutPlanner
             if (labBuilder != null)
             {
                 ContinueFundedResearch();
-                try { labBuilder.Tick(); }
+                try { long costAt=PlanCost.Start(); labBuilder.Tick(); PlanCost.End("lab",costAt); }
                 catch (ProductionSiteUnavailable error)
                 {
+                    YellowResult("rejected "+error.Message);
+                    UnityEngine.Debug.Log("DSP Layout Planner site search: study "+(labBuilder.CheckDedicatedExport!=null ? "" : "tower ")+
+                        "rejected tick="+GameMain.gameTick+" reason="+error.Message);
                     // A paid lab whose sorter was rejected still owns a physical footprint.
                     // Resolve that receipt before another project can order the same site.
                     labRecovery = ConstructionRecovery.RetireProject(game, labBuilder.ConstructionWork);
@@ -3415,6 +4006,11 @@ namespace DspLayoutPlanner
                 Status = labBuilder.Status;
                 if (labBuilder.Complete)
                 {
+                    YellowResult("connected");
+                    if(labBuilder.BuildingStudyBelt && CompanionNews.Listening)
+                        studyReceipt=labBuilder.CompletedInlet();
+                    if (labBuilder.CheckDedicatedExport!=null)
+                        UnityEngine.Debug.Log("DSP Layout Planner site search: study connected tick="+GameMain.gameTick);
                     if(plannedLab!=null) FinalStudyDelivery.Record(player.factory,labBuilder.GetBuiltEntity(plannedLab));
                     if (lab == null && plannedLab == null && active != null && active.IsLabTech)
                     {
@@ -3457,7 +4053,7 @@ namespace DspLayoutPlanner
                     return;
                 }
                 var previousBlock=chain.BlockedStudyInput;
-                try { chain.Tick(); }
+                try { long costAt=PlanCost.Start(); chain.Tick(); PlanCost.End("chain",costAt); }
                 catch (MissingFactoryFeed need)
                 {
                     if(TryStudyDepot(need)) return;
@@ -3469,6 +4065,8 @@ namespace DspLayoutPlanner
                     bool overdue = Phase != null && (Phase.Capture(error,lineItem) ||
                         chain.HasCommittedConstruction && Phase.Stuck(error,lineItem));
                     if (Phase != null && !overdue && chain.HasCommittedConstruction) { Status = error.Message; return; }
+                    NoteRefusal(error);
+                    if (!overdue && HoldForRoom(error)) { Status=error.Message; return; }
                 if (!overdue && Scaling && (lineItem==6005 || lineItem==1121) && !chain.HasCommittedConstruction &&
                     error.Diagnostic!=null && error.Diagnostic.Grid>0 &&
                     (error.PowerShortage || error.Diagnostic!=null && error.Diagnostic.Connected>0 &&
@@ -3586,7 +4184,7 @@ namespace DspLayoutPlanner
                 if (!chain.Complete && !chain.RecurringMatrix && chain.BlockedStudyInput!=null &&
                     chain.BlockedStudyInput!=previousBlock &&
                     TryStudyDepot(chain.BlockedStudyInput)) return;
-                Status = "연구 생산망 · " + active.name + "\n" + chain.Status;
+                Status = workCaption.Join("연구 생산망 · ",active.name,"\n",chain.Status);
                 if (chain.Complete)
                 {
                     if (chain.RecurringMatrix && Scaling && history.TechUnlocked(1312))
@@ -3609,8 +4207,7 @@ namespace DspLayoutPlanner
                         active.ID==DysonForecast.StressTech && RemoteIndustry.Current.GreenReceipt>0)
                         ProcessReceipt(chain);
                     supplies.AddRange(chain.GetOutputs());
-                    foreach (var key in nextLabInletSurvey.Keys.Where(k => k.Item2 == lineItem).ToArray())
-                        nextLabInletSurvey.Remove(key);
+                    WakeStudyInlets(lineItem);
                     if (lab == null) { attemptedLabBuild = false; nextFirstLab = 0; }
                     chain.Dispose();
                     chain = null;
@@ -3656,7 +4253,7 @@ namespace DspLayoutPlanner
                 Status = AutomationActor.IsCompanion && research.StudyFinished ?
                     (research.Complete ? research.Status : "연구 완료 · 착공한 설비 마무리 중\n" +
                         string.Join("\n",research.Status.Split('\n').Skip(1).ToArray())) :
-                    "기술 연구 · " + research.Status;
+                    workCaption.Join("기술 연구 · ",research.Status);
                 if (!research.Complete && lab != null && lab.AwaitingFirstStudyPulse(player,active))
                 {
                     nextParallelLabSurvey = nextBackgroundSurvey = GameMain.gameTick + 1;
@@ -3713,7 +4310,9 @@ namespace DspLayoutPlanner
                             Status += "\n" + expansion.Status;
                     }
                 }
-                if (backgroundNote != null && expansion.Job == null && labBuilder == null) Status += "\n" + backgroundNote;
+                // The compact activity reads the last line. A proposed expansion is not the current job.
+                if (backgroundNote != null && expansion.Job == null && labBuilder == null)
+                    Status = "다음 증설 검토 · " + backgroundNote + "\n" + Status;
                 return;
             }
 
@@ -3843,7 +4442,7 @@ namespace DspLayoutPlanner
                 {
                     Status=Phase.Blocker ?? "선행 연구 해금 및 원료 대기";
                     nextTick=GameMain.gameTick+600;
-                    if (expansion.Job==null) expansion.NextSupplier(KnownSources());
+                    if (expansion.Job==null && !expansion.NextSupplier(KnownSources())) OfferSpareTurn(nextTick);
                     return;
                 }
                 if (active==null && AutomationActor.IsCompanion)
@@ -4196,7 +4795,7 @@ namespace DspLayoutPlanner
                 }
             }
             bool busy=ServiceResearchStock();
-            if (!busy && tick>=nextBufferCheck && active.Items!=null)
+            if (!busy && tick>=nextBufferCheck && active.Items!=null && !BuilderFirst(tick))
             {
                 nextBufferCheck=tick+900;
                 foreach (int color in ResearchSupply.DeliveryOrder(active.Items,active.ItemPoints,StoredMatrixPoints))
@@ -4300,6 +4899,15 @@ namespace DspLayoutPlanner
                 DysonForecast.HashesRemaining(next,history.TechState(next.ID)),next.ItemPoints[index],0);
         }
 
+        internal int FollowingStudy(int topic)
+        {
+            int id=topic==1414 ? 1605 : NextYellowStudy(topic);
+            if (id>0 && !history.TechUnlocked(id)) return id;
+            if (technologies==null) return 0;
+            var next=technologies.FirstOrDefault(t=>t.ID!=topic && !ResearchDone(t));
+            return next==null ? 0 : next.ID;
+        }
+
         internal static int NextYellowStudy(int tech)
         {
             switch (tech)
@@ -4338,7 +4946,8 @@ namespace DspLayoutPlanner
 
         private bool PrepareYellowFreight(SurfaceOutlet[] known)
         {
-            if(TripHeld(1004)) return false;
+            if(TripHeld(1004) || yellowHub!=null && localFreight!=null && localFreight.Blocks!=null &&
+                localFreight.Blocks.YellowHub()==yellowHub) return false;
             if(active==null || GameMain.gameTick<nextTitaniumReview) return false;
             // Fractional credits can strand the last cube across readers
             // even after the advance load was delivered in full.
@@ -4358,6 +4967,10 @@ namespace DspLayoutPlanner
             else cubes+=ReceiverBatch();
             int gap=MatrixBuffers.TitaniumShortfall(player,cubes);
             int load=Math.Min(gap,CompanionOre.CourierLimit(1004));
+            // Only extend an existing flight. The ordinary parcel and the
+            // working room for the study have first claim on the bag.
+            if(!restock && load>0 && bench!=null && bench.Waiting)
+                load=Math.Min(CompanionOre.CourierLimit(1004),load+bench.TitaniumDue());
             // Unlocking ILS does not connect a finite ore box to a ship.
             // While a paid smelter is dry, use its existing colony until the
             // station can supply it. Never order a second mine for this trip.
@@ -4383,6 +4996,7 @@ namespace DspLayoutPlanner
                 expedition=restock ? new RemoteProject(1004,load,load,known ?? KnownSources(),UnityEngine.Vector3.zero,0,true) :
                     RemoteProcurement.Start(1004,load,known ?? KnownSources(),load);
                 if (expedition==null) return false;
+                if(load>gap) AutoBuilder.LogisticsBench.Note("yellow flight study="+gap+" kit="+(load-gap));
                 yellowFreight=expedition;
                 titaniumBefore=player.package.GetItemCount(1004);
                 BindShipment();
@@ -4655,6 +5269,57 @@ namespace DspLayoutPlanner
             return order;
         }
 
+        private void WakeStudyInlets(int item)
+        {
+            bool removed=false;
+            foreach (var key in nextLabInletSurvey.Keys.Where(k=>k.Item2==item).ToArray())
+                removed|=nextLabInletSurvey.Remove(key);
+            if (deferredStudyRoute!=null && deferredStudyRoute.Item1.Item2==item) { deferredStudyRoute=null; removed=true; }
+            if(removed) nextStudyRow=0;
+            if (item>=6001 && item<=6005) nextParallelLabSurvey=nextBackgroundSurvey=0;
+        }
+
+        private bool StudyLinkSpace()
+        {
+            return expansion.Job==null || expansion.Chain!=null;
+        }
+
+        private long studyRoutesAt;
+        private IEnumerator<AutoBuilder> studyRoutes;
+        private AutoBuilder.StudyReceipt studyReceipt;
+        private Tuple<Tuple<int,int>,int> deferredStudyRoute;
+        // A belt waits for ground that a started factory holds: hand refills rest until then.
+        private long builderUntil;
+        private bool BuilderFirst(long tick)
+        {
+            return tick<builderUntil && deferredStudyRoute!=null && expansion.Chain!=null &&
+                (deferredStudyRoute.Item1.Item2<6001 || deferredStudyRoute.Item1.Item2>6006);
+        }
+
+        private IEnumerator<AutoBuilder> SurveyStudyLink(Tuple<int,int> key,IEnumerable<AutoBuilder> routes)
+        {
+            foreach (var link in routes)
+            {
+                if (link==null) { yield return null; continue; }
+                nextLabInletSurvey[key]=GameMain.gameTick+36000;
+                bool held=expansion.Chain!=null && !expansion.Chain.LeavesRoomFor(link);
+                if (!StudyLinkSpace() || chain!=null && !chain.LeavesRoomFor(link) || held)
+                {
+                    UnityEngine.Debug.Log("DSP Layout Planner site search: study deferred tick="+GameMain.gameTick+" reason=reserved footprint");
+                    link.Dispose();
+                    if (held && (key.Item2<6001 || key.Item2>6006) && GameMain.gameTick>=builderUntil+25200)
+                    {
+                        builderUntil=GameMain.gameTick+10800;
+                        UnityEngine.Debug.Log("DSP Layout Planner site search: builder first tick="+GameMain.gameTick+" item="+key.Item2);
+                    }
+                    deferredStudyRoute=Tuple.Create(key,player.factory.entityCursor);
+                    yield break;
+                }
+                yield return link;
+            }
+            // A paused search may outlive its original retry time.
+            nextLabInletSurvey[key]=GameMain.gameTick+(key.Item2==6001 || key.Item2==6002 ? 216000 : 36000);
+        }
         private long nextStudyRow;
         private bool studySweep;
         // Each search takes a quarter of a second. A sweep asks one tower and cube per second, and no
@@ -4663,46 +5328,194 @@ namespace DspLayoutPlanner
         {
             return studySweep && GameMain.gameTick<nextStudyRow && AutoBuilder.CanStartSurfaceOrder(player);
         }
+        private readonly Dictionary<Tuple<int,int>,int> dryLooks=new Dictionary<Tuple<int,int>,int>();
+        private long nextDryLook;
+        // A belt that has run dry still counts as an inlet. Ask the floors: one that holds every other
+        // cube of the running study and lacks this one is not supplied, whatever leads to it.
+        private static bool FloorLacks(FactorySystem sys,int tower,int item,TechProto study)
+        {
+            foreach(var floor in LabStack.Members(sys,tower))
+            {
+                if(!floor.researchMode || floor.matrixServed==null || floor.matrixServed[item-6001]>=3600) continue;
+                bool rest=true;
+                foreach(int other in study.Items)
+                    if(other!=item && other>=6001 && other<=6006 && floor.matrixServed[other-6001]<3600) rest=false;
+                if(rest) return true;
+            }
+            return false;
+        }
+        // One look a minute, two dry ones more than wet ones. Then the next tower that stands for a cube
+        // of which a chest holds plenty.
+        private Tuple<int,int> ThirstyTower(long now)
+        {
+            if(active==null || !active.IsLabTech || active.Items==null) { dryLooks.Clear(); return null; }
+            var f=player.factory;
+            var sys=f.factorySystem;
+            if(now>=nextDryLook)
+            {
+                nextDryLook=now+3600;
+                for(int i=1;i<sys.labCursor;i++)
+                {
+                    var lab=sys.labPool[i];
+                    if(lab.id!=i || !lab.researchMode || FactoryStock.Generation(f,lab.entityId)<=0 ||
+                        LabStack.BaseEntity(f,lab.entityId)!=lab.entityId) continue;
+                    foreach(int item in active.Items)
+                    {
+                        if(item<6001 || item>6005) continue;
+                        var look=Tuple.Create(lab.entityId,item);
+                        int dry;
+                        dryLooks.TryGetValue(look,out dry);
+                        dry=FloorLacks(sys,i,item,active) ? Math.Min(4,dry+1) : dry-1;
+                        if(dry>0) dryLooks[look]=dry; else dryLooks.Remove(look);
+                    }
+                }
+            }
+            if(dryLooks.Count==0) return null;
+            MallStock.Box[] boxes=null;
+            foreach(var pair in dryLooks.Where(p=>p.Value>=2).OrderByDescending(p=>p.Value).ThenBy(p=>p.Key.Item1).ToArray())
+            {
+                var key=pair.Key;
+                long until;
+                if(nextLabInletSurvey.TryGetValue(key,out until) && now<until || !active.Items.Contains(key.Item2)) continue;
+                if(boxes==null) boxes=MallStock.In(f);
+                var full=boxes.Where(b=>b.Item==key.Item2 && b.Stocked(f,200)).ToArray();
+                if(full.Length==0) continue;
+                var tower=ResearchLab.Find(player,key.Item1);
+                if(tower==null || !tower.Working()) continue;
+                // With a shared chest the later colours reach the tower through that chest.
+                int inlet=key.Item2>=6003 && tower.SharedDepot() ? tower.StorageEntity : tower.Entity;
+                if(MatrixBuffers.FedBox(f,inlet,key.Item2,2,inlet==tower.Entity)) continue;
+                nextLabInletSurvey[key]=now+36000;
+                UnityEngine.Debug.Log("DSP Layout Planner site search: tower waits tick="+now+" lab="+key.Item1+" item="+key.Item2+
+                    " looks="+pair.Value+" fed="+MatrixBuffers.FedBox(f,inlet,key.Item2,1,inlet==tower.Entity)+
+                    " chests="+string.Join(",",full.Select(b=>b.Entity+"/"+b.Exports).ToArray()));
+                return key;
+            }
+            return null;
+        }
+        private IEnumerable<AutoBuilder> ThirstyRoutes(Tuple<int,int> key,SurfaceOutlet[] known)
+        {
+            return new SurfaceSupply(home,history) { FullOnly=true }.StudyRoutes(ResearchLab.Find(player,key.Item1),key.Item2,known,0);
+        }
+
         private AutoBuilder StudyRow(SurfaceOutlet[] known)
         {
             long now=GameMain.gameTick;
-            if (now<nextStudyRow) return null;
+            if (studyRoutes!=null || now<nextStudyRow || !StudyLinkSpace()) return null;
             studySweep=false;
-            if (!Scaling || !physicalLayerOnly || !AutomationActor.IsCompanion || history.TechUnlocked(1605) ||
-                !history.TechUnlocked(1111) || active==null || !active.IsLabTech ||
+            if (!Scaling || !physicalLayerOnly || !AutomationActor.IsCompanion ||
+                !history.TechUnlocked(1111) || history.TechUnlocked(1605) && (active==null || !active.IsLabTech) ||
                 !AutoBuilder.CanStartSurfaceOrder(player)) return null;
             nextStudyRow=now+3600;
             var f=player.factory;
             var sys=f.factorySystem;
-            if (!MallStock.In(f).Any(b=>b.Item==6002 && FactoryStock.Generation(f,b.Entity)>0)) return null;
-            var extra=ResearchLab.RaiseMatrix(player,known,18,8);
-            if (extra!=null) return extra;
+            // A successfully routed cube belt can be blocked by an unpaid
+            // plan. Requote once construction has changed the ground.
+            if (deferredStudyRoute!=null)
+            {
+                long until;
+                var key=deferredStudyRoute.Item1;
+                if (!nextLabInletSurvey.TryGetValue(key,out until) || now>=until) deferredStudyRoute=null;
+                else if (chain==null && expansion.Job==null ||
+                    f.entityCursor!=deferredStudyRoute.Item2 && now>=until-32400)
+                {
+                    nextLabInletSurvey.Remove(key);
+                    deferredStudyRoute=null;
+                }
+            }
+            bool opening=!history.TechUnlocked(1605);
+            var boxes=MallStock.In(f);
+            var colors=new[]{6003,6004,6005,6002,6001}.Where(id=>(id<6003 ? opening :
+                opening || active.Items.Contains(id) && PaidTier(id)<=0) &&
+                boxes.Any(b=>b.Item==id && (b.Exports==0 || b.Stocked(f,200)) && FactoryStock.Generation(f,b.Entity)>0)).ToArray();
+            var starved=opening ? MatrixBuffers.StarvedLabs(player) : new List<KeyValuePair<int,int>>();
+            if (chain==null && expansion.Chain==null && expansion.Job==null)
+            foreach (var need in starved)
+            {
+                var key=Tuple.Create(need.Key,need.Value);
+                long next;
+                if (nextLabInletSurvey.TryGetValue(key,out next) && now<next) continue;
+                var at=f.entityPool[need.Key].pos;
+                var tails=known.Where(o=>o.ItemId==need.Value && !o.Finite && o.SelfFed &&
+                        FactoryStock.Generation(f,o.EntityId)>0 && FactoryStock.PickupLoad(f,o.EntityId)==0 &&
+                        FactoryStock.Available(f,o) && o.HasCargo(f))
+                    .OrderBy(o=>(o.Position-at).sqrMagnitude).Take(6).ToArray();
+                if (tails.Length==0) continue;
+                nextLabInletSurvey[key]=now+36000;
+                studyRoutesAt=now;
+                UnityEngine.Debug.Log("DSP Layout Planner site search: red lab waits tick="+now+" base="+need.Key+" item="+need.Value+
+                    " tails="+string.Join(",",tails.Select(o=>o.EntityId+"@"+o.PerMinute.ToString("F0")).ToArray()));
+                studyRoutes=SurveyStudyLink(key,new SurfaceSupply(home,history,tails).FeedRoutes(null,need.Value,
+                    known.Concat(tails).Distinct().ToArray(),0,null,null,null,need.Key));
+                studySweep=true;
+                return null;
+            }
+            var thirsty=ThirstyTower(now);
+            if (thirsty!=null)
+            {
+                studyRoutesAt=now;
+                studyRoutes=SurveyStudyLink(thirsty,ThirstyRoutes(thirsty,known));
+                studySweep=true;
+                return null;
+            }
+            // A pause of a paid chain is for belts only.
+            bool between=chain==null && expansion.Chain==null;
+            if (between && opening && starved.Count==0 && !colors.Contains(6003) && boxes.Any(b=>b.Item==6002 && b.Exports>0 && FactoryStock.Generation(f,b.Entity)>0))
+            {
+                var extra=ResearchLab.RaiseMatrix(player,known,18,8);
+                if (extra!=null) return extra;
+            }
+            if (!opening && colors.Length==0 && StationSupply.HasOwnedHub(home)) return null;
             var readers=Enumerable.Range(1,sys.labCursor-1).Select(i=>sys.labPool[i])
                 .Where(l=>l.id>0 && l.researchMode && FactoryStock.Generation(f,l.entityId)>0 &&
                     LabStack.BaseEntity(f,l.entityId)==l.entityId)
                 .Select(l=>ResearchLab.Find(player,l.entityId)).Where(r=>r!=null && r.Working())
                 .OrderByDescending(r=>r.FeedRate(6001)>0).ToArray();
-            bool asked=false;
-            foreach (int item in new[]{6002,6001})
-            foreach (var r in readers)
+            foreach (int item in colors)
+            foreach (var r in readers.OrderByDescending(x=>item>=6003 && x.SharedDepot()))
             {
-                int arms=Enumerable.Range(1,sys.inserterCursor-1).Select(i=>sys.inserterPool[i])
-                    .Count(a=>a.id>0 && a.insertTarget==r.Entity && a.filter==item);
+                bool fed=MatrixBuffers.FedBox(f,r.Entity,item,1,true);
                 // A starter refinery pair feeds only 15 Red/min. If it is
                 // serving a tower, admit one more independent Red stream.
-                bool second=item==6002 && arms==1 && readers.Length==1 &&
+                bool second=item==6002 && fed && readers.Length==1 && !MatrixBuffers.FedBox(f,r.Entity,item,2,true) &&
                     LabStack.Members(sys,f.entityPool[r.Entity].labId).Count()>=3;
-                if (!second && (r.FeedRate(item)>0 || arms!=0)) continue;
-                var key=Tuple.Create(r.Entity,item);
+                if (fed && !second) continue;
+                bool depot=item>=6003 && r.SharedDepot();
+                if (depot && r.DepotInlet(item)) continue;
+                var key=Tuple.Create(depot ? r.StorageEntity : r.Entity,item);
                 long next;
                 if (nextLabInletSurvey.TryGetValue(key,out next) && now<next) continue;
-                if (asked) { studySweep=true; nextStudyRow=now+60; return null; }
-                nextLabInletSurvey[key]=now+21600;
-                var link=new SurfaceSupply(home,history).StudyTrunk(r,item,known);
-                if (link!=null) return link;
-                asked=true;
+                nextLabInletSurvey[key]=now+36000;
+                long demand=0;
+                if (technologies!=null)
+                    foreach (var tech in technologies.Where(t=>t.IsLabTech && t.Items.Contains(item) && !ResearchDone(t)).Take(4))
+                        demand+=MissingItems(tech,item);
+                if (item==6003 && opening) demand=Math.Max(demand,OpeningYellowDebt());
+                if (active!=null && active.Items.Contains(item)) demand=Math.Max(demand,MissingItems(active,item));
+                studyRoutesAt=GameMain.gameTick;
+                studyRoutes=SurveyStudyLink(key,new SurfaceSupply(home,history).StudyRoutes(r,item,known,demand));
+                studySweep=true;
+                return null;
             }
-            if (history.TechUnlocked(3701) && ResearchStock(6002)>=120)
+            if (opening || !StationSupply.HasOwnedHub(home))
+            foreach (var input in MatrixBuffers.DomesticInputs(player))
+            {
+                var key=Tuple.Create(input.Box.id,input.Item);
+                long next;
+                if (nextLabInletSurvey.TryGetValue(key,out next) && now<next) continue;
+                var tails=known.Concat(input.Upstream==null ? new SurfaceOutlet[0] : new[]{input.Upstream})
+                    .Where(o=>o.ItemId==input.Item && !o.Finite && (o.SelfFed || o==input.Upstream) &&
+                        FactoryStock.Generation(f,o.EntityId)>0 && FactoryStock.LoadBeside(f,o.EntityId,input.Box.id)==0 &&
+                        FactoryStock.Available(f,o)).Distinct().ToArray();
+                if (tails.Length==0 && !boxes.Any(b=>input.CanDraw(f,b))) continue;
+                nextLabInletSurvey[key]=now+36000;
+                studyRoutesAt=GameMain.gameTick;
+                studyRoutes=SurveyStudyLink(key,new SurfaceSupply(home,history,tails).StudyRoutes(null,input.Item,
+                    known.Concat(tails).Distinct().ToArray(),0,input));
+                studySweep=true;
+                return null;
+            }
+            if (between && opening && history.TechUnlocked(3701) && ResearchStock(6002)>=120)
                 return ResearchLab.RaiseMatrix(player,known,0,4);
             return null;
         }
@@ -4766,8 +5579,9 @@ namespace DspLayoutPlanner
                 int item = active.Items[i];
                 long next;
                 var key = Tuple.Create(target.Entity, item);
-                if (nextLabInletSurvey.TryGetValue(key, out next) && GameMain.gameTick < next || target.FeedRate(item) > 0 ||
-                    target.StorageEntity == 0 && target.HasInputArm(item) ||
+                if (nextLabInletSurvey.TryGetValue(key, out next) && GameMain.gameTick < next || target.LiveStudyInlet(item) ||
+                    item>=6003 && target.StorageEntity>0 &&
+                        nextLabInletSurvey.TryGetValue(Tuple.Create(target.StorageEntity,item),out next) && GameMain.gameTick<next ||
                     !known.Any(o => o.ItemId == item && o.SelfFed && o.PerMinute > 0) &&
                     !MallStock.In(player.factory).Any(box => box.Item == item &&
                         (box.SpareExport(FactoryStock.RefillRate(player.factory, box.Entity)) > 0 ||
@@ -4890,7 +5704,7 @@ namespace DspLayoutPlanner
             matrixRateLimits.Clear();
             labSurveyed = attemptedLabBuild = false;
             lastRunningResearchers = 0;
-            nextLabInletSurvey.Clear();
+            // Physical inlet refusals survive a change of topic.
             nextBackgroundSurvey = nextDeliveryCheck = nextPassingPickup = retryResearchRoute = 0;
             backgroundNote = null;
             fetchingResearchStock = false;
@@ -5093,7 +5907,7 @@ namespace DspLayoutPlanner
 
         // Preference only. Keep forecast deadlines and every dependency in StudyParents.
         private static readonly int[] criticalStudies={1805,2101,2102,3701,2902,4101,4102,
-            1413,1121,1122,1123,1403,1112,1113,1124,1414,1701,1702,1703,1114,1602,1603,1604,
+            1413,1121,1122,1123,1403,1112,1113,1124,1603,1604,1414,1701,1702,1703,1114,1602,
             1131,1311,1302,1605,2901,2201,2202,2203,1202};
         private static int EarlyPosition(int id)
         {
@@ -5127,6 +5941,10 @@ namespace DspLayoutPlanner
                 var choice=paid.OrderBy(t=>t.Items.Contains(6003) && MissingItems(t,6003)>ResearchStock(6003))
                     .ThenBy(t=>t.Items.Contains(6002) && MissingItems(t,6002)>ResearchStock(6002))
                     .ThenBy(t=>EarlyPosition(t.ID)).ThenBy(t=>Phase.Early.IndexOf(t.ID)).FirstOrDefault();
+                if (choice!=null && (choice.ID==1603 || choice.ID==1604) && paid.Any(t=>t.ID==1414 || t.ID==1114))
+                    UnityEngine.Debug.Log("DSP Layout Planner site search: station study tick="+GameMain.gameTick+
+                        " tech="+choice.ID+" paid="+string.Join(",",paid.Select(t=>t.ID.ToString()).ToArray())+
+                        " background="+fundedOnly);
                 if (choice!=null || fundedOnly) return choice;
                 // Only a foreground worker can procure a missing first bill.
                 return legal.OrderBy(t=>EarlyPosition(t.ID)).ThenBy(t=>Phase.Early.IndexOf(t.ID)).FirstOrDefault();
@@ -5584,7 +6402,7 @@ namespace DspLayoutPlanner
                 var factory = planet.factory;
                 if (factory == null) continue;
                 LaunchWindow window = null;
-                for (int i = 1; i < factory.entityCursor; i++)
+                foreach (int i in DysonForecast.LaunchEntities(factory,launcher))
                 {
                     var entity = factory.entityPool[i];
                     if (entity.id != i || entity.protoId != launcher) continue;
@@ -5863,6 +6681,8 @@ namespace DspLayoutPlanner
                 }
                 yieldingAfterStudyDelivery = false;
             }
+            if(!fetchingResearchStock && localFreight!=null && localFreight.Blocks!=null &&
+                localFreight.Blocks.RequestedStudy(history.currentTech) && localFreight.Blocks.HasReader) return false;
             if (active == null || ResearchDone(active) || history.currentTech != active.ID || research != null && research.Complete ||
                 expansion.Freight != null || GameMain.gameTick < retryResearchRoute)
             { fetchingResearchStock = false; return false; }
@@ -5900,6 +6720,10 @@ namespace DspLayoutPlanner
                 tick>=startedTurn && tick-startedTurn<18000)) return false;
             if (!fetchingResearchStock)
             {
+                // Finish the belt before starting another walk for the same cargo.
+                if (studyRoutes!=null || labBuilder!=null && (labBuilder.BuildingStudyBelt && !labBuilder.StockParked ||
+                    plannedLab!=null && active.IsLabTech && active.Items.Length==1)) return false;
+                if (Scaling && !studyStalled && lab!=null && active.IsLabTech && lab.Researching(active.ID)) return false;
                 // Let the builder confirm the first actual sorter receipt. A
                 // courier taking each cube immediately can otherwise make the
                 // newly commissioned output look permanently empty.
@@ -6124,16 +6948,60 @@ namespace DspLayoutPlanner
             return true;
         }
 
+        // The builder found its place and then could not pick up one part, because the bag was full.
+        // That says nothing about the place or the rate. The builder empties the bag itself after a
+        // minute. Until then the paid stages and the quote stay.
+        private long cargoSince=-1,cargoSeen,refusalNote;
+        private string refusalText;
+        private bool HoldForRoom(ProductionSiteUnavailable error)
+        {
+            if (!error.CargoFull || error.BenchFull || !AutomationActor.IsCompanion) return false;
+            long tick=GameMain.gameTick;
+            if (cargoSince<0 || tick<cargoSeen || tick-cargoSeen>3600) cargoSince=tick;
+            cargoSeen=tick;
+            return tick-cargoSince<36000;
+        }
+        private void NoteRefusal(ProductionSiteUnavailable error)
+        {
+            long tick=GameMain.gameTick;
+            string text=lineItem+"/"+error.Message;
+            if (text==refusalText && tick>=refusalNote && tick-refusalNote<3600) return;
+            refusalText=text; refusalNote=tick;
+            UnityEngine.Debug.Log("DSP Layout Planner site search: chain refused tick="+tick+" item="+lineItem+" rate="+lineRate+
+                " free="+StudyCargo.FreeSlots(player.package)+" full="+error.CargoFull+" study="+(active==null ? 0 : active.ID)+
+                " reason="+error.Message.Replace('\n',' '));
+        }
+
         // Native cycle totals survive a change of topic. Keep these separate
         // from the short, per-level windows used for repairs and deliveries.
         private sealed class OpeningPace
         {
             internal long Identity, Total, Since, Made;
             internal int Attempts, Healthy;
+            internal int Empty, Samples, Producing;
+            internal long Window;
+            private readonly long[] minutes=new long[20];
+
+            internal bool FasterThan(OpeningPace slow)
+            {
+                return Samples==20 && 3*Window>5*slow.Window;
+            }
+
+            internal void Measure(long tick,long made,bool stable,bool running)
+            {
+                if (!stable || made<0) { Samples=Producing=0; Window=0; return; }
+                int slot=(int)(tick/3600%20);
+                if (Samples==20) Window-=minutes[slot];
+                else Samples++;
+                minutes[slot]=made;
+                Window+=made;
+                Producing=running && made>0 ? Producing+1 : 0;
+            }
         }
         private readonly OpeningPace[] openingPace={new OpeningPace(),new OpeningPace(),new OpeningPace()};
         private long openingSample, openingReview;
         private int openingShort;
+        private int openingOther;
 
         private static long OpeningLabs(PlanetFactory f,int item,out long total,out bool running)
         {
@@ -6164,8 +7032,9 @@ namespace DspLayoutPlanner
         private void SampleOpening(long tick)
         {
             if (tick==openingSample) return;
-            openingShort=0;
-            if (tick>P.Scheduled(1620000) || history.TechUnlocked(1605) || !history.RecipeUnlocked(18) ||
+            int prior=openingShort, other=openingOther;
+            openingShort=openingOther=0;
+            if (tick<0 || tick>P.Deadline(1605)-90*3600 || history.TechUnlocked(1605) || !history.RecipeUnlocked(18) || home==null ||
                 home.factory==null || home.factory.factorySystem==null || home.factory.powerSystem==null) return;
             var f=home.factory;
             var sys=f.factorySystem;
@@ -6179,6 +7048,7 @@ namespace DspLayoutPlanner
                 var pace=openingPace[k];
                 long made=total-pace.Total;
                 bool stable=tick-openingSample==3600 && pace.Identity==identity && pace.Total>0;
+                pace.Measure(tick,made,stable,running);
                 pace.Healthy=stable && made>=30 ? pace.Healthy+1 : 0;
                 if (!running || !stable || made<=0 || made>18)
                 { pace.Since=tick; pace.Made=0; }
@@ -6189,37 +7059,88 @@ namespace DspLayoutPlanner
                 openingShort=6001+k;
             }
             openingSample=tick;
-            if (shortCount!=1 || openingPace[1].Total<=0) openingShort=0;
+            bool legacy=tick<=P.Scheduled(1620000);
+            if (shortCount!=1 || openingPace[1].Total<=0 || !legacy) openingShort=0;
+            if (shortCount<2 || !legacy) CompareOpening();
+            if (openingOther!=0 && (prior!=openingShort || other!=openingOther))
+                UnityEngine.Debug.Log("DSP Layout Planner site search: opening pace item="+openingShort+
+                    " rate="+openingPace[openingShort-6001].Window/20d+" other="+openingOther+
+                    " rate="+openingPace[openingOther-6001].Window/20d+" since="+(tick-72000)+" tick="+tick);
+        }
+
+        private void CompareOpening()
+        {
+            if (chain!=null && (lineItem==6002 || lineItem==6003) || heldTier!=null ||
+                expansion.WorkItem==6002 || expansion.WorkItem==6003 ||
+                !openingPace.Any(p=>p.Producing>=20 && p.Window<=600)) return;
+            int needed=0;
+            foreach (int id in phaseA.Early)
+            {
+                var tech=LDB.techs.Select(id);
+                if (tech==null || !tech.IsLabTech || tech.Items==null || ResearchDone(tech)) continue;
+                foreach (int item in tech.Items)
+                    if (item>=6001 && item<=6003) needed|=1<<(item-6001);
+            }
+            // The two slowest built colours suffice. A new or changed line
+            // needs a full window before it can establish a relative deficit.
+            int first=-1,second=-1;
+            for (int k=0;k<openingPace.Length;k++)
+            {
+                var pace=openingPace[k];
+                if ((needed&(1<<k))==0 || pace.Total<=0 && pace.Identity==0) continue;
+                if (pace.Samples<20) return;
+                if (first<0 || pace.Window<openingPace[first].Window)
+                { second=first; first=k; }
+                else if (second<0 || pace.Window<openingPace[second].Window) second=k;
+            }
+            if (second<0 || openingShort==6001+first || openingPace[first].Producing<20) return;
+            // A single 30/min red line can still trail blue by a whole lab.
+            // Check the outstanding bill and usable stock in StartOpeningRow.
+            bool redGap=first==1 && second==0 && openingPace[first].Window<=600 &&
+                openingPace[second].Window-openingPace[first].Window>=200;
+            if (!redGap && (openingPace[first].Window>=600 || !openingPace[second].FasterThan(openingPace[first]))) return;
+            openingShort=6001+first;
+            openingOther=6001+second;
         }
 
         private bool StartOpeningRow(long tick,SurfaceOutlet[] sources)
         {
             int item=openingShort;
             var pace=openingPace[item-6001];
-            if (pace.Attempts>=2 || tick<openingReview || tick<openingSample || tick-openingSample>=3600 ||
-                tick>P.Scheduled(1620000) || !Scaling || Phase==null || history.TechUnlocked(1605) ||
+            bool relative=openingOther!=0;
+            if (pace.Attempts>=2 || pace.Empty>=2 || tick<openingReview || tick<openingSample || tick-openingSample>=3600 ||
+                tick>(relative ? P.Deadline(1605)-90*3600 : P.Scheduled(1620000)) || !Scaling || home==null ||
+                Phase==null || history.TechUnlocked(1605) || relative && heldTier!=null ||
                 active==null || !active.IsLabTech || active.ID!=history.currentTech || active.Items==null ||
                 research==null || research.Complete || research.FiniteStudy ||
                 currentBatch!=null || chain!=null || expansion.Job!=null || labBuilder!=null || expedition!=null ||
                 fetchingResearchStock || research.CarryingLabCargo || !research.CanPauseForDelivery ||
                 research.PreparingResearchFactory || research.HasCommittedConstruction || !AutoBuilder.CanStartSurfaceOrder(player)) return false;
+            // A paid row does not give way, and the first yellow line waits behind it.
+            if (relative && openingPace[2].Total<=0 && openingPace[2].Identity==0 && !tierReview.ContainsKey(6003) &&
+                (history.RecipeUnlocked(27) || active.UnlockRecipes!=null && Array.IndexOf(active.UnlockRecipes,27)>=0)) return false;
+            var f=player.factory;
+            if (f==null || f!=home.factory || f.factoryStorage==null || f.factoryStorage.storagePool==null ||
+                f.powerSystem==null || f.factorySystem==null || f.factorySystem.labPool==null) return false;
             openingReview=tick+3600;
             UnityEngine.Debug.Log("DSP Layout Planner site search: opening review item="+item+" tick="+tick+" active="+active.ID+
                 " pace="+string.Join("|",openingPace.Select(q=>q.Total+":"+q.Made+":"+q.Healthy))+
                 " stock="+StoredMatrixPoints(6001)/3600+"/"+StoredMatrixPoints(6002)/3600+"/"+StoredMatrixPoints(6003)/3600);
-            var f=player.factory;
-            if (f==null || f.factoryStorage==null || f.factoryStorage.storagePool==null || f.factorySystem==null ||
-                f.factorySystem.labPool==null || StationSupply.HasOwnedHub(home) || !PlayerStock.Measured(f) ||
+            if (StationSupply.HasOwnedHub(home) || !PlayerStock.Measured(f) ||
                 !expansion.CanRelease(item) || !history.ItemUnlocked(2101)) return false;
             long total;
             bool running;
             if (OpeningLabs(f,item,out total,out running)!=pace.Identity || !running || total<pace.Total) return false;
-            double rate=pace.Made*3600d/(openingSample-pace.Since);
+            long since=relative ? openingSample-72000 : pace.Since;
+            double rate=relative ? pace.Window/20d : pace.Made*3600d/(openingSample-since);
+            if (relative && (OpeningLabs(f,openingOther,out total,out running)!=openingPace[openingOther-6001].Identity ||
+                total<openingPace[openingOther-6001].Total)) return false;
             long stock=StoredMatrixPoints(item)/3600;
             // Stock protected for an existing research belt is not collectable.
             // Also accept five consecutive minutes at twice a starter pair's rate.
             if (stock>=40*rate || active.Items.Any(id=>id!=item && StoredMatrixPoints(id)<600L*3600 &&
-                (id<6001 || id>6003 || openingPace[id-6001].Healthy<5))) return false;
+                (id<6001 || id>6003 || openingPace[id-6001].Healthy<5 &&
+                    !(relative && openingPace[id-6001].FasterThan(pace))))) return false;
             int index=Array.IndexOf(active.Items,item);
             if (index>=0 && (active.ItemPoints==null || index>=active.ItemPoints.Length ||
                 active.ItemPoints[index]*history.techSpeed*Researchers(active)<=rate)) return false;
@@ -6234,18 +7155,41 @@ namespace DspLayoutPlanner
                 if (slot>=0 && slot<tech.ItemPoints.Length)
                     due+=DysonForecast.HashesRemaining(tech,history.TechState(id))*(double)tech.ItemPoints[slot]/3600;
             }
-            if (due-stock<120*rate) return false;
+            if (due-stock<(relative ? 90 : 120)*rate) return false;
             double addition=Math.Min(pace.Attempts==0 ? 30 : 15,45-rate);
             double limit;
             if (matrixRateLimits.TryGetValue(item,out limit)) addition=Math.Min(addition,limit);
             if (addition<1 || PlayerStock.Stands(f,item,addition)) return false;
-            ++pace.Attempts;
+            // Reserve an empty survey until the first native receipt. Two
+            // fruitless surveys also end this colour's work across reloads.
+            ++pace.Empty;
             openingReview=tick+72000;
             bool started=expansion.OpeningRow(item,addition,sources);
             UnityEngine.Debug.Log("DSP Layout Planner site search: opening short item="+item+" rate="+rate+
-                " wanted="+(rate+addition)+" since="+pace.Since+" tick="+tick+" net="+(due-stock)+
-                " attempt="+pace.Attempts+" next="+(started ? "chain+"+expansion.Chain.PlannedRate : "fallback"));
+                " wanted="+(rate+addition)+" since="+since+" tick="+tick+" net="+(due-stock)+
+                " attempt="+(pace.Attempts+1)+" next="+(started ? "chain+"+expansion.Chain.PlannedRate : "fallback")+
+                " paid="+pace.Attempts+" empty="+pace.Empty);
             return started;
+        }
+
+        private void TickExpansionJob()
+        {
+            var row=phaseA==null ? null : phaseA.OpeningQuote;
+            if (row==null || row!=expansion.Job) { expansion.Job.Tick(); return; }
+            int item=expansion.WorkItem;
+            try { row.TickOpening(); }
+            finally
+            {
+                if (row.OpeningPlaced())
+                {
+                    phaseA.OpeningQuote=null;
+                    var pace=openingPace[item-6001];
+                    --pace.Empty;
+                    ++pace.Attempts;
+                    UnityEngine.Debug.Log("DSP Layout Planner site search: opening paid item="+item+
+                        " attempt="+pace.Attempts+" tick="+GameMain.gameTick);
+                }
+            }
         }
 
         private void SurveyDuringStudy()
@@ -6323,7 +7267,11 @@ namespace DspLayoutPlanner
             else if ((spareTime || nextMatrix!=0 || requiredKit) &&
                 expansion.NextDuringResearch(active.ID, sources, nextMatrix, nextRate))
                 Status += "\n" + expansion.Status;
-            else backgroundNote = expansion.Status;
+            else
+            {
+                backgroundNote=expansion.Status;
+                OfferSpareTurn(nextBackgroundSurvey);
+            }
         }
 
         private string ConstructionStatus
@@ -6382,6 +7330,9 @@ namespace DspLayoutPlanner
             // tiers need their own destination.
             if (!early && !history.TechUnlocked(1312) && active.Items.All(id=>id<6004) &&
                 lab!=null && lab.ServesDirectly(reader,active)) return;
+            if(active.ID==1605 && reader.Buffered && studyStalled)
+                UnityEngine.Debug.Log("DSP Layout Planner site search: study tick="+tick+" matched reader="+reader.Entity+
+                    " chest="+reader.StorageEntity+" blueRate="+reader.FeedRate(6001));
             lab=reader;
             if (research!=null) research.UseResearchLab(reader);
         }
@@ -6451,7 +7402,13 @@ namespace DspLayoutPlanner
             {
                 int index = Array.IndexOf(items, box.Item);
                 int units = (int)ResearchSupply.ItemsNeeded(goal, costs[index], StudyCargo.HeldPoints(player, box.Item));
-                if (units > 0 && MallStock.Take(player,box,StudyCargo.Pickup(player,active,box,units)) > 0) took = true;
+                if (units<=0) continue;
+                int taken=MallStock.Take(player,box,StudyCargo.Pickup(player,active,box,units));
+                if (taken<=0) continue;
+                took=true;
+                if (box.Item>=6001 && box.Item<=6005)
+                    UnityEngine.Debug.Log("DSP Layout Planner site search: cube pickup tick="+GameMain.gameTick+
+                        " topic="+active.ID+" via=passing box="+box.Entity+" item="+box.Item+" count="+taken);
             }
             if (took && AutoBuilder.MechaCanStudy(player, active, 1)) EnableStudyFromCargo();
             return took;
@@ -6469,7 +7426,21 @@ namespace DspLayoutPlanner
             // A paid matrix supply can keep researching while Icarus is still walking or building.
             if (launchOrder!=null && queueEdited) return;
             if (history.techQueueLength!=0 || GameMain.gameTick<nextBackgroundSurvey) return;
-            if (active==null)
+            // An own supply line holds the builder that picks the next topic
+            // in the foreground. The laboratories must not wait for it.
+            bool aside=active==null && Phase!=null && Scaling && history.TechUnlocked(1111) && !history.TechUnlocked(1605) &&
+                Support!=null && Support.Expanding && !queueEdited && history.currentTech==0 && research==null && chain==null &&
+                labBuilder==null && expansion.Job==null && expansion.Freight==null && expedition==null &&
+                player.factory==home.factory;
+            if (aside)
+            {
+                if (lastSelected!=null && (ResearchDone(lastSelected) || history.TechState(lastSelected.ID).curLevel!=selectedLevel))
+                {
+                    RefreshForecast();
+                    lastSelected=null;
+                }
+            }
+            else if (active==null)
             {
                 // The previous study can finish just before a district repair is started.
                 if (!Scaling || !history.TechUnlocked(1605) || queueEdited || history.currentTech!=0 ||
@@ -6485,7 +7456,7 @@ namespace DspLayoutPlanner
             else if (!ResearchDone(active) && history.TechState(active.ID).curLevel==selectedLevel) return;
 
             nextBackgroundSurvey = GameMain.gameTick + 300;
-            bool canDeliver = (expansion.Job != null || labBuilder != null || chain != null) && expansion.Freight == null && player.factory == home.factory;
+            bool canDeliver = (expansion.Job != null || labBuilder != null || chain != null || aside) && expansion.Freight == null && player.factory == home.factory;
             var eligible = technologies.Where(tech => !ResearchDone(tech) && history.CanEnqueueTech(tech.ID)).ToArray();
             bool critical=Scaling && history.TechUnlocked(1111) && !history.TechUnlocked(1605);
             var funded = critical ? eligible : eligible.Where(tech => FundedInBackground(tech, canDeliver)).ToArray();
@@ -6556,6 +7527,12 @@ namespace DspLayoutPlanner
                 if (drone!=null) firstPurple=drone;
             }
             var next = firstPurple ?? SelectStudy(funded, true, canDeliver);
+            // A kept cube line holds the builder that used to pick the next
+            // study in the foreground. Belt-fed labs can start it unpaid.
+            if (next==null && critical && canDeliver && (aside || chain!=null && chain.Carried) && !queueEdited && Phase!=null &&
+                history.currentTech==0)
+                next=eligible.Where(t=>t.IsLabTech && Phase.Early.Contains(t.ID) && EarlyEligible(t))
+                    .OrderBy(t=>EarlyPosition(t.ID)).ThenBy(t=>Phase.Early.IndexOf(t.ID)).FirstOrDefault();
             if (next == null) return;
             QueueAutomaticStudy(next.ID);
             if (!canDeliver || history.currentTech != next.ID) return;
@@ -7308,6 +8285,7 @@ namespace DspLayoutPlanner
 
         public void Dispose()
         {
+            StopTidying();
             if (bench!=null) bench.Dispose();
             if(localFreight!=null && localFreight.Blocks!=null) localFreight.Blocks.Close();
             if (localFreight!=null && localFreight.Busy) localFreight.Finish();
@@ -7319,6 +8297,8 @@ namespace DspLayoutPlanner
             }
             CancelFeedRun();
             if (bufferTrip!=null) bufferTrip.Dispose();
+            if (yellowSearch!=null) yellowSearch.Dispose();
+            if (studyRoutes!=null) studyRoutes.Dispose();
             if (matrixRun != null) matrixRun.Dispose();
             if (exitWalk != null) exitWalk.Dispose();
             if (receiverBuilder != null) receiverBuilder.Dispose();

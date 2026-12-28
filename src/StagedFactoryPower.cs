@@ -75,6 +75,64 @@ namespace DspLayoutPlanner
     internal sealed partial class SurfacePower
     {
         private readonly HashSet<int> surveyedRows=new HashSet<int>();
+        // This row uses the actual node and oriented collider tests in LandingGround.
+        // Its feeders share a belt, so they aren't competing single-socket FuelLines.
+        internal bool OilGrid(List<BuildPreview> parts,int grid)
+        {
+            var plants=parts.Where(p=>p.item.ID==2204).Select(p=>PowerNode(p.item,p.lpos)).ToArray();
+            var near=existing.Where(n=>plants.Any(p=>n.Position.DistanceSquared(p.Position)<2500)).ToArray();
+            if (near.Any(n=>n.Network!=grid && plants.Any(p=>WouldConnect(n,p)))) return false;
+            var pole=LDB.items.Select(2201);
+            for (int pass=0;pass<=16;pass++)
+            {
+                var joined=near.Where(n=>n.Network==grid).ToList();
+                BuildPreview tower=null;
+                if (pass>0)
+                {
+                    if (!GameMain.history.ItemUnlocked(2201)) break;
+                    var center=parts.First(p=>p.item.ID==2204).lpos;
+                    var pos=planet.aux.Snap(center+Maths.SphericalRotation(center,45*((pass-1)%8)).Forward()*
+                        (pass<=8 ? 9f : 14f),true);
+                    var node=PowerNode(pole,pos);
+                    if (!joined.Any(n=>WouldConnect(n,node)) || near.Any(n=>n.Network!=grid && WouldConnect(n,node)) ||
+                        !plants.Any(n=>WouldConnect(n,node))) continue;
+                    var turn=Maths.SphericalRotation(pos,0);
+                    if (!SurfaceGround.FacilityFits(planet,pole.prefabDesc,pos,turn)) continue;
+                    tower=new BuildPreview { item=pole,desc=pole.prefabDesc,lpos=pos,lpos2=pos,lrot=turn,lrot2=turn,parameters=new int[0] };
+                    if (!LandingGround.Fits(factory,parts.Concat(new[]{tower}).ToArray())) continue;
+                    joined.Add(node);
+                }
+                for (int i=0;i<plants.Length;i++)
+                    foreach (var p in plants)
+                        if (!joined.Contains(p) && joined.Any(n=>WouldConnect(n,p))) joined.Add(p);
+                if (!plants.All(joined.Contains) || parts.Where(a=>a.desc.isInserter).Any(a=>
+                    !joined.Any(n=>n.Position.DistanceSquared(Position(LabStack.PowerPosition(factory,a)))<=n.Cover*n.Cover))) continue;
+                if (tower!=null) parts.Add(tower);
+                return true;
+            }
+            return false;
+        }
+
+        internal IEnumerable<int> OilFirst(FactoryPowerSite site,SurfaceOutlet[] stock,bool enabled)
+        {
+            if (!Scoped || !enabled || stock==null || !AutomationActor.IsCompanion) yield break;
+            var grids=site.Margins==null ? new int[0] :
+                site.Margins.Where(m=>m.Draw>0 && m.LiveGap>0 && m.Grids!=null).SelectMany(m=>m.Grids).Distinct().ToArray();
+            if (grids.Length==0 && site.Grid>0) grids=new[]{site.Grid};
+            if (grids.Length==0) yield break;
+            foreach (var bank in FactoryStock.OilOrders(factory,grids))
+            {
+                var supply=SurfaceSupply.ForLink(planet,bank.End,false);
+                foreach (var offer in supply.OilLane(this,Phase,bank,stock,site.Production))
+                {
+                    if (offer==null) { yield return 0; continue; }
+                    if (!Phase.Claim()) yield break;
+                    site.Grid=bank.Grid; site.Requote=true;
+                    throw new DistrictRowRequired(site,offer);
+                }
+            }
+        }
+
         internal void RequireDistrict(FactoryPowerSite site)
         {
             if (!Scoped || site.Margins==null || site.DistrictStock==null) return;
@@ -110,6 +168,55 @@ namespace DspLayoutPlanner
 
         internal BuildPreview[] PlanGridLoad(FactoryPowerSite site,double minimumPower)
         {
+            BuildPreview[] plan=null;
+            return SurfaceSupply.TrySites(()=> (plan=GridSites(site,minimumPower))!=null &&
+                SurfaceSupply.KeepsMiners(factory,plan)) ? plan : null;
+        }
+
+        // A standing component has no proposed sockets. Start at one of its own
+        // poles and let FundGrid test the actual margin after each added turbine.
+        internal PowerOffer QuoteLoadBank(Player worker,SurfaceOutlet[] stock)
+        {
+            int grid=TargetGrid;
+            if(!Scoped || !demand.ContainsKey(grid)) return null;
+            var net=factory.powerSystem.netPool[grid];
+            SharedGrid s;
+            if(!sharedPower.TryGetValue(net,out s) || s.Opening==null || !s.Opening.Pending) return null;
+            s.Opening.Pending=false;
+            s.Opening.Rest=GameMain.gameTick+18000;
+            // A live brownout may be ahead of the trailing two-minute mean.
+            firm[grid]=Math.Min(firm[grid],net.energyCapacity);
+            demand[grid]=Math.Max(demand[grid],net.energyRequired);
+            if(firm[grid]>=PhaseADecisions.GridQuote.Required(demand[grid]+Phase.ReservedDraw(grid))) return null;
+            float reach=worker.mecha.buildArea-2;
+            if(reach<10 || planet.aux==null) return null;
+            var roots=existing.Where(n=>n.Network==grid).Select(PointOf)
+                .OrderBy(p=>(worker.position-p).sqrMagnitude).ToArray();
+            foreach(int index in new[]{0,roots.Length-1,roots.Length/2}.Distinct())
+            {
+                if(roots.Length==0) break;
+                var anchor=roots[index];
+                var site=new FactoryPowerSite { Production=new BuildPreview[0], Grid=grid,
+                    Center=anchor, Stand=anchor, Reach=reach };
+                var bank=PlanGridExpansion(site);
+                if(bank==null || bank.Length==0 || !JoinsOnly(factory,bank,grid) ||
+                    !WindRetirement.Fits(factory,bank) || !LandingGround.Fits(factory,bank) || !Phase.CanBuild(bank)) continue;
+                NaturalOrder(worker,stock,bank[0].item.ID,bank,"공장 전력망 증설 · "+grid);
+                if(Offer!=null) return Offer;
+            }
+            var row=QuoteTargetRow(worker,stock);
+            var wind=equipment.FirstOrDefault(IsWind);
+            if(row!=null || wind==null) return row;
+            // Same bounded wave as import debt when no local site can cover the entire deficit.
+            SurfaceSupply.TrySites(()=>{
+                WindBank(worker,stock,grid,wind,demand[grid]+Phase.ReservedDraw(grid),0,worker.position,0);
+                return Offer!=null;
+            });
+            return Offer;
+        }
+
+        private BuildPreview[] GridSites(FactoryPowerSite site,double minimumPower)
+        {
             var wind=equipment.FirstOrDefault(IsWind);
             if(wind==null || WindCapacity(wind.prefabDesc.genEnergyPerTick)<=0) return null;
             // First cover the building sockets and reserve the existing network's full load.
@@ -137,11 +244,13 @@ namespace DspLayoutPlanner
                 current.Any(n=>l.Position.DistanceSquared(n.Position)<=n.Cover*n.Cover))).ToArray();
             var coverageNodes=coverage.Select(p=>PowerNode(p.item,p.lpos)).ToArray();
             bool covered=MeetsMargin(site,coverage);
-            if (covered && PowerSimulation.CanServe(current,spare,allLoads,coverageNodes) &&
+            bool standing=site.Grid>0 && site.Production.Length==0;
+            if (!standing && covered && PowerSimulation.CanServe(current,spare,allLoads,coverageNodes) &&
                 WindRetirement.Fits(factory,coverage)) return coverage;
             RequireDistrict(site);
             var relevant=new HashSet<int>(current.Where(n=>loads.Any(l=>n.Position.DistanceSquared(l.Position)<=n.Cover*n.Cover) ||
                 coverageNodes.Any(p=>WouldConnect(p,n))).Select(n=>n.Network));
+            if(standing) relevant.Add(site.Grid);
             var live=current.Where(n=>relevant.Contains(n.Network)).ToArray();
             var rotation=Maths.SphericalRotation(site.Center,0);
             Vector3 east=rotation.Right(),north=rotation.Forward();
@@ -157,6 +266,7 @@ namespace DspLayoutPlanner
                     var point=planet.aux.Snap(site.Center+radius*(Mathf.Cos(angle)*east+Mathf.Sin(angle)*north),true);
                     if((point-site.Stand).sqrMagnitude>site.Reach*site.Reach || !seen.Add(point)) continue;
                     var n=PowerNode(wind,point);
+                    if(standing && current.Any(e=>e.Network!=site.Grid && WouldConnect(e,n))) continue;
                     if(current.Any(e=>PowerSimulation.Conflicts(n,e)) || ConflictsWithPendingWind(n) || !CanPlace(wind,point,site.Production)) continue;
                     var r=Maths.SphericalRotation(point,0);
                     candidates.Add(new BuildPreview {item=wind,desc=wind.prefabDesc,lpos=point,lpos2=point,lrot=r,lrot2=r,parameters=new int[0]});
@@ -183,6 +293,44 @@ namespace DspLayoutPlanner
             return FundGrid(site,wind,current,spare,allLoads,live,coverage,coverageNodes,candidates.ToArray());
         }
 
+        // The standing grids that would still lack their reserve. Null if a district without
+        // any standing grid is short: there every joined turbine helps.
+        private bool ShortGrids(FactoryPowerSite site,BuildPreview[] additions,out HashSet<int> grids)
+        {
+            grids=null;
+            var kept=site.Margins;
+            try
+            {
+                site.Margins=new List<PowerSimulation.Margin>();
+                if (MeetsMargin(site,additions)) return false;
+                var found=new HashSet<int>();
+                foreach (var m in site.Margins)
+                {
+                    if (m.Shortage<=0) continue;
+                    if (m.Grids==null || m.Grids.Length==0) return true;
+                    found.UnionWith(m.Grids);
+                }
+                if (found.Count>0) grids=found;
+                return true;
+            }
+            finally { site.Margins=kept; }
+        }
+
+        private bool JoinsShort(PowerSimulation.Node[] current,List<PowerSimulation.Node> added,HashSet<int> grids,PowerSimulation.Node node)
+        {
+            var seen=new HashSet<PowerSimulation.Node>();
+            var next=new Queue<PowerSimulation.Node>();
+            next.Enqueue(node);
+            while (next.Count>0)
+            {
+                var n=next.Dequeue();
+                if (current.Any(e=>grids.Contains(e.Network) && WouldConnect(e,n))) return true;
+                foreach (var other in added)
+                    if (!seen.Contains(other) && WouldConnect(n,other)) { seen.Add(other); next.Enqueue(other); }
+            }
+            return false;
+        }
+
         private BuildPreview[] FundGrid(FactoryPowerSite site,ItemProto wind, PowerSimulation.Node[] current,
             Dictionary<int,long> spare, PowerSimulation.Load[] allLoads, PowerSimulation.Node[] live,
             BuildPreview[] coverage, PowerSimulation.Node[] coverageNodes, BuildPreview[] candidates)
@@ -196,6 +344,9 @@ namespace DspLayoutPlanner
                 .DefaultIfEmpty(int.MaxValue).Min();
             var additions=coverage.ToList();
             var nodes=coverageNodes.ToList();
+            HashSet<int> needy=null;
+            if (PowerSimulation.CanServe(current,spare,allLoads,nodes.ToArray()) && !ShortGrids(site,additions.ToArray(),out needy))
+                needy=null;
             for(;;)
             {
                 bool added=false;
@@ -206,6 +357,7 @@ namespace DspLayoutPlanner
                     var node=PowerNode(wind,part.lpos);
                     if(nodes.Any(n=>PowerSimulation.Conflicts(n,node))) { candidates[i]=null; continue; }
                     if(!live.Any(n=>WouldConnect(n,node)) && !nodes.Any(n=>WouldConnect(n,node))) continue;
+                    if(needy!=null && !JoinsShort(current,nodes,needy,node)) continue;
                     // A district with no sustainable burner still has to pass
                     // the full component quote. The construction wave limit
                     // is not a cap on total connected generation. Reprice
@@ -213,8 +365,9 @@ namespace DspLayoutPlanner
                     if (dense && site.Margins==null && additions.Count>=PlanetPowerSites.MaxAdditions ||
                         bridge<int.MaxValue && additions.Count(p=>p.item.ID==2203)>=bridge) return null;
                     candidates[i]=null; added=true; additions.Add(part); nodes.Add(node);
+                    needy=null;
                     if (PowerSimulation.CanServe(current,spare,allLoads,nodes.ToArray()) &&
-                        MeetsMargin(site,additions.ToArray())) return additions.ToArray();
+                        !ShortGrids(site,additions.ToArray(),out needy)) return additions.ToArray();
                 }
                 if(!added) return null;
             }

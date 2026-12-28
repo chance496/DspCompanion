@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Security.Cryptography;
+using System.Text;
 using HarmonyLib;
 using UnityEngine;
 
@@ -39,11 +42,20 @@ namespace DspLayoutPlanner
 
         internal static bool GroundHooksInstalled { get; private set; }
 
+        internal static void ReleaseHooks()
+        {
+            capture=null;
+            loaded=null;
+            GroundHooksInstalled=false;
+        }
+
         internal static string Notice;
         private static int warnings;
         [ThreadStatic] private static string reading;
         private static readonly System.Collections.Generic.HashSet<string> protectedFiles =
             new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly HashSet<string> readFiles=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly HashSet<string> namedFiles=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         private sealed class Snapshot
         {
@@ -59,7 +71,7 @@ namespace DspLayoutPlanner
             {
                 __state = null;
                 GameData game = GameMain.data;
-                if (game == null || capture == null) return;
+                if (game == null || capture == null || DSPGame.IsMenuDemo) return;
                 try { __state = new Snapshot { Game = game, Warnings = warnings, Payload = capture(game) }; }
                 catch (Exception ex) { Warn("capture", ex); }
             }
@@ -81,7 +93,8 @@ namespace DspLayoutPlanner
         {
             private static void Postfix(string saveName, bool __result)
             {
-                if (!__result || GameMain.data == null) return;
+                // The menu resource also passes through LoadCurrentGame as _autosave_tmp.
+                if (!__result || GameMain.data == null || DSPGame.IsMenuDemo) return;
                 GameData game = GameMain.data;
                 byte[] payload = null;
                 reading=null; Notice=null;
@@ -97,7 +110,7 @@ namespace DspLayoutPlanner
         {
             private static void Postfix(GameData __instance, bool __result)
             {
-                if (!__result || !ReferenceEquals(__instance, GameMain.data)) return;
+                if (!__result || DSPGame.IsMenuDemo || !ReferenceEquals(__instance, GameMain.data)) return;
                 Notice=null;
                 Deliver(__instance, null);
             }
@@ -231,6 +244,103 @@ namespace DspLayoutPlanner
             return Path.Combine(folder, BitConverter.ToString(digest).Replace("-", "") + ".work");
         }
 
+        private static bool Rotating(string name)
+        {
+            return name.StartsWith("_autosave_",StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("_lastexit_",StringComparison.OrdinalIgnoreCase);
+        }
+        // One current row per name. A blank name means that its replacement was written.
+        // Check the entire list (including its end) before trusting any deletion.
+        private static void Rotation(string folder,string savePath,string record,bool writing,bool existed)
+        {
+            try
+            {
+                string name=Path.GetFileNameWithoutExtension(savePath);
+                bool rotating=Rotating(name);
+                if(!writing && rotating) return;
+                if(!rotating) namedFiles.Add(record);
+                string path=Path.Combine(folder,"rotation.txt");
+                if(!rotating && !File.Exists(path)) return;
+                using(var list=new FileStream(path,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None))
+                using(var sha=SHA256.Create())
+                {
+                    var rows=new List<string[]>();
+                    var live=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    if(list.Length>1024*1024) return;
+                    if(list.Length>0)
+                    {
+                        var data=new byte[(int)list.Length];
+                        if(list.Read(data,0,data.Length)!=data.Length) return;
+                        string[] lines=new UTF8Encoding(false,true).GetString(data).Split(new char[]{'\n'});
+                        string body=string.Join("\n",lines,1,lines.Length-1);
+                        if(lines.Length<2 || lines[0]!=BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(body)))) return;
+                        foreach(string line in lines.Skip(1))
+                        {
+                            if(line.Length==0 && lines.Length==2) break;
+                            var p=line.Split(new char[]{'\t'});
+                            long time;
+                            long size;
+                            if(p.Length!=4 || !long.TryParse(p[3],out size) || p[0]!="" && !Rotating(p[0]) || p[1].Length!=69 ||
+                                !p[1].EndsWith(".work",StringComparison.Ordinal) || !p[1].Take(64).All(Uri.IsHexDigit) ||
+                                !long.TryParse(p[2],out time) || time<=0 || time>DateTime.MaxValue.Ticks) return;
+                            if(!namedFiles.Contains(Path.Combine(folder,p[1]))) rows.Add(p);
+                        }
+                    }
+                    string file=Path.GetFileName(record);
+                    if(rotating)
+                    {
+                        // Never enroll an unlisted existing record (possibly a manual save).
+                        bool track=!namedFiles.Contains(record) && (!existed || rows.Any(p=>p[1]==file));
+                        string written=File.GetLastWriteTimeUtc(record).Ticks.ToString();
+                        foreach(var p in rows)
+                        {
+                            if(name.Equals(p[0],StringComparison.OrdinalIgnoreCase)) p[0]="";
+                            if(p[1]==file) p[2]=written;
+                        }
+                        if(track)
+                        {
+                            // Shared names must also keep this file's latest place in the history.
+                            if(existed) rows=rows.OrderBy(p=>p[1]==file).ToList();
+                            rows.Add(new[]{name,file,written,new FileInfo(savePath).Length.ToString()});
+                        }
+                    }
+                    foreach(var p in rows) if(p[0]!="") live.Add(p[1]);
+                    var remove=new List<string[]>();
+                    int kept=0;
+                    long cutoff=DateTime.UtcNow.AddDays(-3).Ticks;
+                    for(int i=rows.Count-1;i>=0;i--)
+                    {
+                        var p=rows[i];
+                        if(p[0]!="") continue;
+                        if(!live.Add(p[1])) { rows.RemoveAt(i); continue; }
+                        string old=Path.Combine(folder,p[1]);
+                        long stamp=long.Parse(p[2]);
+                        if(!writing || ++kept<=60 || stamp>cutoff || remove.Count>=20 ||
+                            old==record || protectedFiles.Contains(old) || readFiles.Contains(old)) continue;
+                        // A changed file may have been written by a named save while the list was locked.
+                        if(File.GetLastWriteTimeUtc(old).Ticks==stamp) remove.Add(p);
+                        rows.RemoveAt(i);
+                    }
+                    string content=string.Join("\n",rows.Select(p=>string.Join("\t",p)));
+                    string check=BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(content)));
+                    byte[] output=Encoding.UTF8.GetBytes(check+"\n"+content);
+                    list.Position=0;
+                    list.Write(output,0,output.Length);
+                    list.SetLength(output.Length);
+                    list.Flush();
+                    int deleted=0;
+                    // The person may have copied an autosave in the file manager. The copy still needs this record.
+                    var sizes=new HashSet<string>();
+                    if(remove.Count>0) foreach(var save in new DirectoryInfo(Path.GetDirectoryName(folder)).GetFiles("*.dsv"))
+                        sizes.Add(save.Length.ToString());
+                    foreach(var p in remove) if(!sizes.Contains(p[3]))
+                        try { File.Delete(Path.Combine(folder,p[1])); deleted++; } catch(Exception) { }
+                    if(deleted>0) Debug.Log("DSP Layout Planner site search: rotation deleted="+deleted);
+                }
+            }
+            catch(Exception) { } // Optional bookkeeping must never fail a save or load.
+        }
+
         internal static void Store(string saveRoot, string savePath, byte[] payload)
         {
             string folder = Path.Combine(saveRoot, Folder);
@@ -283,8 +393,10 @@ namespace DspLayoutPlanner
                         writer.Flush();
                         file.Flush(true);
                     }
-                    if (File.Exists(record)) File.Replace(pending, record, null);
+                    bool existed=File.Exists(record);
+                    if (existed) File.Replace(pending, record, null);
                     else File.Move(pending, record);
+                    Rotation(folder,savePath,record,true,existed);
                 }
                 finally { if (File.Exists(pending)) File.Delete(pending); }
             }
@@ -324,6 +436,8 @@ namespace DspLayoutPlanner
                     if(!File.Exists(record)) return null;
                 }
                 reading=record;
+                readFiles.Add(record);
+                Rotation(Path.GetDirectoryName(record),savePath,record,false,true);
                 using (var file = new FileStream(record, FileMode.Open, FileAccess.Read, FileShare.Read))
                 using (var reader = new BinaryReader(file))
                 using (var sha = SHA256.Create())

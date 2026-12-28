@@ -272,6 +272,8 @@ namespace DspLayoutPlanner
             PlanetFactory.beforeFactoryDismantleObject += OnDismantled;
             PlanetFactory.beforeFactoryKillEntity -= OnKilled;
             PlanetFactory.beforeFactoryKillEntity += OnKilled;
+            PlanetFactory.onFactoryKillObject -= FogMending.BindGhost;
+            PlanetFactory.onFactoryKillObject += FogMending.BindGhost;
             if (manifest == null) return;
             if (manifest.Length < 2 || manifest[0] != 1 && manifest[0] != 3 && manifest[0] != 5 || manifest[1] > 3)
                 throw new InvalidDataException("지원되지 않는 F7 작업 기록입니다.");
@@ -336,6 +338,7 @@ namespace DspLayoutPlanner
             PlanetFactory.onFactoryBuildEntity -= OnBuilt;
             PlanetFactory.beforeFactoryDismantleObject -= OnDismantled;
             PlanetFactory.beforeFactoryKillEntity -= OnKilled;
+            PlanetFactory.onFactoryKillObject -= FogMending.BindGhost;
         }
         internal static void SaveFlights(GameData game,BlockRecord r)
         {
@@ -453,6 +456,23 @@ namespace DspLayoutPlanner
                 var orbit=imports==null ? null : imports.Get("orbit");
                 var charge=orbit==null ? null : orbit.Get("charge");
                 if(work!=null) r.Defer(work.Get("job"));
+                if(EnemyGround.Active && blocks!=null)
+                    foreach(var held in blocks.All("fogJob"))
+                        if(held.Get("work")!=null) r.Defer(held.Get("work").Get("job"));
+                if(EnemyGround.Active && blocks!=null) foreach(var tower in blocks.All("fallenTower"))
+                {
+                    foreach(var line in tower.All("line"))
+                    {
+                        var layout=line.Get("layout");
+                        var pause=layout==null ? null : layout.Get("pausedRepair");
+                        if(pause!=null && pause.Get("work")!=null) r.Defer(pause.Get("work").Get("job"));
+                    }
+                    if(tower.Get("paid")==null || tower.I.Length<2 || tower.I[1]<=0 || tower.D.Length!=3) continue;
+                    foreach(var job in r.world.Jobs)
+                        if(job.Planet==planet && job.ByCompanion && job.PaidOnly && job.Name==FogMending.Receipt &&
+                            job.Owners.Length==1 && job.Owners[0]==-tower.I[1] && job.Parts[0].item.ID==tower.I[0] &&
+                            (job.Parts[0].lpos-tower.Point()).sqrMagnitude<.01f) r.deferred.Add(job);
+                }
                 if(blocks!=null) foreach(var line in blocks.All("line"))
                 {
                     var layout=line.Get("layout");
@@ -730,8 +750,14 @@ namespace DspLayoutPlanner
                 part.item==null || part.desc==null) return false;
             try
             {
+                if(EnemyGround.Active && (CompanionConstruction.Unsafe(factory,part) ||
+                    (factory.planet==null || factory.planet!=AutomationActor.Planet) && EnemyGround.Blocked(factory,part,true)))
+                {
+                    EnemyGround.Note(factory,"site","completion deferred");
+                    return false;
+                }
                 if(part.desc.isSpraycoster) return ConstructionClearance.SprayFits(factory,part,false,owner);
-                return ConstructionClearance.CanFinish(factory,owner,part) &&
+                return ConstructionClearance.RuinFits(factory,owner,part) &&
                     CompanionConstruction.LabAllowed(factory,part,1,owner);
             }
             // An unloading catalog or malformed native pool is not permission
@@ -759,7 +785,11 @@ namespace DspLayoutPlanner
             if (owner < 0 && job.Issued[index] && Matches(factory, owner, job.Parts[index]))
             {
                 if (!MuzzleClearance.Ready(factory)) return true;
-                if (!Eligible(factory,owner,job.Parts[index]))
+                // A previously obstructed part may now be under attack.
+                // Let the per-part gates above each drone debit handle it.
+                if (!Eligible(factory,owner,job.Parts[index]) && !(EnemyGround.Active && job.ByCompanion &&
+                    (CompanionConstruction.Unsafe(factory,job.Parts[index]) || factory.planet!=AutomationActor.Planet &&
+                    EnemyGround.Blocked(factory,job.Parts[index]))))
                 {
                     job.NextClearanceCheck = tick + 300;
                     return true;
@@ -768,6 +798,22 @@ namespace DspLayoutPlanner
             job.BlockedPartNumber = 0;
             job.OverlapsBuiltEntity = false;
             return false;
+        }
+
+        // The campaign's books are put away while the companion follows the person or takes a break. Its paid
+        // ghosts wait for them. A favour brings newer orders of its own, and only those are built meanwhile.
+        private static HashSet<SavedWork> earlier;
+        internal static HashSet<SavedWork> OpenOrders(GameData game)
+        {
+            World state;
+            return game!=null && worlds.TryGetValue(game,out state) ? new HashSet<SavedWork>(state.Jobs) : new HashSet<SavedWork>();
+        }
+        internal static void BuildFavor(Player worker,HashSet<SavedWork> before)
+        {
+            if(worker==null || before==null) return;
+            earlier=before;
+            try { BuildForCompanion(worker); }
+            finally { earlier=null; }
         }
 
         // Native construction drones use the world's single mecha as their
@@ -783,7 +829,7 @@ namespace DspLayoutPlanner
             for (int n = 0; n < state.Sorties.Count;)
             {
                 var landed = state.Sorties[n];
-                if (landed.Arrival > tick) { n++; continue; }
+                if (landed.Arrival > tick || earlier != null && earlier.Contains(landed.Job)) { n++; continue; }
                 state.Sorties.RemoveAt(n);
                 if (!state.Jobs.Contains(landed.Job) || !Buildable(worker, factory, landed.Job, landed.Part) ||
                     landed.Job.Owners[landed.Part] != landed.Owner) continue;
@@ -812,17 +858,24 @@ namespace DspLayoutPlanner
                 {
                     var next = NextSortie(worker, factory, state, tick, last);
                     if (next == null) break;
+                    if(stops==0)
+                    {
+                        if(!module.droneEnabled || !module.droneConstructEnabled || !CanEject(worker)) return;
+                        arrival+=EjectTicks(speed);
+                    }
                     float leg = Vector3.Distance(last, next.Target);
                     double meters = leg + Vector3.Distance(next.Target, worker.position) - Vector3.Distance(last, worker.position);
                     double cost = (stops == 0 ? mecha.droneEjectEnergy : 0) + Math.Max(0, meters) * mecha.droneEnergyPerMeter;
                     if (mecha.coreEnergy < cost) break;
-                    mecha.UseEnergy(cost);
+                    EnergyLedger.Pay(mecha,cost,8);
                     arrival += (long)Math.Ceiling(60 * leg / speed);
                     next.Arrival = arrival;
                     state.Sorties.Add(next);
                     last = next.Target;
                 }
                 if (stops == 0) return;
+                if(drone==0 && tick%600==0) Debug.Log("DSP Layout Planner site search: drone launch tick="+tick+
+                    " eject="+EjectTicks(speed)+" stops="+stops+" arrival="+arrival+" speed="+speed);
                 state.DroneFree[drone] = arrival + (long)Math.Ceiling(60 * Vector3.Distance(last, worker.position) / speed);
             }
         }
@@ -837,10 +890,10 @@ namespace DspLayoutPlanner
             var module=mecha.constructionModule;
             float speed=GameMain.history.constructionDroneSpeed;
             if(module==null || !module.droneEnabled || !module.droneConstructEnabled ||
-                module.droneAliveCount<=0 || speed<=0) return;
+                module.droneAliveCount<=0 || speed<=0 || !CanEject(worker)) return;
             var state=worlds.GetOrCreateValue(f.gameData);
             if(state.DroneFree.Length!=module.droneAliveCount) Array.Resize(ref state.DroneFree,module.droneAliveCount);
-            long tick=GameMain.gameTick,arrival=tick;
+            long tick=GameMain.gameTick,arrival=tick+EjectTicks(speed);
             int drone=Array.FindIndex(state.DroneFree,t=>t<=tick);
             if(drone<0) return;
             Vector3 last=worker.position;
@@ -863,7 +916,7 @@ namespace DspLayoutPlanner
                 if(stops++==0) first=p.Id;
                 debit+=due;
                 spent+=cost;
-                mecha.UseEnergy(cost);
+                EnergyLedger.Pay(mecha,cost,8);
                 arrival+=(long)Math.Ceiling(60*leg/speed);
                 p.Arrival=arrival;
                 last=p.At;
@@ -876,6 +929,16 @@ namespace DspLayoutPlanner
         // A remote site has no local ghosts to visit. Its parts follow the
         // same fleet at an average distance of twenty metres: count, speed and
         // stops per flight come from the live game, energy from the worker.
+        // DroneComponent.InternalUpdate, stage 1. The drone cannot make travel progress during ejection.
+        private static int EjectTicks(float speed)
+        {
+            float delta=(1f/60)*Math.Max(1f,Math.Min(3f,.35f*speed));
+            float progress=0;
+            int ticks=0;
+            while(progress<1f && ticks<61) { progress+=delta; ticks++; }
+            return ticks;
+        }
+
         private const float RemoteReach = 20f, RemoteStep = 3f;
         private static int Visits
         {
@@ -887,21 +950,55 @@ namespace DspLayoutPlanner
             float speed = GameMain.history.constructionDroneSpeed;
             if (module == null || module.droneAliveCount <= 0 || speed <= 0) return 3600;
             int visits = Visits;
-            double flight = 60 * (2 * RemoteReach + RemoteStep * (visits - 1)) / speed;
+            double flight = EjectTicks(speed) + 60 * (2 * RemoteReach + RemoteStep * (visits - 1)) / speed;
             return Math.Max(1, (int)Math.Ceiling(flight / (module.droneAliveCount * visits)));
         }
         internal static long SinglePartTicks()
         {
             float speed = GameMain.history.constructionDroneSpeed;
-            return speed <= 0 ? 3600 : (long)Math.Ceiling(60 * RemoteReach / speed);
+            return speed <= 0 ? 3600 : EjectTicks(speed) + (long)Math.Ceiling(60 * RemoteReach / speed);
         }
+        // Mecha.CheckEjectConstructionDroneCondition reads mecha.player, which can be
+        // unbound for a second body. Use the actual worker and the same thresholds.
+        private static bool CanEject(Player worker)
+        {
+            var m=worker.mecha;
+            if(m.coreEnergy<m.droneEjectEnergy || worker.movementState>=EMovementState.Sail ||
+                worker.factory==null) return false;
+            return worker.movementState<EMovementState.Fly || worker.planetData.type==EPlanetType.Gas ||
+                worker.controller!=null && worker.controller.horzSpeed<=m.walkSpeed*1.2f;
+        }
+
+        private static bool RemoteDronesReady(Player worker)
+        {
+            var module=worker.mecha.constructionModule;
+            return module!=null && module.droneEnabled && module.droneConstructEnabled &&
+                module.droneAliveCount>0 && GameMain.history.constructionDroneSpeed>0 && CanEject(worker);
+        }
+
+        internal static double CollectorCost(Mecha mecha,PlanetData gas)
+        {
+            double hover=3.5*Math.Sqrt(gas.realRadius)*mecha.thrustPowerPerAcc*mecha.reactorPowerConsRatio;
+            return mecha.droneEjectEnergy+2*RemoteReach*mecha.droneEnergyPerMeter+hover*SinglePartTicks()/60;
+        }
+        internal static bool SpendCollector(Player worker,PlanetData gas)
+        {
+            var mecha=worker.mecha;
+            double cost=CollectorCost(mecha,gas);
+            if(!RemoteDronesReady(worker) || mecha.coreEnergy<cost) return false;
+            EnergyLedger.Pay(mecha,cost,8);
+            Debug.Log("DSP Layout Planner site search: collector drone paid="+cost+" tick="+GameMain.gameTick);
+            return true;
+        }
+
         internal static bool SpendPart(Player worker)
         {
             var mecha = worker.mecha;
+            if(!RemoteDronesReady(worker)) return false;
             int visits = Visits;
             double cost = (mecha.droneEjectEnergy + (2 * RemoteReach + RemoteStep * (visits - 1)) * mecha.droneEnergyPerMeter) / visits;
             if (mecha.coreEnergy < cost) return false;
-            mecha.UseEnergy(cost);
+            EnergyLedger.Pay(mecha,cost,8);
             return true;
         }
 
@@ -910,6 +1007,8 @@ namespace DspLayoutPlanner
             int owner = job.Owners[i];
             if (job.Planet != worker.planetId || owner >= 0 || !job.Issued[i] || !Matches(factory, owner, job.Parts[i])) return false;
             var ghost = factory.prebuildPool[-owner];
+            if(EnemyGround.Active && (CompanionConstruction.Unsafe(factory,ghost.pos) ||
+                CompanionConstruction.Unsafe(factory,job.Parts[i]))) return false;
             return !ghost.builderLaunched && ghost.itemRequired == 0 && !ghost.isDestroyed && ghost.ruinId == 0;
         }
 
@@ -918,7 +1017,8 @@ namespace DspLayoutPlanner
         {
             foreach (var job in state.Jobs)
             {
-                if (job.Planet != worker.planetId || job.OverlapsBuiltEntity && StillBlocked(factory, job, tick)) continue;
+                if (job.Planet != worker.planetId || earlier != null && earlier.Contains(job) ||
+                    job.OverlapsBuiltEntity && StillBlocked(factory, job, tick)) continue;
                 int pick = -1;
                 float nearest = float.MaxValue;
                 for (int i = 0; i < job.Owners.Length; i++)
@@ -943,14 +1043,14 @@ namespace DspLayoutPlanner
             return null;
         }
 
-        // These positions already passed the local build tools. Never generate a new
-        // site, load a scene or pay for a missing item while its planet is away.
+        // Kept for the frozen recovery proof only. No gameplay caller. Paid ghosts
+        // must wait for the worker to return and launch a local construction drone.
         internal static bool BuildRemoteForCompanion(Player worker)
         {
             World state;
             var game = GameMain.data;
             if (game == null || !AutomationActor.IsCompanion || worker != AutomationActor.Current ||
-                worker.planetData != game.localPlanet || worker.factory == null ||
+                game.localPlanet==null || worker.planetData != game.localPlanet || worker.factory == null ||
                 !worlds.TryGetValue(game, out state) || state.Jobs.Count == 0) return false;
             var build = worker.controller.actionBuild;
             if (build.active) return false;
@@ -984,6 +1084,8 @@ namespace DspLayoutPlanner
                 int i = state.RemotePart++;
                 int owner = job.Owners[i];
                 var part = job.Parts[i];
+                long check;
+                if(EnemyGround.Active && job.FogChecks!=null && job.FogChecks.TryGetValue(i,out check) && check>GameMain.gameTick) continue;
                 if (!job.Issued[i] || owner >= 0 || !Matches(factory, owner, part)) continue;
                 var desc = part.desc;
                 if (desc.isStation || desc.isDispenser || desc.isLab ||
@@ -1002,12 +1104,30 @@ namespace DspLayoutPlanner
                 // Use the native, non-localized entity path. No terrain or mesh edits.
                 if (!Eligible(factory,owner,part))
                 {
+                    if(EnemyGround.Active && (CompanionConstruction.Unsafe(factory,part) ||
+                        factory.planet!=AutomationActor.Planet && EnemyGround.Blocked(factory,part)))
+                    {
+                        // Keep walking the other paid parts. After six minutes leave
+                        // the outstanding claim to the ordinary on-planet recovery.
+                        if(job.FogUntil==0) job.FogUntil=GameMain.gameTick+21600;
+                        if(GameMain.gameTick>=job.FogUntil)
+                        {
+                            job.Resume=false;
+                            Debug.Log("DSP Layout Planner site search: fog local recovery planet="+job.Planet+" part="+i);
+                        }
+                        else
+                        {
+                            if(job.FogChecks==null) job.FogChecks=new Dictionary<int,long>();
+                            job.FogChecks[i]=GameMain.gameTick+600;
+                        }
+                        continue;
+                    }
                     DeferBlockedPart(job, i, GameMain.gameTick);
                     continue;
                 }
                 factory.BuildFinally(worker, -owner, false, false);
                 if (job.Owners[i] <= 0) throw new InvalidOperationException("원격 완공 결과를 확인하지 못했습니다.");
-                mecha.UseEnergy(cost);
+                EnergyLedger.Pay(mecha,cost,8);
                 FactoryStock.Changed(factory);
                 return true;
             }
@@ -1059,11 +1179,47 @@ namespace DspLayoutPlanner
 
         private static void OnBuilt(PlanetFactory f, int entity, int ghost)
         {
-            GroundNews.Note(f,entity,false);
+            // DSP still has its own build notifications to deliver after this event.
+            try { RecordBuild(f,entity,ghost); }
+            catch(Exception ex) { Companion.HookFailure("build receipt",ex); }
+        }
+
+        private static void RecordBuild(PlanetFactory f,int entity,int ghost)
+        {
+            if(f==null || f.planet==null) return;
+            try { GroundNews.Note(f,entity,false); }
+            catch(Exception ex) { Companion.HookFailure("build location",ex); }
             World state;
-            if (f == null || f.gameData == null || !worlds.TryGetValue(f.gameData, out state)) return;
+            if (f.gameData == null) return;
+            if (!worlds.TryGetValue(f.gameData, out state)) { FogMending.ForgetGhost(f,ghost); return; }
+            SavedWork mend=null;
             foreach (var job in state.Jobs)
-                if (job.Planet == f.planet.id) ChangedOwner(f, job, entity, ghost);
+                if (job!=null && job.Planet == f.planet.id) try
+                {
+                    // A broken receipt cannot own the build or block the next receipt.
+                    if(job.Parts==null || job.Owners==null || job.Parts.Length!=job.Owners.Length)
+                    {
+                        job.Invalidated=true;
+                        continue;
+                    }
+                    ChangedOwner(f, job, entity, ghost);
+                    if(job.PaidOnly && job.ByCompanion && job.Name==FogMending.Receipt &&
+                        job.Owners.Length==1 && job.Owners[0]==entity) mend=job;
+                }
+                catch(Exception ex)
+                {
+                    job.Invalidated=true;
+                    Companion.HookFailure("job receipt",ex);
+                }
+            if(mend!=null) try
+            {
+                // Retire the single paid ghost only after the job walk has ended.
+                Finished(f.gameData,mend);
+                FogMending.For(f.gameData).Built(f,entity,ghost,mend);
+            }
+            catch(Exception ex) { BlockRecord.Drop("fog mend built "+ex.Message); }
+            // The person rebuilt the ruin. Its slot may soon hold something else.
+            else if(ghost>0) FogMending.ForgetGhost(f,ghost);
         }
 
         internal static void Invalidate(PlanetFactory f, int id)
@@ -1074,8 +1230,9 @@ namespace DspLayoutPlanner
         internal static void Invalidate(PlanetFactory f,int id,bool removed)
         {
             if (f==null || f.planet==null || id==0 || id==int.MinValue) return;
+            if(removed && id>0) Companion.LostPowerTarget(f,id);
             try { NoteLoss(f,id,removed); }
-            catch(Exception ex) { Debug.LogWarning("DSP invalidation "+id+" "+ex.Message); }
+            catch(Exception ex) { Companion.HookFailure("invalidation",ex); }
         }
         private static void NoteLoss(PlanetFactory f,int id,bool removed)
         {
@@ -1086,7 +1243,11 @@ namespace DspLayoutPlanner
             FactoryStock.ForgetOwned(f,id);
             LegacyCleanup.Forget(f, id);
             RemoteIndustry.ForgetWorkshop(f,id);
-            if (id < 0 && f.planet != null) CompanionConstruction.Forget(f.gameData, f.planet.id, -id);
+            if (id < 0 && f.planet != null)
+            {
+                FogMending.ForgetGhost(f,-id);
+                CompanionConstruction.Forget(f.gameData, f.planet.id, -id);
+            }
             if (f.gameData == null || !worlds.TryGetValue(f.gameData, out state)) return;
             var terminal = state.Order == null ? null : state.Order.Terminal;
             if (terminal != null && terminal.Planet == f.planet.id && !state.Jobs.Contains(terminal))
@@ -1167,7 +1328,7 @@ namespace DspLayoutPlanner
             else
             {
                 try { FactoryStock.PlayerRemoval(f,id); }
-                catch(Exception ex) { Debug.LogWarning("DSP player removal "+id+" "+ex.Message); }
+                catch(Exception ex) { Companion.HookFailure("player removal",ex); }
                 Invalidate(f,id,true);
             }
         }

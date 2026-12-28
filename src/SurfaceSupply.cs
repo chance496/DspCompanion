@@ -198,7 +198,7 @@ namespace DspLayoutPlanner
                     if(sources.Count>=96) break;
                 }
                 var open=owner.FreeAtHeight(Grid,c=>ports.ContainsKey(c) || Open(c),layout,levels);
-                var bridge=new BeltRouting.BridgeSearch();
+                var bridge=new BeltRouting.BridgeSearch { Ramp=RealRamp(Grid) };
                 for(int retry=0;retry<3 && sources.Count>0;retry++)
                 {
                     var profile=new BeltRouting.HeightRoute();
@@ -226,7 +226,7 @@ namespace DspLayoutPlanner
                     tail.lrot=tail.lrot2=Quaternion.LookRotation(Vector3.ProjectOnPlane(forward,tail.lpos.normalized),tail.lpos.normalized);
                     int before=layout.Count;
                     layout.Add(machine); layout.AddRange(belts);
-                    if(owner.Recovery==null ? !ConstructionClearance.Fits(f,layout.ToArray()) : !owner.Recovery.Fits(layout.ToArray()))
+                    if(owner.Recovery==null ? !LandingGround.Fits(f,layout.ToArray()) : !owner.Recovery.Fits(layout.ToArray()))
                     {
                         layout.RemoveRange(before,layout.Count-before); continue;
                     }
@@ -277,6 +277,12 @@ namespace DspLayoutPlanner
         }
 
         internal IEnumerable<int> OreGroup(VeinData[] bank,SurfacePower budget,List<Vector3> avoid,
+            int limit,StationPlacement best,StationComponent dock)
+        {
+            return SurveySites(OreGroupSites(bank,budget,avoid,limit,best,dock),()=>best.Parts==null);
+        }
+
+        private IEnumerable<int> OreGroupSites(VeinData[] bank,SurfacePower budget,List<Vector3> avoid,
             int limit,StationPlacement best,StationComponent dock)
         {
             if(miner==null || bank.Length==0 || limit<=0) yield break;
@@ -384,7 +390,7 @@ namespace DspLayoutPlanner
                         int port;
                         var route=paths.Route(exit,machine,out port);
                         if(route==null && detours<4 && site.Veins.Length>=3 &&
-                            ConstructionClearance.Fits(f,new[]{machine}.Concat(layout).ToArray()))
+                            LandingGround.Fits(f,new[]{machine}.Concat(layout).ToArray()))
                         {
                             detours++;
                             route=paths.Detour(exit,machine,out port);
@@ -399,7 +405,7 @@ namespace DspLayoutPlanner
                         tail.lrot=tail.lrot2=Quaternion.LookRotation(Vector3.ProjectOnPlane(forward,tail.lpos.normalized),tail.lpos.normalized);
                         int before=layout.Count;
                         layout.Add(machine); layout.AddRange(belts);
-                        if(Recovery==null ? !ConstructionClearance.Fits(f,layout.ToArray()) : !Recovery.Fits(layout.ToArray()))
+                        if(Recovery==null ? !LandingGround.Fits(f,layout.ToArray()) : !Recovery.Fits(layout.ToArray()))
                         {
                             layout.RemoveRange(before,layout.Count-before);
                             continue;
@@ -429,7 +435,7 @@ namespace DspLayoutPlanner
                     yield return 0;
                     var snapshot=layout.ToArray();
                     long load;
-                    bool clear=Recovery==null || ConstructionClearance.Fits(f,snapshot);
+                    bool clear=Recovery==null || LandingGround.Fits(f,snapshot);
                     if(!clear)
                     {
                         int[] remove;
@@ -445,7 +451,7 @@ namespace DspLayoutPlanner
                     if(poles!=null)
                     {
                         var all=poles.Concat(layout).ToArray();
-                        if(ConstructionClearance.Fits(f,all) &&
+                        if(KeepsMiners(f,all) && LandingGround.Fits(f,all) &&
                             (RemoteIndustry.Current==null || !RemoteIndustry.Current.LocalRoutes.ConnectedStudy || WindRetirement.Fits(f,all)))
                         {
                             if(taps>high || all.Length<best.Parts.Length)
@@ -497,7 +503,7 @@ namespace DspLayoutPlanner
                     var layout=export.Parts.Concat(new[]{station}).ToArray();
                     long load;
                     var poles=budget.BlockPoles(layout,station.lpos,stand,reach,budget.BlockGrid(),out load);
-                    if(poles!=null && ConstructionClearance.Fits(planet.factory,poles.Concat(layout).ToArray()))
+                    if(poles!=null && LandingGround.Fits(planet.factory,poles.Concat(layout).ToArray()))
                     {
                         best=poles.Concat(layout).ToArray();
                         RawReason="direct rate="+export.PerMinute;
@@ -525,7 +531,7 @@ namespace DspLayoutPlanner
                 if(branch==null) continue;
                 routed++;
                 var all=branch.Concat(path).ToArray();
-                if(!ConstructionClearance.Fits(planet.factory,all)) { blocked++; continue; }
+                if(!LandingGround.Fits(planet.factory,all)) { blocked++; continue; }
                 yield return 1;
                 long draw;
                 var poles=budget.BlockPoles(all,station.lpos,stand,reach,budget.BlockGrid(),out draw);
@@ -534,7 +540,7 @@ namespace DspLayoutPlanner
                 if(poles==null && fluid) poles=budget.Plan(all,station.lpos,stand,reach,out draw,out cost,.5);
                 if(poles==null) { unpowered++; continue; }
                 var powered=poles.Concat(all).ToArray();
-                if(!ConstructionClearance.Fits(planet.factory,powered)) { blocked++; continue; }
+                if(!LandingGround.Fits(planet.factory,powered)) { blocked++; continue; }
                 if(fluid || best==null || all.Where(p=>p.desc.veinMiner).Sum(p=>p.paramCount)>
                     best.Where(p=>p.desc.veinMiner).Sum(p=>p.paramCount))
                     best=powered;
@@ -577,6 +583,11 @@ namespace DspLayoutPlanner
 
         internal IEnumerable<int> PumpSteps(StationComponent destination,int fluid,bool extendMine,LinkQuote quote)
         {
+            return SurveySites(PumpStepsSites(destination,fluid,extendMine,quote),()=>quote.Job==null);
+        }
+
+        private IEnumerable<int> PumpStepsSites(StationComponent destination,int fluid,bool extendMine,LinkQuote quote)
+        {
             if(extendMine && (miner==null || !HasOre(fluid))) yield break;
             var f=planet.factory;
             var e=f.entityPool[destination.entityId];
@@ -605,7 +616,7 @@ namespace DspLayoutPlanner
                 var pump=quote.Path;
                 if(pump==null) continue;
                 var parts=pump.Concat(lane).ToArray();
-                if(!ConstructionClearance.Fits(f,parts)) continue;
+                if(!LandingGround.Fits(f,parts)) continue;
                 quote.Area.Include(f,parts);
                 yield return 1;
                 if(!LocalInputFree(f,destination,i)) continue;
@@ -618,7 +629,7 @@ namespace DspLayoutPlanner
                     continue;
                 }
                 var plan=poles.Concat(parts).ToArray();
-                if(!ConstructionClearance.Fits(f,plan)) continue;
+                if(!KeepsMiners(f,plan) || !LandingGround.Fits(f,plan)) continue;
                 quote.Job=new AutoBuilder(plan,stand,"Fluid",FactoryStock.In(f),.5);
                 yield break;
             }
@@ -669,6 +680,171 @@ namespace DspLayoutPlanner
             foreach(int step in TailSteps(source,quote)) { }
             return quote.Proven;
         }
+        // The sockets are in the long sides, 2.12 m and 0.87 m from the centre.
+        // The plant stands along the belt with its 8.3 m and reaches 4.1 m away.
+        private bool OilPair(List<BuildPreview> parts,BuildPreview tap,BuildPreview opposite)
+        {
+            var item=LDB.items.Select(2204);
+            var d=item.prefabDesc;
+            var across=Vector3.Cross(tap.lpos.normalized,tap.lrot.Forward()).normalized;
+            foreach (var side in new[]{across,-across})
+            {
+                bool placed=false;
+                for (int yaw=0;yaw<360 && !placed;yaw+=90)
+                {
+                    for (int slot=0;slot<d.slotPoses.Length && !placed;slot++)
+                    foreach (float gap in new[]{1.4f,2.4f,3.3f})
+                    {
+                        LaunchFeedPort port;
+                        if (!LaunchFeedPort.TryPlaceOnGrid(planet,tap.lpos,side,d.slotPoses[slot],yaw,gap,out port) ||
+                            !SurfaceGround.FacilityFits(planet,d,port.Center,port.Rotation)) continue;
+                        var sorter=inserters.FirstOrDefault(s=>LayoutPlanner.SorterPerMinute(s,port.Span)>=
+                            ThermalFuelBudget.FullLoad(d.useFuelPerTick,LDB.items.Select(1114).HeatValue));
+                        if (sorter==null) continue;
+                        var plant=Preview(item,port.Center,port.Rotation);
+                        var arm=Preview(sorter,tap.lpos,Quaternion.LookRotation(port.Direction,tap.lpos.normalized));
+                        arm.lpos2=port.End; arm.input=tap; arm.inputFromSlot=-1; arm.inputToSlot=1;
+                        arm.output=plant; arm.outputToSlot=slot; arm.filterId=1114;
+                        arm.parameters=new[]{port.Span}; arm.paramCount=1;
+                        if (!LandingGround.Fits(planet.factory,parts.Concat(new[]{plant,arm}).ToArray())) continue;
+                        parts.Add(plant); parts.Add(arm); placed=true; break;
+                    }
+                }
+                if (!placed) return false;
+                tap=opposite; // Independent taps avoid intersecting sorter sweeps.
+            }
+            return true;
+        }
+
+        internal IEnumerable<PowerOffer> OilLane(SurfacePower power,PhaseAState phase,FactorySurvey.OilBank bank,
+            SurfaceOutlet[] stock,BuildPreview[] reserved)
+        {
+            var f=planet.factory;
+            var end=bank.End;
+            bank.Retry=GameMain.gameTick+10800;
+            Vector3 forward;
+            // The line that asks for power may have planned this very belt end for itself.
+            if (!end.TryGetOpenDirection(f,out forward) || (LDB.items.Select(2204).prefabDesc.fuelMask &
+                LDB.items.Select(1114).FuelType)==0 || bank.Burn<=0 || end.Position.magnitude>planet.realRadius+.5f ||
+                reserved!=null && reserved.Any(p=>p.inputObjId==end.EntityId))
+            {
+                Debug.Log("DSP Layout Planner site search: oil lane tick="+GameMain.gameTick+" bank="+bank.Tank+
+                    " stock="+bank.Stock+" grid="+bank.Grid+" tested=0 closed or no fuel");
+                yield break;
+            }
+            JointRouting=GravityRouting=ExtendedRouting=oilTail=true;
+            boxFeeds.Clear();
+            var grid=new Grid(planet,end.Position,forward,true,LinkExtent);
+            var belt=LDB.items.Select(end.BeltItem);
+            int tested=0,foot=0,off=0,path=0,fit=0,reach=0,kit=0,again=0;
+            Func<string> log=()=>"DSP Layout Planner site search: oil lane tick="+GameMain.gameTick+
+                " bank="+bank.Tank+" tail="+end.EntityId+" grid="+bank.Grid+" stock="+bank.Stock+"/"+bank.Capacity+
+                " prior="+bank.Plants.Count+" load="+bank.Load.ToString("0.000")+" incoming="+bank.Incoming.ToString("0.0")+
+                " shortage="+(reserved!=null)+" tested="+tested+" footprint="+foot+" gridMiss="+off+
+                " noRoute="+path+" fit="+fit+" reach="+reach+" kit="+kit+" reroute="+again;
+            var free=new Dictionary<Cell,bool>();
+            var empty=new List<BuildPreview>();
+            Func<Cell,bool> clear=c=>IsOpen(c,grid,free,empty,end.Position,float.PositiveInfinity);
+            var starts=DistantPorts(grid,1114,.01,1,new HashSet<int>(),new List<StockFeeder>(),clear,false);
+            if (starts.Count==0) { Debug.Log(log()+" noPort"); yield break; }
+            float range=player.mecha.buildArea-2;
+            var bridge=new BeltRouting.BridgeSearch();
+            // One paid trip takes at most two pairs. Leave a straight lead for the next trip.
+            for (int pairs=bank.Pairs;pairs>0;pairs--)
+            for (int radius=8;radius<=60 && path+fit+reach+kit<(pairs==2 ? 12 : 24);radius+=4)
+            for (int angle=0;angle<360;angle+=15)
+            for (int dir=0;dir<4;dir++)
+            {
+                if (path+fit+reach+kit>=(pairs==2 ? 12 : 24)) continue;
+                if ((tested++ & 3)==0) yield return null;
+                var entry=grid.Cell(end.Position+Maths.SphericalRotation(end.Position,angle).Forward()*radius);
+                var cells=new List<Cell>{entry};
+                if (!clear(entry)) { foot++; continue; }
+                // Seven tiles are about 8.8 m, one plant along the belt. Adjust at
+                // band changes and let the real colliders decide the final fit.
+                int pitch=7;
+                var c=entry;
+                for (int i=1;i<=pitch*(pairs-1)+4;i++)
+                {
+                    var next=Grid.Step(c,dir);
+                    if (!grid.Neighbors(c,next) || !clear(next)) break;
+                    cells.Add(next); c=next;
+                    if (i==pitch && pitch<10 && (grid.World(c)-grid.World(entry)).sqrMagnitude<74) pitch++;
+                }
+                if (cells.Count<pitch*(pairs-1)+5) { foot++; continue; }
+                var lane=MakeBelt(belt,null,cells.ToArray(),grid);
+                FaceOut(lane);
+                var tail=lane.Last();
+                tail.parameters=new[]{1114,0}; tail.paramCount=2;
+                var parts=lane.ToList();
+                if (!OilPair(parts,lane[1],lane[2]) || pairs==2 && !OilPair(parts,lane[1+pitch],lane[2+pitch]) ||
+                    !SpurClear(tail,parts)) { foot++; continue; }
+                if (!power.OilGrid(parts,bank.Grid)) { off++; continue; }
+                yield return null;
+                var goal=Grid.Step(entry,dir^2);
+                if (!grid.Neighbors(goal,entry) || !clear(goal)) { path++; continue; }
+                var targets=new BeltRouting.HeightGoals(new[]{new KeyValuePair<Cell,int>(goal,dir)});
+                var shut=new HashSet<Cell>();
+                ForgetRefusals(grid);
+                bridge.Ramp=RealRamp(grid);
+                // The lane runs along the plants. A circle around them would close it.
+                var light=parts.Where(p=>!p.desc.isPowerGen).ToList();
+                var plants=parts.Where(p=>p.desc.isPowerGen).ToArray();
+                Func<Cell,bool> open=tile=>!shut.Contains(tile) && clear(tile) && ClearsPlan(grid.World(tile),light) &&
+                    plants.All(p=>OutsideFacility(grid.World(tile),p,.5f));
+                BuildPreview[] layout=null;
+                for (int attempt=0;attempt<4;attempt++)
+                {
+                    var profile=new BeltRouting.HeightRoute();
+                    int levels=BeltLevels();
+                    foreach (int step in bridge.Steps(starts.Keys,targets,FreeAtHeight(grid,open,parts,levels),
+                        grid.Neighbors,levels,LearnedPatterns.RampSteps,24000,profile)) yield return null;
+                    if (profile.Cells==null)
+                        foreach (int step in FindProfile(grid,parts,open,starts.Keys,targets,32000,profile)) yield return null;
+                    var route=profile.Cells;
+                    if (route==null || route.Length<2) break;
+                    var lead=MakeProfile(belt,lane[0],grid,profile);
+                    if (lead==null)
+                    {
+                        if (!AvoidRamp(belt,grid,profile)) break;
+                        again++; continue;
+                    }
+                    lead[0].inputObjId=end.EntityId; lead[0].inputFromSlot=0;
+                    var all=lead.Concat(parts).ToArray();
+                    if (LandingGround.Fits(f,all)) { layout=all; break; }
+                    int lo=0,hi=lead.Length;
+                    while (hi-lo>1)
+                    {
+                        yield return null;
+                        int mid=(lo+hi)/2;
+                        if (LandingGround.Fits(f,lead.Take(mid).Concat(parts).ToArray())) lo=mid; else hi=mid;
+                    }
+                    if (!(profile.Rise[lo]>0 ? refusedRise : shut).Add(route[lo])) break;
+                    again++;
+                }
+                if (layout==null) { path++; continue; }
+                if (!KeepsMiners(f,layout) || !SpurClear(tail,layout.ToList()) ||
+                    reserved!=null && !LandingGround.Fits(f,reserved.Concat(layout).ToArray())) { fit++; continue; }
+                Vector3 stand; float walk;
+                if (!SurfaceGround.Map(planet,player.position).TryApproach((end.Position+tail.lpos).normalized*planet.realRadius,
+                    7f,out stand,out walk,p=>ConstructionWorksite.CanBuild(p,layout,range))) { reach++; continue; }
+                yield return null;
+                if (!phase.CanBuild(layout)) { kit++; continue; }
+                if (FactoryStock.Generation(f,end.EntityId)<=0 || !FactoryStock.Available(f,end) || end.Stored(f)<=0 ||
+                    FactoryStock.PickupLoad(f,end.EntityId)>0 || !SurfacePower.JoinsOnly(f,layout,bank.Grid)) { Debug.Log(log()+" changed"); yield break; }
+                float metres=layout.Where(p=>p.desc.isBelt && p.output!=null).Sum(p=>(p.output.lpos-p.lpos).magnitude);
+                Debug.Log(log()+" pairs="+pairs+" distance="+(lane[1].lpos-end.Position).magnitude+
+                    " metres="+(metres+(layout[0].lpos-end.Position).magnitude)+" burn="+bank.Burn);
+                yield return new PowerOffer(PhaseADecisions.Step.District,layout,stand,
+                    ()=>new AutoBuilder(layout,stand,"정제유 화력 발전 단지",stock,.1,beltSource:end)
+                        { Phase=phase,CommissioningPower=true });
+                yield break;
+            }
+            // The ground around this tail changes slowly.
+            bank.Retry=GameMain.gameTick+36000;
+            Debug.Log(log()+" pairs=0");
+        }
+
         internal IEnumerable<int> TailSteps(SurfaceOutlet source,LinkQuote quote)
         {
             var f=planet.factory; Vector3 forward;
@@ -771,7 +947,14 @@ namespace DspLayoutPlanner
         internal IEnumerable<int> ExportSteps(StationComponent destination,int item,MallStock.Box box,
             SurfaceOutlet source,SurfaceOutlet[] known,LinkQuote quote)
         {
+            return SurveySites(ExportStepsSites(destination,item,box,source,known,quote),()=>quote.Job==null && !quote.Proven);
+        }
+
+        private IEnumerable<int> ExportStepsSites(StationComponent destination,int item,MallStock.Box box,
+            SurfaceOutlet source,SurfaceOutlet[] known,LinkQuote quote)
+        {
             var f=planet.factory;
+            quote.Path=null;
             bool depot=box!=null;
             int id=depot ? box.Entity : source.EntityId;
             long paid=FactoryStock.Generation(f,id);
@@ -902,13 +1085,13 @@ namespace DspLayoutPlanner
                     power.BlockPoles(link,pos,pos,player.mecha.buildArea-2,power.BlockGrid(),out draw) : null;
                 if(poles==null) poles=power.Plan(link,pos,pos,player.mecha.buildArea-2,out draw,out cost,block ? .15 : 1);
                 if(quote.Site!=null && !covered && (poles==null || poles.Length>0 &&
-                    !ConstructionClearance.Fits(f,quote.Site.Concat(poles).Concat(link).ToArray())))
+                    !LandingGround.Fits(f,quote.Site.Concat(poles).Concat(link).ToArray())))
                 {
                     if(poles!=null && quote.Stats!=null) quote.Stats.Fits++;
                     poles=power.PlanAround(link,quote.Site,pos,pos,player.mecha.buildArea-2,block ? .15 : 1,false);
                 }
                 if(poles!=null) link=poles.Concat(link).ToArray();
-                if (poles==null || !ConstructionClearance.Fits(f,quote.Site==null ? link : quote.Site.Concat(link).ToArray()))
+                if (poles==null || !LandingGround.Fits(f,quote.Site==null ? link : quote.Site.Concat(link).ToArray()))
                 {
                     if(poles!=null && quote.Stats!=null) quote.Stats.Fits++;
                     if(poles==null && power.BlockReserve(power.BlockGrid())<draw) quote.PowerMissing=true;
@@ -917,6 +1100,7 @@ namespace DspLayoutPlanner
                     yield break;
                 }
             }
+            if(!KeepsMiners(f,link)) yield break;
             quote.Last=link.Last();
             Vector3 stand; float walked;
             if (!SurfaceGround.TryApproach(planet,player.position,pos,5,out stand,out walked)) yield break;
@@ -977,7 +1161,7 @@ namespace DspLayoutPlanner
                 arm.input=machine;
                 var row=layout.Concat(lane).Concat(new[]{arm}).ToArray();
                 var depot=MallStock.PlanProductDepot(planet,row,product,rate,storage,inserters);
-                if (depot==null || !ConstructionClearance.Fits(planet.factory,row.Concat(depot).ToArray())) continue;
+                if (depot==null || !LandingGround.Fits(planet.factory,row.Concat(depot).ToArray())) continue;
                 layout.AddRange(lane); layout.Add(arm); layout.AddRange(depot);
                 return true;
             }
@@ -987,6 +1171,16 @@ namespace DspLayoutPlanner
         // Quote every socket together. The complete layout, including every
         // inlet, must pass the native arm, power and clearance checks.
         internal AutoBuilder ReaderHub(StationComponent station,int[] colors,int recipeId,SurfaceOutlet[] known,
+            out BuildPreview reader,out BuildPreview[] heads)
+        {
+            AutoBuilder result=null;
+            BuildPreview unit=null; BuildPreview[] starts=null;
+            TrySites(()=> (result=ReaderHubSites(station,colors,recipeId,known,out unit,out starts))!=null);
+            reader=unit; heads=starts;
+            return result;
+        }
+
+        private AutoBuilder ReaderHubSites(StationComponent station,int[] colors,int recipeId,SurfaceOutlet[] known,
             out BuildPreview reader,out BuildPreview[] heads)
         {
             reader=null; heads=null;
@@ -1080,7 +1274,7 @@ namespace DspLayoutPlanner
                 var poles=power.Plan(layout.ToArray(),point,stand,reach,out watts,out cost);
                 if (poles==null || starter && !power.MeetsMargin(new FactoryPowerSite {Production=layout.ToArray()},poles)) continue;
                 var parts=poles.Concat(layout).ToArray();
-                if (!ConstructionClearance.Fits(f,parts)) continue;
+                if (!KeepsMiners(f,parts) || !LandingGround.Fits(f,parts)) continue;
                 reader=unit; heads=starts.ToArray();
                 return new AutoBuilder(parts,stand,study ? "다섯 색 매트릭스 통합 연구소" : "행성 물류 생산 시설",known,1,station)
                     { MatrixProduction=!study && unit.desc.isLab, ExpeditionEquipment=true, CommissioningPower=true, FuelConstruction=starter };
@@ -1164,6 +1358,7 @@ namespace DspLayoutPlanner
             internal SurfaceWalkMap.Path Approach;
             internal BuildPreview Tail;
             internal int ExistingMiner;
+            internal Dictionary<int,long> PrivateGrid;
             internal double MinimumPower = 1;
             internal Vector3 Stand;
             internal double PerMinute;
@@ -1195,6 +1390,14 @@ namespace DspLayoutPlanner
         }
 
         internal StationOutletPlan PlanOutlet(StationComponent station,ItemProto belt,Vector3 origin,
+            Vector3 toward,float reach,bool ore)
+        {
+            StationOutletPlan result=null;
+            TrySites(()=> (result=StationSpur(station,belt,origin,toward,reach,ore))!=null);
+            return result;
+        }
+
+        private StationOutletPlan StationSpur(StationComponent station,ItemProto belt,Vector3 origin,
             Vector3 toward,float reach,bool ore)
         {
             PlanetFactory factory = planet.factory;
@@ -1736,6 +1939,14 @@ namespace DspLayoutPlanner
         // outlet and native clearance checks as the initial refinery.
         internal AutoBuilder ExtendSibling(Player worker,SurfaceOutlet source,SurfaceOutlet[] known)
         {
+            AutoBuilder result=null;
+            if (source.ItemId==1114 && FactoryStock.OilServed(planet.factory,source.EntityId)) return null;
+            TrySites(()=> (result=ExtendSiblingSites(worker,source,known))!=null);
+            return result;
+        }
+
+        private AutoBuilder ExtendSiblingSites(Player worker,SurfaceOutlet source,SurfaceOutlet[] known)
+        {
             var f=planet.factory;
             Vector3 forward,stand;
             float distance, reach=worker.mecha.buildArea-2;
@@ -1757,13 +1968,13 @@ namespace DspLayoutPlanner
                 if (parts==null || tail.output==null) continue;
                 tail.output.inputObjId=source.EntityId;
                 tail.output.inputFromSlot=0;
-                if (!ConstructionClearance.Fits(f,parts)) continue;
+                if (!KeepsMiners(f,parts) || !LandingGround.Fits(f,parts)) continue;
                 var end=parts[parts.Length-1];
                 var more=ExtendIntoTank(end,tank,source.ItemId,new List<BuildPreview>(parts),stand,reach);
                 if (more!=null && end.output!=null)
                 {
                     var pair=parts.Concat(more).ToArray();
-                    if (ConstructionClearance.Fits(f,pair)) { end.paramCount=0; end.parameters=null; parts=pair; }
+                    if (KeepsMiners(f,pair) && LandingGround.Fits(f,pair)) { end.paramCount=0; end.parameters=null; parts=pair; }
                     else { end.output=null; end.outputToSlot=0; }
                 }
                 return new AutoBuilder(parts,stand,LayoutPlanner.ItemName(source.ItemId)+" 부산물 저장 탱크 증설",
@@ -1773,6 +1984,13 @@ namespace DspLayoutPlanner
         }
 
         internal AutoBuilder TurnToTank(Player worker,SurfaceOutlet source,SurfaceOutlet[] known)
+        {
+            AutoBuilder result=null;
+            TrySites(()=> (result=TurnToTankSites(worker,source,known))!=null);
+            return result;
+        }
+
+        private AutoBuilder TurnToTankSites(Player worker,SurfaceOutlet source,SurfaceOutlet[] known)
         {
             var f=planet.factory;
             Vector3 forward,stand;
@@ -1792,7 +2010,7 @@ namespace DspLayoutPlanner
                 if (parts==null || tail.output==null) continue;
                 tail.output.inputObjId=source.EntityId;
                 tail.output.inputFromSlot=0;
-                if (ConstructionClearance.Fits(f,parts))
+                if (KeepsMiners(f,parts) && LandingGround.Fits(f,parts))
                     return new AutoBuilder(parts,stand,LayoutPlanner.ItemName(1120)+" H2 reserve",
                         known,0.1,beltSource:source) { MatrixProduction=true };
             }
@@ -2057,6 +2275,421 @@ namespace DspLayoutPlanner
                 (GravityRouting ? ", routeChecks="+rejectedSpans+"/"+reroutedSpans : "");
         }
 
+        // Cached per factory. Only an open vein miner has an approach to protect.
+        internal sealed class MineExit
+        {
+            internal int Id, Slot, Heading, Attempts, FailedAt;
+            internal Vector3 Position;
+            internal Quaternion Rotation;
+            internal Cell Start;
+            internal Vector3[] Keep;
+            internal long Full=-1, Retry, Logged=-1;
+            internal bool Cooling;
+            internal int[] Shared;
+            internal bool Declined, Told;
+
+            internal bool Ready(PlanetFactory f)
+            {
+                if(Attempts<2) return true;
+                if(!Cooling && GameMain.gameTick<Retry) return false;
+                if(GameMain.gameTick<Retry && !GroundNews.Touched(f,FailedAt,Position,14))
+                {
+                    FailedAt=GroundNews.Revision(f);
+                    return false;
+                }
+                Attempts=0;
+                return true;
+            }
+
+            internal void Attempt(PlanetFactory f)
+            {
+                Attempts++;
+                Cooling=false;
+                FailedAt=GroundNews.Revision(f);
+                Retry=GameMain.gameTick+216000;
+            }
+        }
+
+        private sealed class MinerBook
+        {
+            internal readonly Dictionary<int,MineExit> Known=new Dictionary<int,MineExit>();
+            internal readonly List<MineExit> Open=new List<MineExit>();
+            internal int Revision=-1,Terrain,Cursor,Deposits;
+            internal long Observed=-1;
+        }
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<PlanetFactory,MinerBook> miners=
+            new System.Runtime.CompilerServices.ConditionalWeakTable<PlanetFactory,MinerBook>();
+
+        internal static bool MineWork(PlanetFactory f)
+        {
+            var worker=AutomationActor.Current;
+            var owner=RemoteIndustry.Current;
+            return AutomationActor.IsCompanion && worker!=null && MineSurface(f) && worker.factory==f &&
+                worker.package!=null && worker.package.grids!=null && f.powerSystem!=null && f.entityConnPool!=null &&
+                AutomationActor.Planet==f.planet && !worker.sailing && worker.isAlive && !RemoteIndustry.Visiting(worker) &&
+                (owner==null || !owner.PendingRemote && (owner.CollectionInterrupted==null || !owner.CollectionInterrupted()) &&
+                    (owner.LocalRoutes.Blocks==null || !owner.LocalRoutes.Blocks.HasWish));
+        }
+
+        private static bool SameMiner(PlanetFactory f,MineExit x)
+        {
+            if(x.Id<=0 || !GroundNews.Live(f,x.Id)) return false;
+            var e=f.entityPool[x.Id];
+            return e.minerId>0 && e.pos.Equals(x.Position) && e.rot.Equals(x.Rotation);
+        }
+
+        private static MinerBook MineBook(PlanetFactory f)
+        {
+            var book=miners.GetOrCreateValue(f);
+            var s=f.factorySystem;
+            int revision=GroundNews.Revision(f),terrain=GroundNews.Terrain(f);
+            if(book.Revision==revision && book.Terrain==terrain && book.Cursor==s.minerCursor && book.Deposits==f.veinCount)
+                return book;
+            book.Open.Clear();
+            foreach(var id in book.Known.Keys.ToArray())
+                if(!SameMiner(f,book.Known[id])) book.Known.Remove(id);
+            for(int i=1;i<s.minerCursor;i++)
+            {
+                var m=s.minerPool[i];
+                if(m.id!=i || m.type!=EMinerType.Vein || m.entityId<=0 || !GroundNews.Live(f,m.entityId)) continue;
+                var e=f.entityPool[m.entityId];
+                if(e.minerId!=i || e.stationId!=0) continue;
+                MineExit x;
+                book.Known.TryGetValue(e.id,out x);
+                if(m.insertTarget!=0 || m.veinCount<=0 || m.veins==null)
+                {
+                    if(x!=null) x.Full=-1;
+                    continue;
+                }
+                if(f.veinPool==null || !m.veins.Take(m.veinCount).Any(v=>v>0 && v<f.veinCursor &&
+                    f.veinPool[v].id==v && f.veinPool[v].amount>0)) continue;
+                if(x==null) book.Known[e.id]=x=new MineExit { Id=e.id,Position=e.pos,Rotation=e.rot };
+                if(x.Keep==null || terrain!=book.Terrain || GroundNews.Touched(f,book.Revision,e.pos,14))
+                    ReserveMine(f,x,e);
+                book.Open.Add(x);
+            }
+            book.Revision=revision; book.Terrain=terrain; book.Cursor=s.minerCursor; book.Deposits=f.veinCount;
+            return book;
+        }
+
+        private static void ReserveMine(PlanetFactory f,MineExit x,EntityData e)
+        {
+            x.Keep=new Vector3[0];
+            x.Slot=-1;
+            var item=LDB.items.Select(e.protoId);
+            if(item==null || item.prefabDesc==null || item.prefabDesc.portPoses==null) return;
+            var grid=new Grid(f.planet,e.pos);
+            var ports=item.prefabDesc.portPoses;
+            for(int i=0;i<ports.Length;i++)
+            {
+                var port=ports[i];
+                var lip=e.pos+e.rot*port.position;
+                Cell start; int heading;
+                if(!grid.TryPort(lip,e.rot*port.forward,out start,out heading))
+                {
+                    if(i==0) x.Keep=new[]{lip,grid.World(start),grid.World(Grid.Step(start,heading))};
+                    continue;
+                }
+                x.Slot=i; x.Start=start; x.Heading=heading;
+                var p=grid.World(start);
+                x.Keep=new[]{lip,p,grid.World(Grid.Step(start,heading))};
+                bool second=false;
+                // Keep one actual continuation, including the two tiles SpurClear checks.
+                foreach(int h in OutletHeadings(heading))
+                {
+                    var end=Grid.Step(start,h);
+                    if(!FreeStep(f,grid,start,end)) continue;
+                    var q=grid.World(end);
+                    if(!second) { x.Keep[2]=q; second=true; }
+                    if(ClearLead(h,true,(a,b)=>{
+                        var first=Grid.Step(end,a);
+                        var next=Grid.Step(first,b);
+                        if(!FreeStep(f,grid,end,first) || !FreeStep(f,grid,first,next)) return false;
+                        x.Keep=new[]{lip,p,q,grid.World(first),grid.World(next)};
+                        return true;
+                    })) return;
+                }
+                return;
+            }
+        }
+
+        private static int[] OutletHeadings(int h) { return new[]{h,(h+1)&3,(h+3)&3}; }
+
+        private static bool FreeStep(PlanetFactory f,Grid grid,Cell a,Cell b)
+        {
+            if(!grid.Contains(b) || !grid.Neighbors(a,b)) return false;
+            Vector3 p=grid.World(b);
+            const int mask=(1<<(int)Layer.BuildingCollider)|(1<<(int)Layer.Vein)|(1<<(int)Layer.Prebuild);
+            var center=p+p.normalized*.4f;
+            return SurfaceGround.CarriesBelt(f.planet,p) && LandingGround.BeltFits(f,center,0) &&
+                !ConstructionClearance.CheckSphere(center,.48f,mask,QueryTriggerInteraction.Collide);
+        }
+
+        private static bool MineSurface(PlanetFactory f)
+        {
+            return AutomationActor.IsCompanion && f!=null && f.planet!=null && f.planet==AutomationActor.Planet &&
+                f.planet.aux!=null && f.factorySystem!=null && f.factorySystem.minerPool!=null && f.entityPool!=null;
+        }
+
+        internal static void ObserveMiners(PlanetFactory f,long tick)
+        {
+            if(!MineSurface(f) || !ConstructionClearance.PoolsValid(f)) return;
+            var book=MineBook(f);
+            foreach(var x in book.Open)
+            {
+                if(!SameMiner(f,x) || f.entityPool[x.Id].minerId>=f.factorySystem.minerCursor)
+                { book.Revision=-1; continue; }
+                if(x.Attempts>=2 && x.FailedAt!=book.Revision) x.Ready(f);
+                var m=f.factorySystem.minerPool[f.entityPool[x.Id].minerId];
+                if(m.insertTarget!=0 || m.veinCount<=0) book.Revision=-1;
+                if(m.productCount<50 || m.insertTarget!=0 || m.veinCount<=0) x.Full=-1;
+                else if(x.Full<0 || book.Observed<tick-1 || book.Observed>tick) x.Full=tick;
+            }
+            book.Observed=tick;
+        }
+
+        private static bool SharedReady(PlanetFactory f,MineExit x)
+        {
+            return x!=null && !x.Declined && PlayerStock.FromPlayer!=PlayerStock.Policy.None &&
+                x.Full>=0 && GameMain.gameTick-x.Full>=36000 && SameMiner(f,x) &&
+                f.factorySystem.minerPool[f.entityPool[x.Id].minerId].productCount>=50;
+        }
+
+        internal static bool SharedCut(PlanetFactory f,int id)
+        {
+            MinerBook book;
+            MineExit x;
+            return f!=null && miners.TryGetValue(f,out book) && book.Known.TryGetValue(id,out x) && x.Declined;
+        }
+
+        internal static bool SharedLane(PlanetFactory f,int id,int[] parts)
+        {
+            MineExit x;
+            if(!MineSurface(f) || f.cargoTraffic==null || !MineBook(f).Known.TryGetValue(id,out x) ||
+                x.Declined || !SameMiner(f,x) || !FactoryStock.Foreign(f,id) ||
+                PlayerStock.FromPlayer==PlayerStock.Policy.None || parts==null || parts.Length==0) return false;
+            int next=f.factorySystem.minerPool[f.entityPool[id].minerId].insertTarget;
+            var traffic=f.cargoTraffic;
+            foreach(int part in parts)
+            {
+                if(part<=0 || next!=part || !GroundNews.Live(f,part) || FactoryStock.Generation(f,part)<=0) return false;
+                int belt=f.entityPool[part].beltId;
+                if(belt<=0 || belt>=traffic.beltCursor || traffic.beltPool[belt].entityId!=part) return false;
+                int output=traffic.beltPool[belt].outputId;
+                if(output<0 || output>=traffic.beltCursor) return false;
+                next=output>0 ? traffic.beltPool[output].entityId : 0;
+            }
+            return next==0;
+        }
+
+        internal static void ShareMine(PlanetFactory f,int id,int ore,int[] parts)
+        {
+            MineExit x;
+            if(!MineBook(f).Known.TryGetValue(id,out x) || x.Declined || !SameMiner(f,x)) return;
+            x.Shared=parts;
+            x.Full=-1;
+            if(!x.Told) CompanionNews.Tell("coop.use",ore);
+            x.Told=true;
+        }
+
+        internal static void MineRemoved(PlanetFactory f,int id)
+        {
+            MinerBook b;
+            if(f==null || id<=0 || !miners.TryGetValue(f,out b)) return;
+            b.Known.Remove(id);
+            foreach(var x in b.Known.Values)
+                if(x.Shared!=null && Array.IndexOf(x.Shared,id)>=0) { x.Declined=true; x.Shared=null; }
+            b.Revision=-1;
+        }
+
+        internal static void MineRecords(PlanetFactory f,BlockRecord root,bool load)
+        {
+            if(f==null || root==null) return;
+            try
+            {
+                MinerBook b;
+                if(load)
+                {
+                    foreach(var r in root.All("sharedMiner"))
+                    {
+                        if(r.I.Length<2 || r.D.Length!=7) continue;
+                        var x=new MineExit { Id=r.I[0],Told=true,Declined=r.I[1]!=0,Shared=r.I.Skip(2).ToArray(),
+                            Position=r.Point(),Rotation=new Quaternion((float)r.D[3],(float)r.D[4],(float)r.D[5],(float)r.D[6]) };
+                        if(!SameMiner(f,x)) continue;
+                        b=miners.GetOrCreateValue(f);
+                        MineExit prior;
+                        if(!b.Known.TryGetValue(x.Id,out prior) || !prior.Told || x.Declined) b.Known[x.Id]=x;
+                        b.Revision=-1;
+                    }
+                }
+                else if(miners.TryGetValue(f,out b))
+                {
+                    root.Children.RemoveAll(r=>r.Key=="sharedMiner");
+                    foreach(var x in b.Known.Values)
+                    {
+                        if(!x.Declined && !x.Told || !SameMiner(f,x)) continue;
+                        var r=root.Add("sharedMiner",new[]{x.Id,x.Declined ? 1 : 0}.Concat(x.Shared ?? new int[0]).ToArray());
+                        var p=x.Position; var q=x.Rotation;
+                        r.D=new double[]{p.x,p.y,p.z,q.x,q.y,q.z,q.w};
+                    }
+                }
+            }
+            catch(Exception error) { BlockRecord.Drop("shared miner "+error.Message); }
+        }
+
+        // A second search is local to the job that exhausted its alternatives.
+        // Never leave a relaxed reservation in force across an iterator yield.
+        internal sealed class OutletSurvey
+        {
+            internal bool Relax;
+            internal int Refused;
+            internal readonly HashSet<int> Yielded=new HashSet<int>();
+        }
+        [ThreadStatic] internal static OutletSurvey SurveyingExits;
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<BuildPreview,HashSet<MineExit>> concessions=
+            new System.Runtime.CompilerServices.ConditionalWeakTable<BuildPreview,HashSet<MineExit>>();
+
+        // Only unpaid block plans recheck reservations on load. Bind each
+        // concession to the exact preview and to the unchanged miner.
+        internal static void PlanExits(PlanetFactory f,BuildPreview[] parts,BlockRecord record,bool load)
+        {
+            try
+            {
+                if(load)
+                {
+                    foreach(var row in record.All("minerExit"))
+                    {
+                        if(row.I.Length!=1 || row.T.Length!=1 || row.T[0]<0 || row.T[0]>=parts.Length ||
+                            !FactoryStock.ValidProof(f,row)) continue;
+                        int id=row.I[0];
+                        var book=miners.GetOrCreateValue(f);
+                        MineExit x;
+                        if(!book.Known.TryGetValue(id,out x) || !SameMiner(f,x))
+                        {
+                            var e=f.entityPool[id];
+                            if(e.minerId<=0) continue;
+                            book.Known[id]=x=new MineExit { Id=id,Position=e.pos,Rotation=e.rot };
+                            book.Revision=-1;
+                        }
+                        concessions.GetOrCreateValue(parts[row.T[0]]).Add(x);
+                    }
+                    return;
+                }
+                for(int i=0;i<parts.Length;i++)
+                {
+                    HashSet<MineExit> granted;
+                    if(!concessions.TryGetValue(parts[i],out granted)) continue;
+                    foreach(var x in granted)
+                    {
+                        if(!SameMiner(f,x)) continue;
+                        var row=record.Add("minerExit",x.Id);
+                        row.T=new long[]{i};
+                        row.Bytes=FactoryStock.Proof(f,row.I);
+                    }
+                }
+            }
+            catch(Exception error) { BlockRecord.Drop("miner exit "+error.Message); }
+        }
+
+        internal static bool TrySites(Func<bool> find)
+        {
+            if(SurveyingExits!=null || !AutomationActor.IsCompanion) return find();
+            var survey=new OutletSurvey();
+            try
+            {
+                SurveyingExits=survey;
+                if(find()) return true;
+                if(survey.Refused==0) return false;
+                survey.Relax=true;
+                return find();
+            }
+            finally { SurveyingExits=null; }
+        }
+
+        internal static IEnumerable<T> SurveySites<T>(IEnumerable<T> sites,Func<bool> retry=null)
+        {
+            var survey=new OutletSurvey();
+            for(;;)
+            {
+                using(var it=sites.GetEnumerator())
+                for(;;)
+                {
+                    bool more;
+                    var prior=SurveyingExits;
+                    try
+                    {
+                        SurveyingExits=prior ?? survey;
+                        more=it.MoveNext();
+                    }
+                    catch(ProductionSiteUnavailable error)
+                    {
+                        if(survey.Refused==0 || survey.Relax || error is StagedPowerRequired ||
+                            error is DistrictRowRequired) throw;
+                        break;
+                    }
+                    finally { SurveyingExits=prior; }
+                    if(!more)
+                    {
+                        if(survey.Relax || survey.Refused==0 || retry==null || !retry()) yield break;
+                        break;
+                    }
+                    yield return it.Current;
+                }
+                survey.Relax=true;
+            }
+        }
+
+        private static bool Refuse(MineExit x,PrefabDesc desc)
+        {
+            if(SurveyingExits!=null) SurveyingExits.Refused=x.Id;
+            if(x.Logged<0 || GameMain.gameTick-x.Logged>=3600)
+            {
+                Debug.Log("DSP Layout Planner site search: outlet kept free miner="+x.Id+" refused="+
+                    (desc.isBelt ? "belt" : desc.isPowerNode ? "power" : "facility"));
+                x.Logged=GameMain.gameTick;
+            }
+            return false;
+        }
+
+        internal static bool ClearMiner(PlanetFactory f,PrefabDesc desc,Vector3 pos)
+        {
+            if(!MineSurface(f) || SurveyingExits!=null && SurveyingExits.Relax) return true;
+            float safe=Clearance(desc)+.36f;
+            foreach(var x in MineBook(f).Open)
+                foreach(var tile in x.Keep)
+                    if((pos-tile).sqrMagnitude<safe*safe) return Refuse(x,desc);
+            return true;
+        }
+
+        internal static bool KeepsMiners(PlanetFactory f,BuildPreview[] parts,int turning=0)
+        {
+            if(!MineSurface(f) || parts==null) return true;
+            foreach(var x in MineBook(f).Open)
+            {
+                if(x.Id==turning) continue;
+                foreach(var p in parts)
+                {
+                    if(p==null || p.desc==null) continue;
+                    float safe=Clearance(p.desc)+.36f;
+                    foreach(var tile in x.Keep)
+                    {
+                        if((p.lpos-tile).sqrMagnitude>=safe*safe &&
+                            (!p.desc.isInserter || (p.lpos2-tile).sqrMagnitude>=safe*safe)) continue;
+                        if(parts.Any(b=>b!=null && b.desc!=null && b.desc.isBelt && b.inputObjId==x.Id)) goto nextMiner;
+                        HashSet<MineExit> prior;
+                        if(concessions.TryGetValue(p,out prior) && prior.Contains(x)) break;
+                        if(SurveyingExits==null || !SurveyingExits.Relax) return Refuse(x,p.desc);
+                        concessions.GetOrCreateValue(p).Add(x);
+                        if(SurveyingExits.Yielded.Add(x.Id))
+                            Debug.Log("DSP Layout Planner site search: outlet yielded miner="+x.Id+" reason=last site");
+                        break;
+                    }
+                }
+                nextMiner:;
+            }
+            return true;
+        }
+
         private sealed class Discharge
         {
             internal SurfaceOutlet Tail;
@@ -2092,6 +2725,7 @@ namespace DspLayoutPlanner
         internal static bool PreservesExits(PlanetFactory f,BuildPreview[] plan)
         {
             List<Discharge> claims;
+            if (!KeepsMiners(f,plan)) return false;
             if (f==null || !exits.TryGetValue(f,out claims) || claims.Count==0 ||
                 !AutomationActor.IsCompanion) return true;
             List<BuildPreview> parts=null;
@@ -2151,6 +2785,105 @@ namespace DspLayoutPlanner
                 source.HasCargo(f)) && source.SelfFed && !source.Finite &&
                 FactoryStock.Generation(f,source.EntityId)>0 && PickupLoad(source.EntityId)==0 &&
                 FactoryStock.Available(f,source);
+        }
+
+        internal bool ProductLeads(BuildPreview[] layout,BuildPreview[] production)
+        {
+            var ends=new HashSet<BuildPreview>();
+            foreach(var arm in layout)
+            {
+                if(!arm.desc.isInserter || arm.output==null || !arm.output.desc.isBelt) continue;
+                var end=arm.output;
+                for(int i=0;i<production.Length && end.output!=null && end.output.desc.isBelt;i++) end=end.output;
+                if(end.output==null && end.outputObjId==0) ends.Add(end);
+            }
+            if(ends.Count==0) return true;
+            var parts=production.ToList();
+            return ends.All(end=>production.Any(p=>p.input==end) ||
+                !production.Any(p=>p.desc.isBelt && p.output==end) || SpurClear(end,parts) &&
+                Yard(new Grid(planet,end.lpos,Vector3.zero,true),parts,end.lpos)>=60);
+        }
+
+        // A product chest needs a way out as much as the end of a belt does. The way comes back as ghosts of belts,
+        // so that the poles and plants planned after it leave it open. Null: the chest is walled in.
+        internal BuildPreview[] ChestExit(BuildPreview box,BuildPreview[] production)
+        {
+            var poses=box.desc.slotPoses;
+            var belt=LDB.items.Select(2001);
+            if (poses==null || poses.Length==0 || belt==null) return new BuildPreview[0];
+            var parts=production.Where(p=>p!=box).ToList();
+            var grid=new Grid(planet,box.lpos,Vector3.zero,true);
+            var free=new Dictionary<BeltRouting.Cell,bool>();
+            Func<BeltRouting.Cell,bool> open=cell=>IsOpen(cell,grid,free,parts,box.lpos,float.PositiveInfinity) &&
+                OutsideFacility(grid.World(cell),box,.45f);
+            for (int slot=0;slot<poses.Length;slot++)
+            {
+                if (production.Any(p=>p.output==box && p.outputToSlot==slot || p.input==box && p.inputFromSlot==slot)) continue;
+                var socket=box.lpos+box.lrot*poses[slot].position;
+                foreach (var port in BoxFeedPort.Candidates(grid,socket,box.lrot*poses[slot].forward,planet,box.lpos))
+                {
+                    var next=Grid.Step(port.Tile,port.Heading);
+                    if (!grid.Neighbors(port.Tile,next) || !open(port.Tile) || !open(next)) continue;
+                    // A pole between the chest and a tile two or three steps away stands in the arm.
+                    var door=grid.World(port.Tile);
+                    bool longArm=(door-socket).sqrMagnitude>2.5f;
+                    if (longArm && parts.Any(p=>p.desc.isPowerNode && NearSpan(p.lpos,socket,door))) continue;
+                    var back=new Dictionary<BeltRouting.Cell,BeltRouting.Cell>{{port.Tile,port.Tile},{next,port.Tile}};
+                    var line=new Queue<BeltRouting.Cell>();
+                    line.Enqueue(next);
+                    var here=next;
+                    while (line.Count>0 && back.Count<=60)
+                    {
+                        here=line.Dequeue();
+                        for (int d=0;d<4;d++)
+                        {
+                            next=Grid.Step(here,d);
+                            if (back.ContainsKey(next) || !grid.Neighbors(here,next) || !open(next)) continue;
+                            back.Add(next,here); line.Enqueue(next);
+                        }
+                    }
+                    // A dead end is one only for a belt that begins on this tile. From another tile the way may lead across it.
+                    if (back.Count<=60) continue;
+                    var way=new List<BuildPreview>();
+                    if (longArm) way.Add(Preview(belt,(door+socket)*.5f,Quaternion.identity));
+                    while (true)
+                    {
+                        way.Add(Preview(belt,grid.World(here),Quaternion.identity));
+                        if (here.Equals(back[here])) return way.ToArray();
+                        here=back[here];
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static bool NearSpan(Vector3 pos,Vector3 a,Vector3 b)
+        {
+            var d=b-a;
+            float t=Mathf.Clamp01(Vector3.Dot(pos-a,d)/Mathf.Max(.01f,d.sqrMagnitude));
+            return (pos-(a+d*t)).sqrMagnitude<.81f;
+        }
+
+        private int Yard(Grid grid,List<BuildPreview> parts,Vector3 pos)
+        {
+            // IsOpen keeps its answers together with the parts, so every count needs its own table.
+            var free=new Dictionary<BeltRouting.Cell,bool>();
+            var origin=grid.Cell(pos);
+            var seen=new HashSet<BeltRouting.Cell>{origin};
+            var line=new Queue<BeltRouting.Cell>();
+            line.Enqueue(origin);
+            while (line.Count>0 && seen.Count<=60)
+            {
+                var here=line.Dequeue();
+                for (int d=0;d<4;d++)
+                {
+                    var next=Grid.Step(here,d);
+                    if (seen.Contains(next) || !grid.Contains(next) || !grid.Neighbors(here,next) ||
+                        !IsOpen(next,grid,free,parts,pos,float.PositiveInfinity)) continue;
+                    seen.Add(next); line.Enqueue(next);
+                }
+            }
+            return seen.Count-1;
         }
 
         private bool SpurClear(BuildPreview tail,List<BuildPreview> parts)
@@ -2316,7 +3049,20 @@ namespace DspLayoutPlanner
                     break;
                 }
             }
+            if(MineSurface(f) && (SurveyingExits==null || !SurveyingExits.Relax))
+                foreach(var x in MineBook(f).Open)
+                    if(!layout.Any(p=>p.desc.isBelt && p.inputObjId==x.Id))
+                        future.UnionWith(x.Keep);
             inletKeepouts=future.ToArray();
+        }
+
+        private bool ClearInlet(Vector3 point)
+        {
+            if(ClearsApproach(point,inletKeepouts)) return true;
+            if(SurveyingExits!=null && SurveyingExits.Refused==0 && MineSurface(planet.factory))
+                foreach(var x in MineBook(planet.factory).Open)
+                    if(!ClearsApproach(point,x.Keep)) { SurveyingExits.Refused=x.Id; break; }
+            return false;
         }
 
         internal void EndInletSurvey() { inletKeepouts=null; }
@@ -2476,7 +3222,7 @@ namespace DspLayoutPlanner
                     // A snapped socket can be locally free but leave an
                     // illegal final turn. Let the distant search reprice it.
                     if (GravityRouting && feeder!=null &&
-                        !ConstructionClearance.Fits(planet.factory,feeder.Concat(planned).ToArray()))
+                        !LandingGround.Fits(planet.factory,feeder.Concat(planned).ToArray()))
                     {
                         rejectedSpans++;
                         feeder=null;
@@ -2568,8 +3314,9 @@ namespace DspLayoutPlanner
                             stock.Add(new StockFeeder { Storage = transfer[0], Item = item, Count = count, PerMinute = rate,
                                 Upstream = route.Source, Refill = moreTrips, PlannedInput = amount, DeliveryLimit = bounded ? (long?)amount : null,
                                 // The opening shipment stays small. Later trips may fill the bag.
-                                RefillBatch = moreTrips && !localStudyLot && StudyCargo.Parcel(material)>material.StackSize ?
-                                    (int)Math.Min(amount,StudyCargo.Parcel(material)) : 0,
+                                RefillBatch = moreTrips && !localStudyLot && (AutomationActor.IsCompanion ||
+                                    StudyCargo.Parcel(material)>material.StackSize) ?
+                                    (int)Math.Max(count,Math.Min(amount,StudyCargo.Parcel(material))) : 0,
                                 DeliveryMinutes = bounded ? travel / 60 * Math.Ceiling(amount / (double)count) : 0 });
                         }
                     }
@@ -2663,7 +3410,7 @@ namespace DspLayoutPlanner
                     int cells=feeder.Count(p=>p.desc.isBelt);
                     result.OpeningFeeds.Add(new OpeningFeed {Item=item,Cells=cells,Rate=lane.Item2,
                         Head=lane.Item1,Parts=feeder});
-                    if (cells>400) { missingItems.Add(item); break; }
+                    if (cells>LongestFeed) { missingItems.Add(item); break; }
                 }
                 result.BeltHeight = Math.Max(result.BeltHeight, routed.Height);
                 result.Extended = true;
@@ -2726,7 +3473,7 @@ namespace DspLayoutPlanner
             if (depot==null) yield break;
             yield return 0;
             var end=lane.Concat(depot).ToList();
-            if (!ConstructionClearance.Fits(planet.factory,end.ToArray())) yield break;
+            if (!LandingGround.Fits(planet.factory,end.ToArray())) yield break;
             DistantAttempts++;
             foreach(int step in DistantFeed(lane[0],1104,rate,0,end,new HashSet<int>(),new List<StockFeeder>(),null,result))
                 yield return step;
@@ -2852,7 +3599,7 @@ namespace DspLayoutPlanner
                     belts[0].inputFromSlot=0;
                     return belts;
                 };
-                if (source.SharedEnd!=null || only!=null || NewExtractor || CanTurnProcess(source))
+                if (source.SharedEnd!=null || only!=null || NewExtractor || oilTail && item==1114 || CanTurnProcess(source))
                 {
                     // A straight start can be open for two cells but enclosed
                     // beyond them. Also price either level turn at the tail.
@@ -2885,7 +3632,7 @@ namespace DspLayoutPlanner
                         ExtendedRouting && TurnMatrixTail(item,source.SelfFed,source.Finite) &&
                         FactoryStock.Generation(factory,source.EntityId)>0 &&
                         FactoryStock.MatrixPart(factory,source.EntityId) &&
-                        FactoryStock.PickupLoad(factory,source.EntityId)==0 && source.HasCargo(factory))
+                        PickupLoad(source.EntityId)==0 && source.HasCargo(factory))
                     {
                         foreach (int side in new[]{(heading+1)&3,(heading+3)&3})
                         {
@@ -2942,7 +3689,7 @@ namespace DspLayoutPlanner
                     {
                         var key = new KeyValuePair<BeltRouting.Cell, int>(port.Tile, port.Heading);
                         if (ports.ContainsKey(key) || !OutsideFacility(grid.World(port.Tile), shape) || !open(port.Tile)) continue;
-                        var sorter = ExportSorter(box, port.Span, rate);
+                        var sorter = (cubeLink || item==1109 && sharedRates.ContainsKey(box.Entity) ? ExportSorter(box, port.Span, LinkArm(port.Span,rate)) : null) ?? ExportSorter(box, port.Span, rate);
                         if (sorter==null) continue;
                         Func<BuildPreview[],BuildPreview[]> export=belts=>new[] {
                             BoxFeedPort.Export(box.Entity,slot,socket,port.Span,sorter,item,belts[0]) }.Concat(belts).ToArray();
@@ -3159,7 +3906,7 @@ namespace DspLayoutPlanner
             }
             // Search all free inlets together. A failed sweep invalidates
             // only that port. Never authorize a prebuild by distance alone.
-            var bridge=new BeltRouting.BridgeSearch();
+            var bridge=new BeltRouting.BridgeSearch { Ramp=RealRamp(grid) };
             int levels=BeltLevels();
             var clear=FreeAtHeight(grid,free,occupied,levels);
             for (int attempt=0;attempt<(site!=null || localDestination!=null ? 12 : 4) && goals.Count>0;attempt++)
@@ -3203,7 +3950,7 @@ namespace DspLayoutPlanner
                         if (!localExports.TryGetValue(keyStart,out attach)) continue;
                         link=attach(link);
                     }
-                    if (ConstructionClearance.Fits(f,site==null ? link : quote.Site.Concat(link).ToArray()))
+                    if (LandingGround.Fits(f,site==null ? link : quote.Site.Concat(link).ToArray()))
                     { quote.Path=link; yield break; }
                     if(quote.Stats!=null) quote.Stats.Fits++;
                     continue;
@@ -3211,7 +3958,7 @@ namespace DspLayoutPlanner
                 pending.output=link[0];
                 try
                 {
-                    if (ConstructionClearance.Fits(f,occupied.Concat(link).ToArray())) { quote.Path=link; yield break; }
+                    if (LandingGround.Fits(f,occupied.Concat(link).ToArray())) { quote.Path=link; yield break; }
                 }
                 finally { pending.output=null; }
             }
@@ -3309,66 +4056,292 @@ namespace DspLayoutPlanner
         // from the free lab socket so the last two cells form a level pickup.
         internal AutoBuilder StudyTrunk(ResearchLab lab,int item,SurfaceOutlet[] known)
         {
+            AutoBuilder result=null;
+            TrySites(()=> (result=StudyTrunkSites(lab,item,known))!=null);
+            return result;
+        }
+
+        private AutoBuilder StudyTrunkSites(ResearchLab lab,int item,SurfaceOutlet[] known)
+        {
+            return StudyRoutes(lab,item,known,0).FirstOrDefault(job=>job!=null);
+        }
+
+        internal IEnumerable<AutoBuilder> StudyRoutes(ResearchLab lab,int item,SurfaceOutlet[] known,long demand,
+            MatrixBuffers.Input input=null,MallStock.Box restock=null,MallStock.Box source=null)
+        {
+            return FeedRoutes(lab,item,known,demand,input,restock,source,0);
+        }
+
+        internal StationComponent YellowHub;
+        internal bool YellowDelivery, YellowBoxes;
+        // Only from a chest that holds plenty.
+        internal bool FullOnly;
+        private bool CubeSource(MallStock.Box b,int least)
+        {
+            return b.Exports==0 && !FullOnly || b.Stocked(planet.factory,least);
+        }
+
+        // Start outside the recessed socket so that the height search may
+        // turn or climb only after the straight, station-attached prefix.
+        private void YellowPorts(Grid grid,ItemProto belt,Func<Cell,bool> open,
+            Dictionary<KeyValuePair<Cell,int>,Func<BuildPreview[],BuildPreview[]>> starts)
+        {
             var f=planet.factory;
-            var target=f.entityPool[lab.Entity];
-            if (!lab.Working() || FactoryStock.Generation(f,target.id)<=0 ||
-                LabStack.BaseEntity(f,target.id)!=target.id || inserters.Length==0) return null;
+            var e=f.entityPool[YellowHub.entityId];
+            var tower=Preview(LDB.items.Select(e.protoId),e.pos,e.rot);
+            for(int i=0;i<tower.desc.portPoses.Length;i++)
+            {
+                if(!LocalInputFree(f,YellowHub,i)) continue;
+                var pose=tower.desc.portPoses[i];
+                Cell tile; int dir;
+                if(!grid.TryPort(e.pos+e.rot*pose.position,e.rot*pose.forward,out tile,out dir)) continue;
+                var socket=SocketCells(grid,tile,dir,tower);
+                var lead=new List<Cell>();
+                do
+                {
+                    if(!GroundBeltClear(grid.World(tile),socket.Contains(tile) ? e.id : 0)) break;
+                    lead.Add(tile);
+                    tile=Grid.Step(tile,dir);
+                } while(grid.Contains(tile) && (socket.Contains(tile) || lead.Count<2));
+                if(lead.Count<2 || socket.Contains(tile) || !open(tile)) continue;
+                int port=i;
+                starts[new KeyValuePair<Cell,int>(tile,dir)]=lane=>{
+                    var prefix=MakeBelt(belt,lane[0],lead.ToArray(),grid);
+                    prefix[0].inputObjId=e.id;
+                    prefix[0].inputFromSlot=port;
+                    return prefix.Concat(lane).ToArray();
+                };
+            }
+        }
+
+        // With a machine the belt starts only at an open tail, never at a box.
+        internal IEnumerable<AutoBuilder> FeedRoutes(ResearchLab lab,int item,SurfaceOutlet[] known,long demand,
+            MatrixBuffers.Input input,MallStock.Box restock,MallStock.Box source,int machine)
+        {
+            var f=planet.factory;
+            if (f==null || f!=player.factory || inserters.Length==0 || input!=null && !input.Intact() ||
+                machine<=0 && lab==null && input==null && restock==null ||
+                restock!=null && restock.Find(f)==null || lab!=null && (!lab.Working() ||
+                LabStack.BaseEntity(f,lab.Entity)!=lab.Entity)) yield break;
+            var target=f.entityPool[machine>0 ? machine : restock!=null ? restock.Entity : input!=null ? input.Box.id :
+                item>=6003 && lab.SharedDepot() ? lab.StorageEntity : lab.Entity];
+            long paid=FactoryStock.Generation(f,target.id);
+            if (paid<=0) yield break;
+            int reader=machine>0 ? machine : restock!=null ? restock.Entity : input!=null ? input.Machine.id : lab.Entity;
+            relieved=input!=null ? target.id : 0;
+            pickupLoads.Clear();
+            Func<int,bool> freePort=slot=>{
+                if (FactoryStock.Generation(f,target.id)!=paid) return false;
+                if (machine>0) return MatrixBuffers.OpenInlet(f,machine,item,slot);
+                if (restock!=null) return restock.Find(f)!=null && restock.FreePort(f,slot) &&
+                    !MatrixBuffers.FedBox(f,target.id,item,2);
+                if (lab!=null) return lab.FreeInlet(target.id,slot);
+                if (!input.Intact() || MatrixBuffers.FedBox(f,target.id,item)) return false;
+                bool output; int other,otherSlot;
+                f.ReadObjectConn(target.id,slot,out output,out other,out otherSlot);
+                return other==0;
+            };
             var belt=MiningBelt();
             Vector3 stand; float walked;
-            if (belt==null || !SurfaceGround.TryApproach(planet,player.position,target.pos,7,out stand,out walked)) return null;
+            if (belt==null || !SurfaceGround.TryApproach(planet,player.position,target.pos,7,out stand,out walked)) yield break;
             var shape=Preview(LDB.items.Select(target.protoId),target.pos,target.rot);
             boxFeeds.Clear();
-            foreach (var b in MallStock.In(f).Where(b=>b.Item==item && b.Exports==0 && b.Find(f)!=null &&
-                FactoryStock.Generation(f,b.Entity)>0 && (b.PickupCount(f)>=5 || FactoryStock.BoxRate(f,b.Entity)>0)))
-                boxFeeds[b]=1;
-            if (boxFeeds.Count==0) return null;
-            JointRouting=GravityRouting=ExtendedRouting=true;
-            var grid=new Grid(planet,target.pos);
-            var slots=ResearchPort.Sockets(grid,target.pos,target.rot,shape.desc.slotPoses,
-                i=>lab.FreeInlet(target.id,i),planet);
-            var free=new Dictionary<BeltRouting.Cell,bool>();
-            var occupied=new List<BuildPreview>{shape};
-            var power=new SurfacePower(planet,GameMain.history,stockedStudy:true);
-            int attempts=0;
-            foreach (var port in slots.OrderBy(x=>x.Span))
+            if(YellowHub==null && (YellowSources==null || YellowBoxes))
+            foreach (var b in MallStock.In(f).Where(b=>machine<=0 && b.Item==item && b.Find(f)!=null &&
+                FactoryStock.Generation(f,b.Entity)>0 && (restock!=null ? b.Entity==source.Entity && b.CanBranch(f) :
+                    input==null ? CubeSource(b,200) && (item>=6003 ||
+                    b.PickupCount(f)>=5 || FactoryStock.BoxRate(f,b.Entity)>0) : input.CanDraw(f,b))))
             {
-                var before=Grid.Step(port.Tile,(port.Heading+2)%4);
-                if (!IsOpen(before,grid,free,occupied,stand,24) || !IsOpen(port.Tile,grid,free,occupied,stand,24)) continue;
-                var lane=MakeBelt(belt,null,new[]{before,port.Tile},grid);
-                var head=lane[0]; var tail=lane[1];
-                tail.lrot=tail.lrot2=head.lrot;
-                var arm=MatrixSorter(tail.lpos,port.Socket,port.Span,item,1);
-                arm.input=tail; arm.inputFromSlot=-1; arm.outputObjId=target.id; arm.outputToSlot=port.Slot;
-                var plan=new List<BuildPreview>{head,tail,arm};
-                var route=new Grid(planet,head.lpos,tail.lpos-head.lpos,true,LinkExtent);
-                if (route.Cell(tail.lpos).X<=0) continue;
-                var ground=new Dictionary<BeltRouting.Cell,bool>();
-                Func<BeltRouting.Cell,bool> open=c=>IsOpen(c,route,ground,plan,head.lpos,float.PositiveInfinity);
-                var goals=InletApproach(route,head,plan,open);
-                if (goals==null) continue;
-                var ports=DistantPorts(route,item,1,1,new HashSet<int>(),new List<StockFeeder>(),open,false);
-                if (ports.Count==0) continue;
-                var feed=new RoutedFeed();
-                if (++attempts>10) break;
-                foreach (var step in ConnectOverGround(route,head,plan,ports,open,goals,feed)) { }
-                if (feed.Parts==null || feed.Parts.Length>360 || !feed.Parts[0].desc.isInserter) continue;
-                var link=feed.Parts.Concat(plan).ToArray();
-                long draw; int cost;
-                var poles=power.Plan(link,target.pos,stand,player.mecha.buildArea-2,out draw,out cost);
-                if (poles==null) continue;
-                var parts=poles.Concat(link).ToArray();
-                if (!ConstructionClearance.Fits(f,parts)) continue;
-                var id=link[0].inputObjId;
-                long generation=FactoryStock.Generation(f,id);
-                Debug.Log("DSP Layout Planner site search: study tick="+GameMain.gameTick+" belt="+item+
-                    " box="+id+" lab="+lab.Entity+" length="+link.Length);
-                return new AutoBuilder(parts,stand,"Research supply",known,1,stockItem:item,researchInlet:lab)
-                    { StockedStudyPower=true, AsQuoted=true, CheckDedicatedExport=b=>b.Entity==id && b.Item==item &&
-                        b.Exports==0 && FactoryStock.Generation(f,id)==generation };
+                boxFeeds[b]=1;
+                if(input!=null && input.FromFull(f,b,60) || restock!=null && b.Exports>0 ||
+                    input==null && restock==null && b.Exports>0 && b.Stocked(f,200)) sharedRates[b.Entity]=MatrixBuffers.Input.FullDraw;
             }
+            // A second belt from the same chest brings nothing new, and it takes the last free side that
+            // another chest could use.
+            if (lab!=null && boxFeeds.Count>0 && MatrixBuffers.FedBox(f,target.id,item,1,target.labId>0))
+            {
+                var linked=StudySurplus.LinkedBoxes(f,target.id,item);
+                if (!FullOnly || boxFeeds.Keys.Any(b=>!linked.Contains(b.Entity)))
+                    foreach (var b in boxFeeds.Keys.Where(b=>linked.Contains(b.Entity)).ToArray())
+                    {
+                        boxFeeds.Remove(b);
+                        sharedRates.Remove(b.Entity);
+                    }
+            }
+            if (YellowHub==null && boxFeeds.Count==0 && outlets.Length==0) yield break;
+            var quoted=boxFeeds.Keys.Select(b=>b.Entity).Concat(outlets.Select(o=>o.EntityId)).Distinct()
+                .ToDictionary(id=>id,id=>FactoryStock.Generation(f,id));
+            JointRouting=GravityRouting=ExtendedRouting=true;
+            cubeLink=true;
+            // The grid snaps latitude crossings along its central meridian.
+            // A blocked crossing at the lab can be open at the source.
+            if(YellowHub!=null) quoted[YellowHub.entityId]=FactoryStock.Generation(f,YellowHub.entityId);
+            var origin=YellowHub!=null ? f.entityPool[YellowHub.entityId].pos : boxFeeds.Count>0 ? f.entityPool[boxFeeds.Keys.First().Entity].pos : outlets[0].Position;
+            int attempts=0,paths=0,fit=0,powered=0,ports=0,ends=0,refused=0;
+            int miners=0,poled=0,gone=0;
+            foreach (var center in new[]{target.pos,origin})
+            {
+                var grid=new Grid(planet,center,Vector3.zero,true,LinkExtent);
+                var occupied=new List<BuildPreview>{shape};
+                var free=new Dictionary<Cell,bool>();
+                // Places that the last test refused, only known in this grid.
+                ForgetRefusals(grid);
+                var shut=new HashSet<Cell>();
+                int again=0;
+                Func<Cell,bool> open=c=>!shut.Contains(c) && IsOpen(c,grid,free,occupied,target.pos,float.PositiveInfinity);
+                var slots=ResearchPort.Sockets(grid,target.pos,target.rot,shape.desc.slotPoses,freePort,planet);
+                var goals=EligiblePorts(slots.Where(p=>open(p.Tile)).OrderBy(p=>p.Span).ToArray(),1,
+                    inserters.Max(i=>LayoutPlanner.SorterPerMinute(i,1)));
+                var starts=DistantPorts(grid,item,1,1,new HashSet<int>(),new List<StockFeeder>(),open,false);
+                if(YellowHub!=null) YellowPorts(grid,belt,open,starts);
+                var power=new SurfacePower(planet,GameMain.history,stockedStudy:true);
+                var bridge=new BeltRouting.BridgeSearch { Ramp=RealRamp(grid) };
+                ports+=starts.Count; ends+=goals.Count;
+                // One search across all free sockets. Do not exhaust the budget
+                // on ten approaches to the same side of a crowded tower.
+                bool alternate=false,bridgesOnly=false;
+                while (starts.Count>0 && goals.Count>0 && attempts<10)
+                {
+                    attempts++;
+                    yield return null;
+                    var profile=new BeltRouting.HeightRoute();
+                    var targets=new BeltRouting.HeightGoals(goals.Keys);
+                    int levels=BeltLevels();
+                    if (!alternate)
+                        foreach (int step in bridge.Steps(starts.Keys,targets,FreeAtHeight(grid,open,occupied,levels),
+                            grid.Neighbors,levels,LearnedPatterns.RampSteps,48000,profile)) yield return null;
+                    if (levels!=BeltLevels()) profile.Cells=null;
+                    if (profile.Cells==null)
+                        foreach (int step in FindProfile(grid,occupied,open,starts.Keys,targets,alternate ? 18000 : 64000,profile)) yield return null;
+                    // Forty-eight thousand states are a small yard. The way around a whole factory needs more.
+                    if (profile.Cells==null && !alternate && levels==BeltLevels())
+                    {
+                        foreach (int step in bridge.Steps(starts.Keys,targets,FreeAtHeight(grid,open,occupied,levels),
+                            grid.Neighbors,levels,LearnedPatterns.RampSteps,240000,profile)) yield return null;
+                        if (levels!=BeltLevels()) profile.Cells=null;
+                        if (profile.Cells!=null)
+                            Debug.Log("DSP Layout Planner site search: long way found tick="+GameMain.gameTick+" item="+item+
+                                " to="+target.id+" cells="+profile.Cells.Length);
+                    }
+                    var route=profile.Cells;
+                    if (route==null || route.Length<2)
+                    {
+                        if (!alternate) break;
+                        bridgesOnly=true;
+                        alternate=false;
+                        continue;
+                    }
+                    alternate=!bridgesOnly && !alternate;
+                    paths++;
+                    int end=route.Length-1;
+                    var last=new KeyValuePair<Cell,int>(route[end],BeltRouting.Heading(
+                        route[end].X-route[end-1].X,route[end].Y-route[end-1].Y));
+                    var first=new KeyValuePair<Cell,int>(route[0],BeltRouting.Heading(
+                        route[1].X-route[0].X,route[1].Y-route[0].Y));
+                    ResearchPort.Endpoint port;
+                    Func<BuildPreview[],BuildPreview[]> attach;
+                    if (!goals.TryGetValue(last,out port) || !starts.TryGetValue(first,out attach)) break;
+                    goals.Remove(last);
+                    if (route.Length>LongestFeed || !freePort(port.Slot)) continue;
+                    var lane=MakeProfile(belt,null,grid,profile);
+                    if (lane==null)
+                    {
+                        // The free end is not at fault. Search again without this ramp.
+                        if (again>=6 || !AvoidRamp(belt,grid,profile)) { starts.Remove(first); continue; }
+                        goals[last]=port;
+                        again++; refused++; attempts--;
+                        continue;
+                    }
+                    FaceOut(lane);
+                    var tail=lane[end];
+                    var arm=MatrixSorter(tail.lpos,port.Socket,port.Span,item,LinkArm(port.Span,1));
+                    arm.input=tail; arm.inputFromSlot=-1; arm.outputObjId=target.id; arm.outputToSlot=port.Slot;
+                    var link=attach(lane).Concat(new[]{arm}).ToArray();
+                    if (YellowHub!=null && (link.Length-1>LongestFeed || !LocalInputFree(f,YellowHub,link[0].inputFromSlot))) continue;
+                    if (!LandingGround.Fits(f,link))
+                    {
+                        // Find the first part that is refused, then search around it.
+                        int sound=0,bad=link.Length;
+                        while (again<6 && bad-sound>1)
+                        {
+                            yield return null;
+                            int middle=(sound+bad)/2;
+                            if (LandingGround.Fits(f,link.Take(middle).ToArray())) sound=middle; else bad=middle;
+                        }
+                        int at=again<6 ? Array.IndexOf(lane,link[bad-1]) : -1;
+                        if (at<=0 || at>=end || !(profile.Rise[at]>0 ? refusedRise : shut).Add(route[at]))
+                        {
+                            if (at<end && (again>=6 || link[bad-1]!=arm)) starts.Remove(first);
+                            continue;
+                        }
+                        goals[last]=port;
+                        again++; refused++; attempts--;
+                        continue;
+                    }
+                    fit++;
+                    long draw; int cost;
+                    var poles=power.Plan(link,target.pos,stand,player.mecha.buildArea-2,out draw,out cost);
+                    if (poles==null) continue;
+                    powered++;
+                    var parts=poles.Concat(link).ToArray();
+                    if (!KeepsMiners(f,parts)) { miners++; continue; }
+                    if (!LandingGround.Fits(f,parts)) { poled++; continue; }
+                    var id=link[0].inputObjId;
+                    long generation;
+                    gone++;
+                    if (!quoted.TryGetValue(id,out generation) || generation<=0 || FactoryStock.Generation(f,id)!=generation) continue;
+                    if (link[0].desc.isInserter && !MallStock.In(f).Any(b=>b.Entity==id && b.Item==item && b.Find(f)!=null &&
+                        (restock!=null ? b.Entity==source.Entity && b.CanBranch(f) : input==null ? CubeSource(b,60) &&
+                        (item>=6003 || b.PickupCount(f)>=5 || FactoryStock.BoxRate(f,b.Entity)>0) : input.CanDraw(f,b)) &&
+                        b.FreePort(f,link[0].inputFromSlot))) continue;
+                    // Compare installation and first transit with repeated trips for
+                    // the same studies. A chest can serve every attached stack.
+                    double distance=SurfaceGround.ArcLength(planet,f.entityPool[id].pos,target.pos);
+                    double minutes=(walked+distance)/Math.Max(1,player.mecha.walkSpeed)/60+
+                        link.Length*(.5/60+1/LayoutPlanner.BeltPerMinute(belt));
+                    double trips=Math.Ceiling(demand/(double)ResearchSupply.DeliveryBatch);
+                    double saving=trips*(2*distance/Math.Max(1,player.mecha.walkSpeed)+2)/60;
+                    if (lab!=null && demand>0 && minutes>saving) continue;
+                    Debug.Log("DSP Layout Planner site search: study tick="+GameMain.gameTick+" belt="+item+
+                        " box="+id+" lab="+reader+" length="+link.Length+" to="+target.id+
+                        " setup="+minutes.ToString("F1")+" trips="+saving.ToString("F1")+" refused="+refused+
+                        " arm="+arm.item.ID+"/"+port.Span+(link[0].desc.isInserter ? " from="+link[0].item.ID+"/"+link[0].parameters[0] : ""));
+                    var job=new AutoBuilder(parts,stand,machine>0 ? LayoutPlanner.ItemName(item)+" 공급 벨트" : "연구 공급 벨트",
+                        known,1,stationBeltStart:YellowHub,stockItem:item,researchInlet:lab)
+                        { StockedStudyPower=true, AsQuoted=true, MatrixProduction=machine>0, RelievedInlet=relieved };
+                    if(YellowHub!=null)
+                    {
+                        job.YellowOutlet=link[0];
+                        job.LocalPortReady=()=>FactoryStock.Generation(f,id)==generation && input.Intact() &&
+                            StationFeed.Live(f,YellowHub,YellowHub.id,YellowHub.gid,id) && !StationFeed.HasActive(YellowHub,item);
+                    }
+                    if(YellowSources!=null || YellowDelivery)
+                    {
+                        double metres=0;
+                        foreach(var b in link.Where(x=>x.desc.isBelt && x.output!=null)) metres+=(b.lpos-b.output.lpos).magnitude;
+                        job.YellowDetails=" port="+(YellowHub==null ? -1 : link[0].inputFromSlot)+" box="+target.id+
+                            " distance="+distance.ToString("F0")+" metres="+metres.ToString("F0")+" item="+item+" from="+id;
+                    }
+                    job.CheckDedicatedExport=b=>b.Entity==id && b.Item==item && FactoryStock.Generation(f,id)==generation &&
+                        (job.PaidStudyLink || (restock!=null ? b.CanBranch(f) : input==null ? CubeSource(b,60) : input.FromFull(f,b,20) || input.CanDraw(f,b) &&
+                            CanShareBox(b,link[0].item,link[0].parameters[0],b.SpareExport(FactoryStock.RefillRate(f,id)))));
+                    if (lab==null) job.MatrixInlet=p=>p.outputObjId==target.id && p.filterId==item && freePort(p.outputToSlot);
+                    if(CompanionNews.Listening && AutomationActor.IsCompanion && target.storageId>0 &&
+                        (restock!=null || lab!=null && item>=6003 && item<=6005 && target.id==lab.StorageEntity))
+                        job.MarkStudyInlet(arm,id,generation,target.id,paid,restock!=null);
+                    yield return job;
+                    yield break;
+                }
+            }
+            if(YellowSources!=null || YellowDelivery)
+                Debug.Log("DSP Layout Planner site search: home yellow tick="+GameMain.gameTick+" port=-1 box="+target.id+
+                    " distance="+SurfaceGround.ArcLength(planet,origin,target.pos).ToString("F0")+" metres=0 item="+item+
+                    " result="+(ends==0 ? "no free sorter socket" : ports==0 ? "no start" : paths==0 ? "no path" :
+                    fit==0 ? "clearance or span" : powered==0 ? "power" : "final checks"));
             Debug.Log("DSP Layout Planner site search: study tick="+GameMain.gameTick+" missed="+item+
-                " lab="+lab.Entity+" ports="+attempts);
-            return null;
+                " lab="+reader+" ports="+attempts+" to="+target.id+" starts="+ports+" goals="+ends+
+                " paths="+paths+" fits="+fit+" powered="+powered+" refused="+refused+" last="+miners+"/"+poled+"/"+gone);
+            yield break;
         }
 
         internal AutoBuilder PlanResearchInlet(ResearchLab lab, int item, double demand, SurfaceOutlet[] supplies)
@@ -3605,6 +4578,14 @@ namespace DspLayoutPlanner
             return null;
         }
 
+        private const double LinkRate=90;
+        private bool cubeLink;
+        private double LinkArm(int span,double rate)
+        {
+            if(!AutomationActor.IsCompanion) return rate;
+            return Math.Max(rate,Math.Min(LinkRate,inserters.Max(i=>LayoutPlanner.SorterPerMinute(i,span))));
+        }
+
         private BuildPreview MatrixSorter(Vector3 from, Vector3 to, int span, int item, double rate)
         {
             var sorter = inserters.First(p => LayoutPlanner.SorterPerMinute(p, span) + 0.0001 >= rate);
@@ -3754,11 +4735,41 @@ namespace DspLayoutPlanner
                     continue;
                 int heading = grid.Heading(sourceCell, forward);
                 BeltRouting.Cell start = Grid.Step(sourceCell, heading);
-                if (!grid.Neighbors(sourceCell, start) || !IsOpen(start, grid, free, occupied, approach, reach) ||
+                Func<BeltRouting.Cell, bool> open = cell => !cell.Equals(sourceCell) &&
+                    IsOpen(cell, grid, free, occupied, approach, reach);
+                BeltRouting.Cell[] route = null;
+                int[] sides = { (heading + 1) & 3, (heading + 3) & 3 };
+                if (!grid.Neighbors(sourceCell, start) || !open(start) ||
                     Math.Abs(Maths.SphericalSlopeRatio(outlet.Position, grid.World(start))) > 0.1f)
-                    continue;
-                BeltRouting.Cell[] route = FindRoute(grid, start, heading, goal, cell => !cell.Equals(sourceCell) &&
-                    IsOpen(cell, grid, free, occupied, approach, reach));
+                {
+                    // The companion's own waiting end can leave sideways when
+                    // a later building stands directly in front of it.
+                    if (FactoryStock.Generation(planet.factory, outlet.EntityId) <= 0 || PickupLoad(outlet.EntityId) > 0)
+                        continue;
+                    foreach (int side in sides)
+                    {
+                        BeltRouting.Cell first = Grid.Step(sourceCell, side);
+                        BeltRouting.Cell next = Grid.Step(first, side);
+                        if (!grid.Neighbors(sourceCell, first) || !open(first) || !grid.Neighbors(first, next) || !open(next) ||
+                            Math.Abs(Maths.SphericalSlopeRatio(outlet.Position, grid.World(first))) > 0.1f)
+                            continue;
+                        BeltRouting.Cell[] turned = FindRoute(grid, first, side, goal, open);
+                        if (turned != null && (route == null || turned.Length < route.Length)) route = turned;
+                    }
+                }
+                else
+                {
+                    route = FindRoute(grid, start, heading, goal, open);
+                    // Something stands two tiles ahead. The first new tile can
+                    // still turn there, as it does in a long supply run.
+                    BeltRouting.Cell second = Grid.Step(start, heading);
+                    if (route == null && (!grid.Neighbors(start, second) || !open(second)))
+                        foreach (int side in sides)
+                        {
+                            BeltRouting.Cell[] turned = FindRoute(grid, start, side, goal, open);
+                            if (turned != null && (route == null || turned.Length < route.Length)) route = turned;
+                        }
+                }
                 if (route == null || (best != null && best.Length <= route.Length))
                     continue;
                 best = MakeBelt(head.item, head, route, grid);
@@ -3821,11 +4832,13 @@ namespace DspLayoutPlanner
                 industry.LocalRoutes.Blocks!=null && FactoryStock.MatrixPart(planet.factory,source.EntityId);
         }
 
+        // The chest whose hand deliveries this belt is to replace.
+        private int relieved;
         private double PickupLoad(int entity)
         {
             double reserved;
             if (!pickupLoads.TryGetValue(entity, out reserved))
-                pickupLoads.Add(entity, reserved = FactoryStock.PickupLoad(planet.factory, entity));
+                pickupLoads.Add(entity, reserved = FactoryStock.LoadBeside(planet.factory, entity, relieved));
             return reserved;
         }
 
@@ -3854,7 +4867,7 @@ namespace DspLayoutPlanner
         // place. Without one both mine it, a vein does not belong to anybody.
         private List<T> OwnBanksFirst<T>(List<T> sites,Func<T,MinerSite> of)
         {
-            if (occupiedBanks==null || occupiedBanks.Count==0) return sites;
+            if (occupiedBanks==null || occupiedBanks.Count==0 && takenVeins.Count==0) return sites;
             var free=sites.Where(s=>OwnBank(of(s))).ToList();
             return free.Count>0 ? free : sites;
         }
@@ -3866,22 +4879,45 @@ namespace DspLayoutPlanner
                 .ThenBy(proto => proto.Grade).ThenBy(proto => proto.ID).FirstOrDefault();
         }
 
+        // Only miners of the companion itself, with at least this much ore a minute.
+        internal bool OwnMiners;
+        // Belts have no length limit in the game. Up to here their price decides.
+        internal const int LongestFeed=900;
+        internal double LeastRate;
         internal MinePlan PlanMiningOutput(int item, int quantity, Vector3 origin)
         {
             var belt = MiningBelt();
             return belt == null ? null : ConnectMiningOutput(item, quantity, belt, SurfaceGround.Map(planet, origin), player.mecha.buildArea - 2f);
         }
 
-        private HashSet<int> occupiedBanks;
+        private HashSet<int> occupiedBanks,takenVeins;
         internal void ProtectOpeningBanks()
         {
-            occupiedBanks=new HashSet<int>(veins.Where(PlayerBank).Select(v=>(int)v.groupIndex));
+            occupiedBanks=new HashSet<int>(veins.GroupBy(v=>(int)v.groupIndex).Where(g=>TakenBank(g)).Select(g=>g.Key));
+            takenVeins=new HashSet<int>(veins.Where(PlayerBank).Select(v=>v.id));
         }
+
+        // A large field feeds both. The veins under the player's miners stay theirs,
+        // and a third of the field stays open for the next one.
+        private bool TakenBank(IEnumerable<VeinData> bank)
+        {
+            int all=0,theirs=0,open=0;
+            foreach (var v in bank)
+            {
+                if (v.amount<=0) continue;
+                all++;
+                if (PlayerBank(v)) theirs++;
+                else if (v.minerCount==0) open++;
+            }
+            return theirs>0 && (2*theirs>all || 3*open<all);
+        }
+
+        private bool OwnMined(VeinData v) { return v.minerCount>0 && !PlayerBank(v); }
 
         private bool OwnBank(MinerSite site)
         {
-            return occupiedBanks==null || occupiedBanks.Count==0 ||
-                !site.Veins.Any(id=>occupiedBanks.Contains(planet.factory.veinPool[id].groupIndex));
+            return occupiedBanks==null || !site.Veins.Any(id=>takenVeins.Contains(id) ||
+                occupiedBanks.Contains(planet.factory.veinPool[id].groupIndex));
         }
 
         private bool PlayerBank(VeinData v)
@@ -3906,7 +4942,7 @@ namespace DspLayoutPlanner
                     if (other.sqrMagnitude==0) other=iron.sqrMagnitude>0 ? iron : copper;
                 }
                 var groups=veins.Where(v=>v.productId==(product==1104 ? 1002 : 1001))
-                    .GroupBy(v=>v.groupIndex).Where(g=>!g.Any(PlayerBank))
+                    .GroupBy(v=>v.groupIndex).Where(g=>!TakenBank(g))
                     .Select(g=>Tuple.Create((int)g.Key,g.Aggregate(Vector3.zero,(p,v)=>p+v.pos).normalized*planet.realRadius))
                     .OrderByDescending(g=>g.Item1==bank).ThenBy(g=>(g.Item2-other).sqrMagnitude).ToArray();
                 if (bank>0 && !groups.Any(g=>g.Item1==bank))
@@ -3932,8 +4968,8 @@ namespace DspLayoutPlanner
             {
                 var banks=veins.Where(v=>v.productId==1001 || v.productId==1002 ||
                     v.productId==1005 || v.productId==1006).GroupBy(v=>v.groupIndex)
-                    .Where(g=>!g.Any(PlayerBank))
-                    .Select(g=>new {Id=g.Key,Item=g.First().productId,Busy=g.Any(v=>v.minerCount>0),
+                    .Where(g=>!TakenBank(g))
+                    .Select(g=>new {Id=g.Key,Item=g.First().productId,Busy=g.Any(OwnMined),
                         Position=g.Aggregate(Vector3.zero,(sum,v)=>sum+v.pos).normalized*planet.realRadius,
                         Reserve=g.Sum(v=>ProductionSimulation.SharedVeinReserve(v.amount,v.minerCount))})
                     .OrderByDescending(b=>b.Busy).ThenByDescending(b=>b.Id==normal)
@@ -3985,20 +5021,22 @@ namespace DspLayoutPlanner
                 if (distanceMetres<=120) { hint.Iron=iron.Id; hint.Copper=copper.Id; }
                 // The ordinary input survey covers a 26 m ring on each side.
                 // The plate lines stand several metres outside their fields.
-                hint.Spread=hint.Redirect || distanceMetres>42;
+                // Two close fields need the same care: the survey that only looks at the
+                // walk puts the next plates wherever the worker happens to stand.
+                hint.Spread=hint.Redirect || distanceMetres>42 || hint.Iron>0;
                 Debug.Log("DSP Layout Planner site search: opening pair iron="+iron.Id+" copper="+copper.Id+
                     " metres="+distanceMetres.ToString("0.#")+" preferred="+hint.Redirect+
                     " remembered="+(hint.Iron>0)+" spread="+hint.Spread);
             }
             if (!hint.Spread && !hint.Redirect) return 0;
             int group=item==1001 ? hint.Iron : hint.Copper;
-            if (group<=0 || group==normal || veins.Any(v=>v.productId==item && v.minerCount>0) ||
-                veins.Any(v=>v.groupIndex==group && PlayerBank(v))) return 0;
+            if (group<=0 || group==normal || veins.Any(v=>v.productId==item && OwnMined(v)) ||
+                TakenBank(veins.Where(v=>v.groupIndex==group))) return 0;
             var otherBank=item==1001 ? hint.Copper : hint.Iron;
             var partner=veins.FirstOrDefault(v=>v.groupIndex==otherBank);
-            if (hint.Spread && partner.id>0 && veins.Any(v=>v.groupIndex==otherBank && v.minerCount>0))
+            if (hint.Spread && partner.id>0 && veins.Any(v=>v.groupIndex==otherBank && OwnMined(v)))
                 return group;
-            if (partner.id==0 || veins.Any(v=>v.productId==partner.productId && v.minerCount>0 && v.groupIndex!=otherBank) ||
+            if (partner.id==0 || veins.Any(v=>v.productId==partner.productId && OwnMined(v) && v.groupIndex!=otherBank) ||
                 veins.Any(v=>v.groupIndex==normal && (v.pos-partner.pos).magnitude<=2*reach)) return 0;
             return group;
         }
@@ -4012,7 +5050,15 @@ namespace DspLayoutPlanner
         // extractor. A survey for a spare socket on the old one is
         // useful for ordinary jobs, but cannot satisfy this repair.
         internal bool NewExtractor;
+        internal bool SkipOutlets;
         internal MinePlan PlanRatedMine(int item,int quantity,Vector3 origin,double minimum)
+        {
+            MinePlan result=null;
+            TrySites(()=> (result=RatedSite(item,quantity,origin,minimum))!=null);
+            return result;
+        }
+
+        private MinePlan RatedSite(int item,int quantity,Vector3 origin,double minimum)
         {
             if (miner == null || !HasOre(item))
                 return null;
@@ -4032,7 +5078,7 @@ namespace DspLayoutPlanner
             if (NewExtractor && RemoteIndustry.Current!=null) power.Phase=RemoteIndustry.Current.Campaign;
             ItemProto belt = MiningBelt();
             float reach = player.mecha.buildArea - 2f;
-            var existing = NewExtractor || !onGround || belt == null ? null : ConnectMiningOutput(item, quantity, belt, walkMap, reach);
+            var existing = NewExtractor || SkipOutlets || !onGround || belt == null ? null : ConnectMiningOutput(item, quantity, belt, walkMap, reach);
             if (existing != null && existing.PerMinute+0.0001>=minimum) { existing.Approach = escape; return existing; }
             float standDistance = Clearance(miner.prefabDesc) + 1.5f;
             if (!NewExtractor && AutomationActor.IsCompanion && (item==1001 || item==1002) &&
@@ -4054,10 +5100,10 @@ namespace DspLayoutPlanner
                 int preferred=OpeningPatch(item,origin,reach,bank);
                 if (preferred>0)
                 {
-                    var candidates=sites.Where(s=>planet.factory.veinPool[s.Site.Veins[0]].groupIndex==preferred).ToArray();
+                    var candidates=sites.Where(s=>planet.factory.veinPool[s.Site.Veins[0]].groupIndex==preferred && OwnBank(s.Site)).ToArray();
                     var chosen=wind==null ? null : PickMineSite(candidates,quantity,belt,walkMap,power,reach,standDistance,wind,fraction);
                     if (chosen==null) chosen=PickMineSite(candidates,quantity,belt,walkMap,power,reach,standDistance,null,1);
-                    bool returning=BootstrapPolicy.Start(planet.factory).Spread && veins.Any(v=>v.minerCount>0 &&
+                    bool returning=BootstrapPolicy.Start(planet.factory).Spread && veins.Any(v=>OwnMined(v) &&
                         v.productId==(item==1001 ? 1002 : 1001));
                     if (chosen!=null && (plan.Tail==null || chosen.Tail!=null) && (returning || chosen.PerMinute>=plan.PerMinute) &&
                         SurfaceGround.ArcLength(planet,origin,chosen.Stand)<=(returning ? 120 : 30)*player.mecha.walkSpeed+
@@ -4076,6 +5122,26 @@ namespace DspLayoutPlanner
             if (plan == null) plan = PickMineSite(sites, quantity, belt, walkMap, power, reach, standDistance, null, 1, alternatives);
             if (plan != null && escape != null && (plan.Approach == null || plan.Approach.FlightAltitude <= 0)) plan.Approach = escape;
             return plan;
+        }
+
+        // The two tiles in front of a new, still unused belt end.
+        private BuildPreview[] LeadTiles(BuildPreview tail, List<BuildPreview> parts, ItemProto belt)
+        {
+            var parent = parts.FirstOrDefault(p => p.desc.isBelt && p.output == tail);
+            if (parent == null || belt == null) return new BuildPreview[0];
+            var grid = new Grid(planet, tail.lpos, tail.lpos - parent.lpos, true);
+            var cell = grid.Cell(tail.lpos);
+            int heading = grid.Heading(cell, tail.lpos - parent.lpos);
+            var free = new Dictionary<BeltRouting.Cell, bool>();
+            var lead = new List<BuildPreview>();
+            for (int i = 0; i < 2; i++)
+            {
+                var next = Grid.Step(cell, heading);
+                if (!grid.Contains(next) || !grid.Neighbors(cell, next) || !IsOpen(next, grid, free, parts, tail.lpos, 10)) break;
+                lead.Add(Preview(belt, grid.World(next), tail.lrot));
+                cell = next;
+            }
+            return lead.ToArray();
         }
 
         private MinePlan PickMineSite(MiningPlacement.BootstrapSite[] sites, int quantity, ItemProto belt, SurfaceWalkMap walkMap,
@@ -4145,14 +5211,25 @@ namespace DspLayoutPlanner
                 long powerDemand;
                 int addedPower;
                 BuildPreview[] generators;
+                // A belt has to leave this end later. Do not put the mine's
+                // own pole or turbine there unless there is no other place.
+                BuildPreview[] bare = parts.ToArray();
+                BuildPreview[] guarded = tail == null ? bare : bare.Concat(LeadTiles(tail, parts, spurBelt)).ToArray();
                 if (carriedWind != null)
                 {
-                    var generator = power.PlaceStartupWind(carriedWind, parts.ToArray(), site.Position, stand, reach);
+                    var generator = power.PlaceStartupWind(carriedWind, guarded, site.Position, stand, reach);
+                    if (generator == null && guarded.Length > bare.Length)
+                        generator = power.PlaceStartupWind(carriedWind, bare, site.Position, stand, reach);
                     if (generator == null) continue;
                     generators = new[] { generator };
                     addedPower = 0;
                 }
-                else generators = power.Plan(parts.ToArray(), site.Position, stand, reach, out powerDemand, out addedPower);
+                else
+                {
+                    generators = power.Plan(guarded, site.Position, stand, reach, out powerDemand, out addedPower);
+                    if (generators == null && guarded.Length > bare.Length)
+                        generators = power.Plan(bare, site.Position, stand, reach, out powerDemand, out addedPower);
+                }
                 if (NewExtractor && generators!=null &&
                     (!WindRetirement.Fits(planet.factory,generators) ||
                     !power.MeetsMargin(new FactoryPowerSite { Production=parts.ToArray() },generators))) continue;
@@ -4161,9 +5238,10 @@ namespace DspLayoutPlanner
                 if (NewExtractor)
                 {
                     var complete=generators.Concat(parts).ToArray();
-                    if (!ConstructionClearance.Fits(planet.factory,complete) ||
+                    if (!LandingGround.Fits(planet.factory,complete) ||
                         power.Phase==null || !power.Phase.CanBuild(complete)) continue;
                 }
+                if(!KeepsMiners(planet.factory,generators.Concat(parts).ToArray())) continue;
                 bestTime = time;
                 bestPowerCost = addedPower;
                 bestHasSpur = tail != null;
@@ -4188,12 +5266,345 @@ namespace DspLayoutPlanner
             return ground ?? SurfaceGround.FlightPath(player, center, reach, canBuild);
         }
 
+        internal static bool IdlePlayerMine(PlanetFactory f)
+        {
+            return MineSurface(f) && PlayerStock.FromPlayer!=PlayerStock.Policy.None &&
+                MineBook(f).Open.Any(x=>SharedReady(f,x) && FactoryStock.Foreign(f,x.Id));
+        }
+
+        internal static bool MayAttach(PlanetFactory f,int id)
+        {
+            if(!AutomationActor.IsCompanion) return true;
+            if(!MineWork(f)) return false;
+            if(FactoryStock.Generation(f,id)>0) return true;
+            MineExit x;
+            return MineBook(f).Known.TryGetValue(id,out x) && x.Shared!=null && SharedReady(f,x) && FactoryStock.Foreign(f,id);
+        }
+
+        internal static void MarkAttempt(PlanetFactory f,int id,bool shared)
+        {
+            MineExit x;
+            if(!MineBook(f).Known.TryGetValue(id,out x)) return;
+            x.Attempt(f);
+            if(shared) x.Shared=new int[0];
+        }
+
+        // The player can cut the head before the last drone returns.
+        internal static void WatchBelt(PlanetFactory f,int id,int belt)
+        {
+            MinerBook b; MineExit x;
+            if(f!=null && id>0 && miners.TryGetValue(f,out b) && b.Known.TryGetValue(id,out x) &&
+                x.Shared!=null && !x.Declined && SameMiner(f,x)) x.Shared=x.Shared.Concat(new[]{belt}).ToArray();
+        }
+
+        internal static void RestOutlet(PlanetFactory f,int id)
+        {
+            MineExit x;
+            MinerBook b;
+            if(miners.TryGetValue(f,out b) && b.Known.TryGetValue(id,out x))
+            {
+                x.Cooling=true;
+                x.FailedAt=GroundNews.Revision(f);
+                x.Retry=GameMain.gameTick+216000;
+            }
+        }
+
+        internal bool RecheckOutlet(MinePlan plan)
+        {
+            return OpenLane(plan.Parts,plan.Stand,player.mecha.buildArea-2) &&
+                plan.Parts.All(p=>GroundBeltClear(p.lpos,p.inputObjId) || (p.lpos.magnitude>planet.realRadius+.5f &&
+                    BeltCellClear(p.lpos+p.lpos.normalized*.4f,0)));
+        }
+
+        internal bool TurnReady(BuildPreview machine,MinePlan plan,int consumer)
+        {
+            if(!SurfaceGround.SupportsFacility(planet,machine.desc,machine.lpos,machine.lrot) ||
+                !SpurClear(plan.Tail,plan.Parts.ToList()) ||
+                !plan.Parts.Where(p=>p.desc.isBelt).All(p=>SurfaceGround.CarriesBelt(planet,p.lpos))) return false;
+            var power=new SurfacePower(planet,GameMain.history,consumer);
+            return power.CanRunTurn(machine,plan.Parts);
+        }
+
+        internal bool SharedMiners;
+        internal OutletRepair Blocked;
+
+        internal sealed class OutletRepair
+        {
+            internal MineExit Exit;
+            internal long Generation;
+            internal int Ore, Quantity;
+            internal ItemProto Belt;
+            internal Vector3 Stand;
+            internal double Rate;
+            internal MinePlan Result;
+            internal readonly Dictionary<int,long> Remove=new Dictionary<int,long>();
+            internal BuildPreview[] Clearance;
+
+            internal bool Current(PlanetFactory f)
+            {
+                if(!SameMiner(f,Exit) || Generation<=0 || FactoryStock.Generation(f,Exit.Id)!=Generation ||
+                    f.factorySystem==null || f.factorySystem.minerPool==null || f.veinPool==null) return false;
+                int n=f.entityPool[Exit.Id].minerId;
+                if(n>=f.factorySystem.minerCursor) return false;
+                var m=f.factorySystem.minerPool[n];
+                if(m.id!=n || m.entityId!=Exit.Id || m.insertTarget!=0 || m.veinCount<=0 || m.veins==null ||
+                    m.productCount>0 && m.productId!=Ore || !m.veins.Take(m.veinCount).Any(v=>v>0 && v<f.veinCursor &&
+                        f.veinPool[v].id==v && f.veinPool[v].amount>0 && f.veinPool[v].productId==Ore)) return false;
+                for(int i=0;i<16;i++)
+                {
+                    int peer,slot; bool output;
+                    f.ReadObjectConn(Exit.Id,i,out output,out peer,out slot);
+                    if(peer!=0) return false;
+                }
+                return true;
+            }
+        }
+
+        private static BuildPreview[] OutletLane(ItemProto belt,Grid grid,Cell[] route,int slot,int id,BuildPreview machine)
+        {
+            var lane=MakeBelt(belt,null,route,grid);
+            lane[0].input=machine;
+            lane[0].inputObjId=id;
+            lane[0].inputFromSlot=slot;
+            FaceOut(lane);
+            return lane;
+        }
+
+        private static void FaceOut(BuildPreview[] lane)
+        {
+            var tail=lane.Last();
+            tail.lrot=tail.lrot2=Quaternion.LookRotation(tail.lpos-lane[lane.Length-2].lpos,tail.lpos.normalized);
+        }
+
+        private bool OpenLane(BuildPreview[] lane,Vector3 stand,float reach)
+        {
+            return ConstructionWorksite.CanBuild(stand,lane,reach) && PreservesExits(planet.factory,lane) &&
+                LandingGround.Fits(planet.factory,lane) && SpurClear(lane.Last(),lane.ToList());
+        }
+
+        // A bend can save even a miner with only the first tile open.
+        private BuildPreview[] ShortBend(MineExit x,ItemProto belt,Vector3 stand,float reach)
+        {
+            if(x==null || x.Slot<0) return null;
+            var f=planet.factory;
+            int peer,slot; bool output;
+            f.ReadObjectConn(x.Id,x.Slot,out output,out peer,out slot);
+            var grid=new Grid(planet,x.Position);
+            if(peer!=0 || !GroundBeltClear(grid.World(x.Start),x.Id)) return null;
+            foreach(int h in OutletHeadings(x.Heading).Skip(1))
+            {
+                var end=Grid.Step(x.Start,h);
+                if(!GroundBeltClear(grid.World(end),0)) continue;
+                var lane=OutletLane(belt,grid,new[]{x.Start,end},x.Slot,x.Id,null);
+                if(OpenLane(lane,stand,reach)) return lane;
+            }
+            return null;
+        }
+
+        private IEnumerable<int> MinerDetour(OutletRepair job,Grid grid,float reach)
+        {
+            var x=job.Exit;
+            if(!GroundBeltClear(grid.World(x.Start),x.Id)) yield break;
+            int levels=BeltLevels();
+            var starts=OutletHeadings(x.Heading).Select(h=>new KeyValuePair<Cell,int>(x.Start,h)).ToArray();
+            var free=FreeAtHeight(grid,c=>c.Equals(x.Start) || GroundBeltClear(grid.World(c),0),new List<BuildPreview>(),levels);
+            foreach(int h in OutletHeadings(x.Heading))
+            {
+                var goal=x.Start;
+                for(int i=0;i<10;i++) goal=Grid.Step(goal,h);
+                var route=new BeltRouting.HeightRoute();
+                foreach(int step in BeltRouting.FindHeights(starts,new BeltRouting.HeightGoals(goal,h),free,grid.Neighbors,
+                    levels,LearnedPatterns.CrossingLevel,LearnedPatterns.RampSteps,360,route,CanLift)) yield return step;
+                if(route.Cells==null || route.Cells.Length<2 || route.Cells.Length>24) continue;
+                var lane=MakeProfile(job.Belt,null,grid,route);
+                if(lane==null) continue;
+                lane[0].inputObjId=x.Id;
+                lane[0].inputFromSlot=x.Slot;
+                FaceOut(lane);
+                if(!OpenLane(lane,job.Stand,reach)) continue;
+                job.Result=new MinePlan {ExistingMiner=x.Id,Parts=lane,Tail=lane.Last(),Stand=job.Stand,PerMinute=job.Rate};
+                yield break;
+            }
+        }
+
+        private IEnumerable<int> PowerObstacles(Vector3 point)
+        {
+            var f=planet.factory;
+            if(f.hashSystemStatic!=null)
+            {
+                var ids=new int[128];
+                int n=f.hashSystemStatic.GetEntitiesInAreaNonAlloc(point,8,ref ids,f.entityPool);
+                for(int i=0;i<n && i<ids.Length;i++) yield return ids[i];
+                if(n>0 && n<ids.Length) yield break;
+            }
+            if(f.powerSystem!=null)
+            {
+                var ps=f.powerSystem;
+                for(int i=1;i<ps.nodeCursor;i++)
+                    if(ps.nodePool[i].id==i) yield return ps.nodePool[i].entityId;
+            }
+        }
+
+        internal IEnumerable<int> RepairRoutes()
+        {
+            var job=Blocked;
+            var x=job.Exit;
+            var f=planet.factory;
+            float reach=player.mecha.buildArea-2;
+            var grid=new Grid(planet,x.Position);
+            if(!job.Current(f)) yield break;
+            if(x.Slot>=0)
+            {
+                foreach(int step in MinerDetour(job,grid,reach)) yield return step;
+                if(job.Result!=null) yield break;
+                var near=new List<int>();
+                int scanned=0;
+                foreach(int id in PowerObstacles(grid.World(x.Start)))
+                {
+                    if(++scanned%64==0) yield return 0;
+                    if(id<=0 || !GroundNews.Live(f,id)) continue;
+                    var e=f.entityPool[id];
+                    if((e.protoId==2201 || e.protoId==2203) && e.powerNodeId>0 &&
+                        (e.pos-grid.World(x.Start)).sqrMagnitude<64 && FactoryStock.Generation(f,id)>0 &&
+                        !AutoBuilder.MotorReserved(f,id) && !LegacyCleanup.PendingNear(f,id)) near.Add(id);
+                }
+                if(near.Count>0)
+                foreach(int h in OutletHeadings(x.Heading))
+                {
+                    var end=Grid.Step(x.Start,h);
+                    foreach(int a in OutletHeadings(h))
+                    foreach(int b in a==h ? OutletHeadings(a) : new[]{a})
+                    {
+                        yield return 0;
+                        var third=Grid.Step(end,a);
+                        var route=new[]{x.Start,end,third,Grid.Step(third,b)};
+                        if(route.Any(c=>!SurfaceGround.CarriesBelt(planet,grid.World(c)))) continue;
+                        var lane=OutletLane(job.Belt,grid,route,x.Slot,x.Id,null);
+                        if(!ConstructionWorksite.CanBuild(job.Stand,lane,reach) || !PreservesExits(f,lane)) continue;
+                        var ids=new HashSet<int>(near.Where(id=>GroundNews.Live(f,id) &&
+                            lane.Any(p=>(p.lpos-f.entityPool[id].pos).sqrMagnitude<12.25f)));
+                        if(ids.Count==0 || !LandingGround.FitsAfterRecovery(f,lane,ids,true)) continue;
+                        foreach(int id in ids.ToArray())
+                        {
+                            ids.Remove(id);
+                            if(ids.Count==0 ? !LandingGround.Fits(f,lane) :
+                                !LandingGround.FitsAfterRecovery(f,lane,ids,true)) ids.Add(id);
+                        }
+                        if(ids.Count==0 || ids.Count>3 || !MuzzleClearance.Layout(f,lane,ids)) continue;
+                        if(job.Result!=null && ids.Count>=job.Remove.Count) continue;
+                        job.Remove.Clear();
+                        foreach(int id in ids) job.Remove.Add(id,FactoryStock.Generation(f,id));
+                        job.Clearance=lane;
+                        var pair=OutletLane(job.Belt,grid,new[]{x.Start,end},x.Slot,x.Id,null);
+                        job.Result=new MinePlan {ExistingMiner=x.Id,Parts=pair,Tail=pair[1],Stand=job.Stand,PerMinute=job.Rate};
+                    }
+                }
+            }
+            if(job.Result==null)
+                foreach(int step in TurnSites()) yield return step;
+        }
+
+        // Survey the same patch with a private copy of its socket counts. Only
+        // the old miner is invisible to the clearance proof.
+        internal IEnumerable<int> TurnSites()
+        {
+            var job=Blocked;
+            var f=planet.factory;
+            var x=job.Exit;
+            if(!job.Current(f) || miner==null || miner.ID!=f.entityPool[x.Id].protoId) yield break;
+            var m=f.factorySystem.minerPool[f.entityPool[x.Id].minerId];
+            var own=new HashSet<int>(m.veins.Take(m.veinCount));
+            var local=veins.Where(v=>(v.pos-x.Position).sqrMagnitude<36*36).ToArray();
+            for(int i=0;i<local.Length;i++)
+                if(own.Contains(local[i].id) && local[i].minerCount>0) local[i].minerCount--;
+            var grid=new Grid(planet,x.Position);
+            var d=miner.prefabDesc;
+            float reach=player.mecha.buildArea-2;
+            var power=new SurfacePower(planet,GameMain.history,m.pcId);
+            var gone=new HashSet<int>{x.Id};
+            var sites=MiningPlacement.Survey(planet,d,local,grid,grid.Cell(x.Position),x.Position,job.Ore,
+                LeastRate,job.Quantity,miningSpeed,miningCost,new HashSet<int>(),x.Position,20);
+            foreach(var site in sites.Where(s=>s.Veins.Any(own.Contains)).OrderByDescending(s=>s.Veins.Length)
+                .ThenBy(s=>s.Distance).Take(96))
+            {
+                yield return 0;
+                if(!Dry(site.Position) || !SurfaceGround.SupportsFacility(planet,d,site.Position,site.Rotation) ||
+                    Rejected(site) || !CurrentTargets(site.Veins,own)) continue;
+                var machine=Preview(miner,site.Position,site.Rotation);
+                machine.parameters=site.Veins;
+                machine.paramCount=site.Veins.Length;
+                if(!LandingGround.FitsAfterRecovery(f,new[]{machine},gone,false)) continue;
+                var g=new Grid(planet,site.Position);
+                int slot;
+                var cells=MiningPlacement.OutputSpur(g,site.Position,site.Rotation,d.portPoses,i=>true,
+                    c=>Dry(g.World(c)),c=>Dry(g.World(c)),out slot);
+                if(cells==null) continue;
+                var lane=OutletLane(job.Belt,g,cells,slot,0,machine);
+                var layout=new[]{machine}.Concat(lane).ToArray();
+                if(!LandingGround.FitsAfterRecovery(f,layout,gone,false) ||
+                    !KeepsMiners(f,layout,x.Id) || !SpurClear(lane[1],layout.ToList())) continue;
+                long work; int cost;
+                var supply=power.Plan(layout,site.Position,job.Stand,reach,out work,out cost);
+                if(supply==null) continue;
+                var all=supply.Concat(layout).ToArray();
+                if(supply.Any(p=>!p.desc.isPowerNode || p.desc.isPowerGen && !SurfacePower.IsWind(p.item)) ||
+                    !ConstructionWorksite.CanBuild(job.Stand,all,reach) || !KeepsMiners(f,all,x.Id) ||
+                    !SpurClear(lane[1],all.ToList()) || !MuzzleClearance.Layout(f,all,gone) ||
+                    !LandingGround.FitsAfterRecovery(f,all,gone,true) || !WindRetirement.Fits(f,supply)) continue;
+                job.Remove.Clear();
+                job.Remove.Add(x.Id,job.Generation);
+                job.Clearance=all;
+                job.Result=new MinePlan {Parts=all,Tail=lane[1],Stand=job.Stand,PerMinute=Math.Min(
+                    LayoutPlanner.BeltPerMinute(job.Belt),ProductionSimulation.MiningPerMinute(d.minerPeriod,miningSpeed,site.Veins.Length))};
+                yield break;
+            }
+        }
+
+        internal bool CurrentTargets(int[] ids,HashSet<int> old)
+        {
+            var f=planet.factory;
+            long reserve=0;
+            foreach(int id in ids)
+            {
+                if(id<=0 || id>=f.veinCursor) return false;
+                var v=f.veinPool[id];
+                int count=Math.Max(0,v.minerCount-(old.Contains(id) ? 1 : 0));
+                if(v.id!=id || v.amount<=0 || v.productId!=Blocked.Ore || count>=ProductionSimulation.MinerSockets) return false;
+                reserve+=ProductionSimulation.SharedVeinReserve(v.amount,count);
+            }
+            return reserve>=Blocked.Quantity*miningCost;
+        }
+
+        // A factory follows the mine it is fed from. The first one has no other source, so an idle
+        // mine of the player far away would draw it, and all that follow, away from the other ores.
+        private static List<Vector3> OwnWorks(PlanetFactory f,out float limit)
+        {
+            limit=200f;
+            var machines=new List<Vector3>();
+            var mines=new List<Vector3>();
+            for(int i=1;i<f.entityCursor;i++)
+            {
+                var e=f.entityPool[i];
+                if(e.id!=i || e.assemblerId<=0 && e.minerId<=0 || FactoryStock.Generation(f,i)<=0) continue;
+                (e.assemblerId>0 ? machines : mines).Add(e.pos);
+            }
+            if(machines.Count>0) return machines;
+            limit=80f;
+            if(mines.Count==0) mines.Add(AutomationActor.Current.position);
+            return mines;
+        }
+
         private MinePlan ConnectMiningOutput(int item, int quantity, ItemProto belt, SurfaceWalkMap walk, float reach)
         {
             var factory = planet.factory;
+            if(AutomationActor.IsCompanion && !MineWork(factory)) return null;
+            var book=MineSurface(factory) ? MineBook(factory) : null;
             var system = factory.factorySystem;
             MinePlan best = null;
             double bestTime = double.PositiveInfinity;
+            List<Vector3> works=null;
+            float spurLimit=0;
+            bool distant=false;
             for (int i = 1; i < system.minerCursor; i++)
             {
                 var m = system.minerPool[i];
@@ -4201,7 +5612,16 @@ namespace DspLayoutPlanner
                     m.entityId <= 0 || m.entityId >= factory.entityCursor || m.period <= 0) continue;
                 var entity = factory.entityPool[m.entityId];
                 if (entity.id != m.entityId || entity.minerId != i || entity.stationId != 0) continue;
-                if (PlayerStock.FromPlayer==PlayerStock.Policy.None && FactoryStock.Foreign(factory,entity.id)) continue;
+                MineExit exit=null;
+                if(book!=null) book.Known.TryGetValue(entity.id,out exit);
+                if(AutomationActor.IsCompanion)
+                {
+                    if(SharedMiners ? !SharedReady(factory,exit) || !FactoryStock.Foreign(factory,entity.id) :
+                        FactoryStock.Generation(factory,entity.id)<=0) continue;
+                    if(exit!=null && !exit.Ready(factory)) continue;
+                }
+                else if (OwnMiners && FactoryStock.Generation(factory,entity.id)<=0 ||
+                    PlayerStock.FromPlayer==PlayerStock.Policy.None && FactoryStock.Foreign(factory,entity.id)) continue;
                 if (factory.veinPool == null) continue;
                 var covered = m.veins.Take(m.veinCount).Where(v => v > 0 && v < factory.veinCursor && factory.veinPool[v].id == v &&
                     factory.veinPool[v].amount > 0).ToArray();
@@ -4209,9 +5629,22 @@ namespace DspLayoutPlanner
                     covered.Sum(v => ProductionSimulation.SharedVeinReserve(factory.veinPool[v].amount,
                         Math.Max(0, factory.veinPool[v].minerCount - 1))) < quantity * miningCost)
                     continue;
-                double rate = Math.Min(LayoutPlanner.BeltPerMinute(belt), 3600.0 * Math.Floor(m.speed * m.speedDamper *
+                // Without a belt the queue is full and the game throttles it to two percent.
+                double rate = Math.Min(LayoutPlanner.BeltPerMinute(belt), 3600.0 * Math.Floor(m.speed * (m.speedDamper > 0 ? 1.0 : 0.0) *
                     FactorySurvey.NetworkFraction(factory.powerSystem, m.pcId, m.entityId) * miningSpeed * covered.Length) / m.period);
-                if (rate <= 0) continue;
+                if (rate <= 0 || rate+0.0001<LeastRate) continue;
+                if(SharedMiners && AutomationActor.IsCompanion)
+                {
+                    if(works==null) works=OwnWorks(factory,out spurLimit);
+                    float near=works.Min(p=>(p-entity.pos).magnitude);
+                    if(near>spurLimit)
+                    {
+                        if(!distant) Debug.Log("DSP Layout Planner site search: outlet player too far miner="+entity.id+" ore="+item+
+                            " meters="+(int)near+" limit="+(int)spurLimit+" tick="+GameMain.gameTick);
+                        distant=true;
+                        continue;
+                    }
+                }
                 var machine = Preview(LDB.items.Select(entity.protoId), entity.pos, entity.rot);
                 Vector3 stand; float walked;
                 if (!walk.TryApproach(entity.pos, Clearance(machine.desc) + 1.5f, out stand, out walked)) continue;
@@ -4219,11 +5652,27 @@ namespace DspLayoutPlanner
                 if (time >= bestTime) continue;
                 var parts = new List<BuildPreview>();
                 var tail = AddBootstrapBelt(machine, belt, new Grid(planet, entity.pos), stand, reach, parts, entity.id);
-                if (tail == null || ProcessRouting && (FactoryStock.Generation(factory,entity.id)<=0 ||
-                    !SpurClear(tail,parts))) continue;
-                var head = parts[0];
-                head.input = null;
-                head.inputObjId = entity.id;
+                if(tail!=null)
+                {
+                    parts[0].input=null;
+                    parts[0].inputObjId=entity.id;
+                }
+                if(tail==null || (ProcessRouting || OwnMiners || SharedMiners) && !SpurClear(tail,parts) ||
+                    !KeepsMiners(factory,parts.ToArray()) || (OwnMiners || SharedMiners) && !LandingGround.Fits(factory,parts.ToArray()))
+                {
+                    if(!OwnMiners && !SharedMiners) continue;
+                    var bend=ShortBend(exit,belt,stand,reach);
+                    if(bend==null)
+                    {
+                        if(OwnMiners && exit!=null && Blocked==null)
+                            Blocked=new OutletRepair { Exit=exit,Generation=FactoryStock.Generation(factory,entity.id),Ore=item,
+                                Quantity=quantity,Belt=belt,Stand=stand,Rate=rate };
+                        continue;
+                    }
+                    Debug.Log("DSP Layout Planner site search: outlet blocked miner="+entity.id+" by=straight path, bent start");
+                    parts=bend.ToList();
+                    tail=bend.Last();
+                }
                 bestTime = time;
                 best = new MinePlan { ExistingMiner = entity.id, Parts = parts.ToArray(), Tail = tail, Stand = stand, PerMinute = rate };
             }
@@ -4303,7 +5752,8 @@ namespace DspLayoutPlanner
                 var obstacles = occupied.Where(part => part != station).ToList();
                 var open = new Dictionary<BeltRouting.Cell, bool>();
                 var sites = OreSites(grid, grid.Cell(station.lpos), station.lpos, item, 0, 0, used, approach, reach)
-                    .Where(site => Dry(site.Position) && FreeForFacility(site.Position, site.Rotation, miner.prefabDesc, occupied)).ToArray();
+                    .Where(site => Dry(site.Position) && FreeForFacility(site.Position, site.Rotation, miner.prefabDesc, occupied) &&
+                        SurfaceGround.SupportsFacility(planet, miner.prefabDesc, site.Position, site.Rotation)).ToArray();
                 for (int index = 0; index < station.desc.portPoses.Length; index++)
                 {
                     if (connected.Contains(index))
@@ -4535,17 +5985,26 @@ namespace DspLayoutPlanner
             long largestReserve = 0;
             var reserve=desc.veinMiner?MiningDistrict.In(planet.factory):null;
             double bestScore=double.PositiveInfinity;
+            int afloat=0;
             Func<MinerSite,double> access=site=>reserve==null ? 0 :
                 12.0/Math.Max(1,site.Veins.Length)+reserve.Loss(site.Position,4.5f,site.Veins);
             foreach (MinerSite site in candidates.OrderBy(value => value.Distance+access(value)).ThenByDescending(value => value.Reserve))
             {
                 if (!tried.Add(Tuple.Create(grid.Cell(site.Position), site.Yaw)))
                     continue;
-                if (tried.Count > 24 || (best != null && site.Distance+access(site)>bestScore+6))
+                if (tried.Count-afloat > 24 || (best != null && site.Distance+access(site)>bestScore+6))
                     break;
                 if ((site.Position - approach).sqrMagnitude > reach * reach ||
                     (desc.minerType != EMinerType.Water && !Dry(site.Position)) || !FreeForFacility(site.Position, site.Rotation, desc, occupied))
                     continue;
+                // The game wants ground under every foot, not only in the middle.
+                if (desc.minerType != EMinerType.Water && !SurfaceGround.SupportsFacility(planet,desc,site.Position,site.Rotation))
+                {
+                    afloat++;
+                    NoteAfloat(equipment,site.Position);
+                    if ((afloat&7)==0) yield return 1;
+                    continue;
+                }
 
                 for (int portIndex = 0; portIndex < desc.portPoses.Length; portIndex++)
                 {
@@ -4583,6 +6042,15 @@ namespace DspLayoutPlanner
                 }
             }
             quote.Path=best;
+        }
+
+        private static long afloatNote=-1;
+        private static void NoteAfloat(ItemProto equipment, Vector3 at)
+        {
+            long now=GameMain.gameTick;
+            if (afloatNote>=0 && now>=afloatNote && now<afloatNote+18000) return;
+            afloatNote=now;
+            Debug.Log("DSP Layout Planner site search: miner foot over water tick="+now+" item="+equipment.ID+" at="+at.ToString("F2"));
         }
 
         private static BuildPreview[] MakeFeeder(ItemProto equipment, BuildPreview head, BeltRouting.Cell[] route, Grid grid, MinerSite site, int port)
@@ -4650,7 +6118,7 @@ namespace DspLayoutPlanner
             if (free.TryGetValue(cell, out clear))
                 return clear;
             Vector3 world = grid.World(cell);
-            clear = (world - approach).sqrMagnitude <= reach * reach && ClearsApproach(world,inletKeepouts) && (area==null ? ClearsPlan(world,occupied) : area.Clear(world)) &&
+            clear = (world - approach).sqrMagnitude <= reach * reach && ClearInlet(world) && (area==null ? ClearsPlan(world,occupied) : area.Clear(world)) &&
                     GroundBeltClear(world,connectedEntity);
             free.Add(cell, clear);
             return clear;
@@ -4762,7 +6230,7 @@ namespace DspLayoutPlanner
                     survey.ReusedTiles++;
                     return stamp>0;
                 }
-                bool clear=ground ? survey.Dry(center) &&
+                bool clear=ground ? SurfaceGround.CarriesBelt(survey.planet,center) &&
                     ConstructionClearance.RemoteBeltFits(factory,center+center.normalized*.4f,0) :
                     ConstructionClearance.RemoteBeltFits(factory,center,0);
                 if(free==start+4) free=start+(unchecked(replace++)&3);
@@ -4777,11 +6245,11 @@ namespace DspLayoutPlanner
         internal int ReusedTiles { get; private set; }
 
         // Keep the exact unraised point in the key. Ground and elevated routes can
-        // occupy the same coordinates, but only a ground route must pass TryDry.
+        // occupy the same coordinates, but only a ground route asks what is below.
         private bool GroundBeltClear(Vector3 point,int connectedEntity)
         {
             if(connectedEntity!=0 || !AutomationActor.Away || ++BeltChecks<64)
-                return Dry(point) && TestBeltCell(point+point.normalized*.4f,connectedEntity);
+                return SurfaceGround.CarriesBelt(planet,point) && TestBeltCell(point+point.normalized*.4f,connectedEntity);
             if(beltSpace==null) beltSpace=beltMaps.GetOrCreateValue(planet.factory);
             return beltSpace.Clear(this,point,true);
         }
@@ -4794,11 +6262,61 @@ namespace DspLayoutPlanner
             return beltSpace.Clear(this,center);
         }
 
+        // This small cache only replaces the local obstacle-index probe.
+        // Never reuse the raycast, physics, capsule, attachment or plan result.
+        private struct TileResult
+        {
+            internal Vector3 Center;
+            internal int Stamp;
+        }
+        private sealed class LocalTiles
+        {
+            private readonly TileResult[] cells=new TileResult[4096];
+            private int revision;
+            private Player actor;
+            private SurfaceGround.SiteState state;
+
+            internal bool Clear(PlanetFactory f,Vector3 center)
+            {
+                if(actor!=AutomationActor.Current || !state.Matches(f))
+                {
+                    actor=AutomationActor.Current;
+                    state=new SurfaceGround.SiteState(f);
+                    if(revision==int.MaxValue) { Array.Clear(cells,0,cells.Length); revision=0; }
+                    revision++;
+                }
+                int i=(int)(unchecked((uint)center.GetHashCode()*2654435761u)>>20);
+                int stamp=cells[i].Stamp;
+                if(PlanCost.Enabled) PlanCost.TileChecks++;
+                if((stamp==revision || stamp==-revision) && cells[i].Center.Equals(center))
+                {
+                    if(PlanCost.Enabled) PlanCost.TileHits++;
+                    return stamp>0;
+                }
+                bool clear=ConstructionClearance.BeltFits(f,center,0);
+                cells[i]=new TileResult { Center=center,Stamp=clear ? revision : -revision };
+                return clear;
+            }
+        }
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<PlanetFactory,LocalTiles> localMaps=
+            new System.Runtime.CompilerServices.ConditionalWeakTable<PlanetFactory,LocalTiles>();
+        private LocalTiles localTiles;
+
+        private bool LocalTile(PlanetFactory f,Vector3 center,int attached,bool away)
+        {
+            if(attached!=0 || away || f==null || !AutomationActor.IsCompanion || planet!=GameMain.localPlanet)
+                return LandingGround.BeltFits(f,center,attached);
+            if(!LandingGround.ClearCapsuleTile(f,center)) return false;
+            if(localTiles==null) localTiles=localMaps.GetOrCreateValue(f);
+            return localTiles.Clear(f,center);
+        }
+
         private bool TestBeltCell(Vector3 center, int connectedEntity)
         {
-            if (!ConstructionClearance.BeltFits(planet.factory, center, connectedEntity)) return false;
+            bool away=AutomationActor.Away;
+            if (!LocalTile(planet.factory, center, connectedEntity,away)) return false;
             const int mask = (1 << (int)Layer.BuildingCollider) | (1 << (int)Layer.Vein) | (1 << (int)Layer.Prebuild);
-            if (AutomationActor.Away) return !ConstructionClearance.CheckSphere(center,0.48f,mask,QueryTriggerInteraction.Collide,connectedEntity);
+            if (away) return !ConstructionClearance.CheckSphere(center,0.48f,mask,QueryTriggerInteraction.Collide,connectedEntity);
             if (!ConstructionClearance.CheckSphere(center, 0.48f, mask, QueryTriggerInteraction.Collide)) return true;
             if (connectedEntity == 0) return false;
             // A mine's port can lie inside its own collider. Only the directly attached
@@ -4814,11 +6332,15 @@ namespace DspLayoutPlanner
 
         private bool FreeForFacility(Vector3 position, Quaternion rotation, PrefabDesc desc, List<BuildPreview> occupied)
         {
-            if (occupied.Any(part => (part.lpos - position).magnitude < Clearance(desc) + Clearance(part.desc) ||
-                (part.desc.isInserter && (part.lpos2 - position).magnitude < Clearance(desc) + Clearance(part.desc))))
-                return false;
-            if (!MuzzleClearance.Fits(planet.factory,desc,position,rotation) ||
-                !ConstructionClearance.FacilityFits(planet.factory,desc,position,rotation)) return false;
+            float radius=Clearance(desc);
+            foreach(var part in occupied)
+            {
+                float span=radius+Clearance(part.desc);
+                if((part.lpos-position).magnitude<span || part.desc.isInserter && (part.lpos2-position).magnitude<span)
+                    return false;
+            }
+            if (!ClearMiner(planet.factory,desc,position) || !MuzzleClearance.Fits(planet.factory,desc,position,rotation) ||
+                !LandingGround.FacilityFits(planet.factory,desc,position,rotation)) return false;
             var collider = desc.buildCollider;
             int obstacles = (1 << (int)Layer.BuildingCollider) | (1 << (int)Layer.BuildPreview) | SurfaceGround.Plants;
             if (!desc.oilMiner && !desc.isVeinCollector) obstacles |= 1 << (int)Layer.Vein;

@@ -39,6 +39,12 @@ namespace DspLayoutPlanner
         internal static IEnumerable<int> Survey(Player player, ItemProto item, Action<StationPlacement> select, bool sliced,
             Func<BuildPreview, Vector3, float, SurfaceSupply.ExportExpansion> export, double requestedRate, Func<Vector3,BuildPreview[]> room)
         {
+            return SurfaceSupply.SurveySites(StationSites(player,item,select,sliced,export,requestedRate,room));
+        }
+
+        private static IEnumerable<int> StationSites(Player player,ItemProto item,Action<StationPlacement> select,bool sliced,
+            Func<BuildPreview,Vector3,float,SurfaceSupply.ExportExpansion> export,double requestedRate,Func<Vector3,BuildPreview[]> room)
+        {
             PlanetData planet = player.planetData;
             Vector3 origin = player.position;
             Quaternion surface = Maths.SphericalRotation(origin, 0);
@@ -73,6 +79,7 @@ namespace DspLayoutPlanner
                     Vector3 position = planet.aux.Snap(global ? SurfaceGround.DistantPad(surface,planet.realRadius,direction,directions) :
                         origin + tangent * ranges[ring], true);
                     if(!visited.Add(position)) continue;
+                    if(AutomationActor.IsCompanion && EnemyGround.Skip(planet.factory,position,"station")) { if(sliced) yield return checkedPads; continue; }
                     checkedPads++;
                     if(sliced) yield return checkedPads;
                     Quaternion rotation = Maths.SphericalRotation(position, 0);
@@ -133,8 +140,9 @@ namespace DspLayoutPlanner
                             continue;
                         powered++;
                         BuildPreview[] parts = infrastructure.Concat(machines).ToArray();
+                        if(EnemyGround.Active && AutomationActor.IsCompanion && CompanionConstruction.Unsafe(planet.factory,parts)) continue;
                         if (local && !WindRetirement.Fits(planet.factory,parts)) continue;
-                        if (!ConstructionClearance.Fits(planet.factory,parts)) continue;
+                        if (!SurfaceSupply.KeepsMiners(planet.factory,parts) || !LandingGround.Fits(planet.factory,parts)) continue;
                         if (expansion != null && parts.GroupBy(part => part.item.ID)
                             .Any(group => player.package.GetItemCount(group.Key) < group.Count()))
                             continue;
@@ -213,11 +221,26 @@ namespace DspLayoutPlanner
         {
             return SourceSites(actor,tower,feeds,accept,avoid,budget,mine,false);
         }
+        private static bool SourceLive(Player actor,PlanetData planet)
+        {
+            var f=planet.factory;
+            return f!=null && actor.factory==f && f.planet==planet && planet.aux!=null && planet.aux.activeGrid!=null &&
+                f.transport!=null && f.transport.stationPool!=null && f.powerSystem!=null &&
+                GameMain.history!=null && ConstructionClearance.PoolsValid(f);
+        }
         internal static IEnumerable<int> SourceSites(Player actor,ItemProto tower,Vector3[] feeds,
             Action<StationPlacement> accept,List<Vector3> avoid,SurfacePower budget,MineSurvey mine,bool more)
         {
+            bool found=false;
+            return SurfaceSupply.SurveySites(SourcePads(actor,tower,feeds,p=>{found=true; accept(p);},avoid,budget,mine,more),()=>!found);
+        }
+
+        private static IEnumerable<int> SourcePads(Player actor,ItemProto tower,Vector3[] feeds,
+            Action<StationPlacement> accept,List<Vector3> avoid,SurfacePower budget,MineSurvey mine,bool more)
+        {
             var planet=actor.planetData;
-            var power=new SurfacePower(planet,GameMain.history);
+            bool slice=budget!=null && mine==null && PlayerStock.SliceHome(planet.factory);
+            var power=slice ? budget : new SurfacePower(planet,GameMain.history);
             float reach=actor.mecha.buildArea-2;
             var points=new HashSet<Vector3>();
             foreach (var anchor in feeds)
@@ -227,14 +250,38 @@ namespace DspLayoutPlanner
                 foreach (int radius in (mine==null ? new[]{16,28,44,60,78} : new[]{13,17,21,26,32,40,49,58}))
                 for (int step=0;step<directions;step++)
                 {
+                    if(slice && step==0)
+                    {
+                        yield return 1;
+                        if(!SourceLive(actor,planet)) yield break;
+                    }
                     float a=step*Mathf.PI*2/directions;
                     points.Add(planet.aux.Snap(anchor+frame*new Vector3(Mathf.Cos(a)*radius,0,Mathf.Sin(a)*radius),true));
                 }
             }
             int checkedSites=0;
-            foreach (var pos in points.OrderBy(p=>more ? (p-feeds[0]).sqrMagnitude : feeds.Sum(f=>Math.Min(110f,(f-p).magnitude))))
+            Func<Vector3,float> score=p=>more ? (p-feeds[0]).sqrMagnitude : feeds.Sum(f=>Math.Min(110f,(f-p).magnitude));
+            IEnumerable<Vector3> ordered=points.OrderBy(score);
+            if(slice)
             {
+                var ranks=new SortedDictionary<float,List<Vector3>>();
+                int n=0;
+                foreach(var p in points)
+                {
+                    if(n++%32==0) yield return 1;
+                    float key=score(p);
+                    List<Vector3> tied;
+                    if(!ranks.TryGetValue(key,out tied)) ranks.Add(key,tied=new List<Vector3>());
+                    tied.Add(p);
+                }
+                ordered=ranks.Values.SelectMany(group=>group);
+            }
+            foreach (var pos in ordered)
+            {
+                if(AutomationActor.IsCompanion && EnemyGround.Skip(planet.factory,pos,"tap pad"))
+                { if(slice) yield return checkedSites; continue; }
                 yield return ++checkedSites;
+                if(slice && !SourceLive(actor,planet)) yield break;
                 if(avoid!=null && avoid.Any(p=>(pos-p).sqrMagnitude<36)) continue;
                 var rotation=Maths.SphericalRotation(pos,0);
                 var desc=tower.prefabDesc;
@@ -246,8 +293,19 @@ namespace DspLayoutPlanner
                     { mine.Spacing++; continue; }
                 }
                 if (!Fits(planet,desc,pos,rotation)) continue;
+                var state=slice ? new SurfaceGround.SiteState(planet.factory) : default(SurfaceGround.SiteState);
+                if(slice)
+                {
+                    yield return 1;
+                    if(!SourceLive(actor,planet)) yield break;
+                }
                 Vector3 stand;
                 if (!TryApproach(planet,actor.position,pos,desc,out stand)) continue;
+                if(slice)
+                {
+                    yield return 1;
+                    if(!SourceLive(actor,planet)) yield break;
+                }
                 if(mine!=null)
                 {
                     mine.Clear++;
@@ -273,12 +331,21 @@ namespace DspLayoutPlanner
                 var grid=budget==null ? power.Plan(new[]{pad},pos,stand,reach,out load,out cost,fraction,true)
                     : budget.BlockPoles(new[]{pad},pos,stand,reach,budget.BlockGrid(),out load);
                 if(grid==null && budget!=null)
+                {
+                    if(slice)
+                    {
+                        yield return 1;
+                        if(!SourceLive(actor,planet)) yield break;
+                    }
                     grid=budget.Plan(new[]{pad},pos,stand,reach,out load,out cost,fraction);
+                }
                 if (grid==null) { if(mine!=null) mine.Power++; continue; }
+                if(slice && !state.Matches(planet.factory) && !Fits(planet,desc,pos,rotation)) continue;
                 var parts=grid.Concat(new[]{pad}).ToArray();
+                if(EnemyGround.Active && AutomationActor.IsCompanion && CompanionConstruction.Unsafe(planet.factory,parts)) continue;
                 if (RemoteIndustry.Current!=null && RemoteIndustry.Current.LocalRoutes.ConnectedStudy &&
                     !WindRetirement.Fits(planet.factory,parts)) continue;
-                if (!ConstructionClearance.Fits(planet.factory,parts)) { if(mine!=null) mine.Fit++; continue; }
+                if (!SurfaceSupply.KeepsMiners(planet.factory,parts) || !LandingGround.Fits(planet.factory,parts)) { if(mine!=null) mine.Fit++; continue; }
                 accept(new StationPlacement { Parts=parts, Stand=stand, MinimumPower=fraction });
                 if(!more) yield break;
                 yield return 0;
@@ -338,7 +405,7 @@ namespace DspLayoutPlanner
         internal static bool Fits(PlanetData planet, PrefabDesc desc, Vector3 position, Quaternion rotation)
         {
             if (planet==null || !MuzzleClearance.Fits(planet.factory,desc,position,rotation)) return false;
-            if (!ConstructionClearance.FacilityFits(planet.factory,desc,position,rotation)) return false;
+            if (!LandingGround.FacilityFits(planet.factory,desc,position,rotation)) return false;
             int mask = (1 << (int)Layer.BuildingCollider) | (1 << (int)Layer.BuildPreview) |
                 (1 << (int)Layer.Vein) | SurfaceGround.Plants;
             ColliderData collider = desc.buildCollider;
@@ -368,7 +435,8 @@ namespace DspLayoutPlanner
                     return false;
             }
             Vector3 ground;
-            return desc.landPoints.All(point => SurfaceGround.TryDry(planet, position + rotation * new Vector3(point.x, 0, point.z), out ground));
+            return desc.landPoints.All(point => SurfaceGround.TryDry(planet, position + rotation * new Vector3(point.x, 0, point.z), out ground) &&
+                !SurfaceGround.Sunk(planet, desc, ground));
         }
 
         internal static bool TryApproach(PlanetData planet, Vector3 from, Vector3 facility, PrefabDesc desc, out Vector3 stand)

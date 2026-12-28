@@ -155,6 +155,8 @@ namespace DspLayoutPlanner
             }
             worker.SetSandCount(worker.sandCount-soil,(ESandSource)0);
             consumption[Item]+=Tiles;
+            if(GameMain.gameScenario!=null && Tiles>0) GameMain.gameScenario.NotifyOnBuild(world.id,Item,0);
+            GameMain.history.MarkItemBuilt(Item,Tiles);
             if(local) factory.RefreshPlantersAfterReform();
             ConstructionClearance.Release(factory);
             FactoryStock.Changed(factory);

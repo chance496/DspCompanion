@@ -21,7 +21,8 @@ namespace DspLayoutPlanner
 
         internal static bool Accepts(int generator, int fuel)
         {
-            return Array.IndexOf(Fuels(generator), fuel) >= 0;
+            // Oil is admitted only on surveyed tank lanes, never as a general fuel purchase.
+            return generator==Plant && fuel==1114 || Array.IndexOf(Fuels(generator), fuel) >= 0;
         }
 
         internal static int FuelFor(int generator)

@@ -62,6 +62,8 @@ namespace DspLayoutPlanner
         {
             private readonly Frontier pending=new Frontier();
             private HashSet<Cell>[] closed;
+            // Start of the ramp, direction, floor before and after it.
+            internal Func<Cell,Cell,int,int,bool> Ramp;
             internal IEnumerable<int> Steps(IEnumerable<KeyValuePair<Cell,int>> ports,
                 HeightGoals goals,Func<Cell,int,bool> open,Func<Cell,Cell,bool> adjacent,
                 int levels,int run,int budget,HeightRoute result)
@@ -73,6 +75,7 @@ namespace DspLayoutPlanner
                     for(int i=0;i<closed.Length;i++) closed[i]=new HashSet<Cell>();
                 }
                 else foreach(var set in closed) set.Clear();
+                pending.Ramp=Ramp;
                 return BridgeSteps(ports,goals,open,adjacent,levels,run,budget,result,pending,closed);
             }
         }
@@ -104,6 +107,7 @@ namespace DspLayoutPlanner
                     {
                         if (!RampFits(prev.Cell,Directions[heading],from,floor,levels,run,
                             goals,open,adjacent)) continue;
+                        if (pending.Ramp!=null && !pending.Ramp(prev.Cell,Directions[heading],from,floor)) continue;
                     }
                     else if (!adjacent(prev.Cell,at.Cell) || !open(at.Cell,floor*run)) continue;
                 }
@@ -150,6 +154,7 @@ namespace DspLayoutPlanner
                 new Dictionary<Cell,int>(), new Dictionary<Cell,int>(),
                 new Dictionary<Cell,int>(), new Dictionary<Cell,int>() };
             internal Step[] Steps = new Step[64];
+            internal Func<Cell,Cell,int,int,bool> Ramp;
             private int[] heap = new int[64];
             internal int Count;
             private int used;

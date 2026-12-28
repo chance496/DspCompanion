@@ -244,6 +244,7 @@ namespace DspLayoutPlanner
                         Status = "광맥에서 보행 가능한 지면으로 이동 중";
                         return;
                     }
+                    if(MuzzleClearance.WaitForGround(destination.factory)) return;
                     var survey = new SurfaceSupply(destination, history);
                     site = StationPlacement.Find(player, hub, (preview, stand, reach) => survey.PlanExport(preview, belt, item, requestedRate,
                         player.package.GetItemCount(miner.ID), player.package.GetItemCount(belt.ID), stand, reach), requestedRate);
